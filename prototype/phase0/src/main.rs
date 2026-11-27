@@ -17,6 +17,9 @@
 //!   --trace                          ShowWindow 中に処理したメッセージと所要時間を JSON に含める
 //!   --report <path>                  最初の表示が終わった時点の計測値を JSON で書き出す
 //!   --exit-after-paint               最初の表示が終わったら終了する（起動時間の測定用）
+//!   --ime                            IMM32 で日本語 IME の入力を受け付ける（dwrite-gdi のみ。M-023 の試作）。
+//!                                    変換中の文字列をキャレット行にインライン描画し、確定した文字列を挿入する。
+//!                                    --input-log があれば、IME のイベントと描画完了の時刻も書く
 
 #![windows_subsystem = "windows"]
 
@@ -35,6 +38,7 @@ use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerforma
 use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{BOOL, Error, IUnknown, Ref, Result, implement, w};
 
@@ -145,6 +149,8 @@ struct Opts {
     decor: bool,
     /// キー入力（WM_CHAR）を受け付け、受信と描画完了の QPC 時刻をこのファイルに書く（入力遅延の分解用）
     input_log: Option<String>,
+    /// IMM32 で IME の入力を受け付ける
+    ime: bool,
 }
 
 fn parse_args() -> Option<Opts> {
@@ -160,6 +166,7 @@ fn parse_args() -> Option<Opts> {
         band: None,
         decor: false,
         input_log: None,
+        ime: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -196,8 +203,12 @@ fn parse_args() -> Option<Opts> {
             "--band" => opts.band = Some(args.next()?.parse().ok().filter(|v| *v >= 16)?),
             "--decor" => opts.decor = true,
             "--input-log" => opts.input_log = Some(args.next()?),
+            "--ime" => opts.ime = true,
             _ => return None,
         }
+    }
+    if opts.ime && opts.render != Render::DwGdi {
+        return None;
     }
     Some(opts)
 }
@@ -423,10 +434,29 @@ struct App {
     activated: bool,
     painted: bool,
     error: Option<String>,
+    ime: Ime,
 }
+
+/// IME の状態（M-023 の ImeState の試作）
+#[derive(Default)]
+struct Ime {
+    /// 変換中の文字列（UTF-16）と、文字ごとの属性（GCS_COMPATTR）、変換中のカーソル位置
+    comp: Vec<u16>,
+    attr: Vec<u8>,
+    cursor: usize,
+    /// [WM_IME_COMPOSITION 受信, 転送完了] の QPC
+    times: Vec<[i64; 2]>,
+    pending: Vec<i64>,
+    /// 測定ツール向けのイベント（JSON の断片）
+    events: Vec<String>,
+}
+
+/// IME 変換中の表示（キャレット行に足す文字列、属性、カーソル位置）
+type CompView<'a> = (&'a [u16], &'a [u8], usize);
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static IME_ON: Cell<bool> = const { Cell::new(false) };
 }
 
 /// ウィンドウプロシージャの再入（SetWindowPos → WM_SIZE 等）で二重借用しないよう try_borrow を使う
@@ -818,6 +848,7 @@ fn draw_rows(
     lines: &[Vec<u16>],
     decor: bool,
     caret: usize,
+    comp: Option<CompView>,
     dpi: u32,
     width_px: u32,
     (top, bottom): (i32, i32),
@@ -848,8 +879,14 @@ fn draw_rows(
             if y0 >= bottom {
                 break; // 表示範囲外は描画しない
             }
+            // IME 変換中は、キャレット行の末尾に変換中の文字列を足して描く（バッファは変えない）
+            let composing = comp.filter(|c| i == caret && !c.0.is_empty());
+            let shown: std::borrow::Cow<[u16]> = match composing {
+                Some((text, _, _)) => [line.as_slice(), text].concat().into(),
+                None => line.as_slice().into(),
+            };
             let layout = dw.factory.CreateTextLayout(
-                line,
+                &shown,
                 &dw.format,
                 (width_dip - MARGIN_DIP).max(0.0),
                 LINE_DIP,
@@ -883,18 +920,33 @@ fn draw_rows(
             }
             let top_dip = MARGIN_DIP + i as f32 * LINE_DIP - offset as f32 / scale;
             layout.Draw(None, renderer, MARGIN_DIP, top_dip)?;
-            if decor {
-                let thick = (scale.round() as i32).max(1);
-                // 変換中の文字列の下線（行 12 の 10〜20 文字目）
-                if i == 12 && len > 10 {
-                    let (a, b) = (text_x(&layout, 10, scale), text_x(&layout, 20.min(len), scale));
-                    fill(a, y1 - 3 * thick, b, y1 - 2 * thick, dw.fg);
+            let thick = (scale.round() as i32).max(1);
+            // 変換中の文字列の下線を模したもの（行 12 の 10〜20 文字目）
+            if decor && i == 12 && len > 10 {
+                let (a, b) = (text_x(&layout, 10, scale), text_x(&layout, 20.min(len), scale));
+                fill(a, y1 - 3 * thick, b, y1 - 2 * thick, dw.fg);
+            }
+            if let Some((text, attr, cursor)) = composing {
+                // 変換中の下線：文節（同じ属性が続く範囲）ごとに引き、変換対象の文節は太線（00_Screen_Common §3.8）
+                let mut a = 0;
+                while a < text.len() {
+                    let k = attr.get(a).copied().unwrap_or(0);
+                    let mut b = a + 1;
+                    while b < text.len() && attr.get(b).copied().unwrap_or(0) == k {
+                        b += 1;
+                    }
+                    let target = k == ATTR_TARGET_CONVERTED as u8 || k == ATTR_TARGET_NOTCONVERTED as u8;
+                    let h = if target { 2 * thick } else { thick };
+                    let (xa, xb) = (text_x(&layout, len + a, scale), text_x(&layout, len + b, scale));
+                    fill(xa + thick, y1 - thick - h, xb - thick, y1 - thick, dw.fg);
+                    a = b;
                 }
+                let x = text_x(&layout, len + cursor.min(text.len()), scale);
+                fill(x, y0 + thick, x + 2 * thick, y1 - thick, dw.fg);
+            } else if i == caret && (decor || comp.is_some()) {
                 // キャレット（行末、点滅なし）
-                if i == caret {
-                    let x = text_x(&layout, len, scale);
-                    fill(x, y0 + thick, x + 2 * thick, y1 - thick, dw.fg);
-                }
+                let x = text_x(&layout, len, scale);
+                fill(x, y0 + thick, x + 2 * thick, y1 - thick, dw.fg);
             }
         }
     }
@@ -908,7 +960,7 @@ fn render_dwgdi(app: &mut App, hwnd: HWND) -> Result<()> {
     let caret = caret_line(app);
     let dw = app.dwgdi.as_mut().ok_or_else(|| Error::from(E_UNEXPECTED))?;
     ensure_dw_target(dw, hwnd, (w, h), &mut app.marks)?;
-    draw_rows(dw, &app.lines, app.opts.decor, caret, dpi, w.max(1), (0, h.max(1) as i32), 0)?;
+    draw_rows(dw, &app.lines, app.opts.decor, caret, comp_view(&app.opts, &app.ime), dpi, w.max(1), (0, h.max(1) as i32), 0)?;
     dw.dirty = false;
     dw.dirty_lines.clear();
     dw.full_frame = true;
@@ -945,7 +997,7 @@ fn paint_dwgdi(app: &mut App, hwnd: HWND, hdc: HDC, rc: RECT) -> Result<()> {
         let mut y = rc.top;
         while y < rc.bottom {
             let yb = (y + band as i32).min(rc.bottom);
-            draw_rows(dw, &app.lines, app.opts.decor, caret, dpi, width, (y, yb), y)?;
+            draw_rows(dw, &app.lines, app.opts.decor, caret, comp_view(&app.opts, &app.ime), dpi, width, (y, yb), y)?;
             let t = dw.target.as_ref().unwrap();
             unsafe {
                 BitBlt(hdc, rc.left, y, rc.right - rc.left, yb - y, Some(t.GetMemoryDC()), rc.left, 0, SRCCOPY)?;
@@ -967,7 +1019,7 @@ fn paint_dwgdi(app: &mut App, hwnd: HWND, hdc: HDC, rc: RECT) -> Result<()> {
         let rows: Vec<usize> = std::mem::take(&mut dw.dirty_lines);
         let width = dw.size.0;
         for i in rows {
-            draw_rows(dw, &app.lines, app.opts.decor, caret, dpi, width, row_px(i, dpi), 0)?;
+            draw_rows(dw, &app.lines, app.opts.decor, caret, comp_view(&app.opts, &app.ime), dpi, width, row_px(i, dpi), 0)?;
         }
     }
     let dw = app.dwgdi.as_ref().ok_or_else(|| Error::from(E_UNEXPECTED))?;
@@ -987,15 +1039,37 @@ fn paint_dwgdi(app: &mut App, hwnd: HWND, hdc: HDC, rc: RECT) -> Result<()> {
     }
 }
 
-/// キー入力（dwrite-gdi かつ --input-log のみ）：キャレット行の末尾に追加、Backspace で 1 文字削除
+/// キャレット行を描き直す（行だけ無効化する）
+fn invalidate_caret_row(app: &mut App, hwnd: HWND) {
+    let i = caret_line(app);
+    if let Some(dw) = app.dwgdi.as_mut() {
+        dw.dirty_lines.push(i);
+    }
+    let (y0, y1) = row_px(i, dw_dpi(app, hwnd));
+    let (w, _) = client_size(hwnd);
+    let rc = RECT {
+        left: 0,
+        top: y0,
+        right: w as i32,
+        bottom: y1,
+    };
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), Some(&rc), false);
+    }
+}
+
+/// キー入力（dwrite-gdi で --input-log か --ime のとき）：キャレット行の末尾に追加、Backspace で 1 文字削除
 fn on_char(hwnd: HWND, ch: u16) {
     let t = qpc();
     with_app(|app| {
-        if app.opts.render != Render::DwGdi || app.opts.input_log.is_none() {
+        if app.opts.render != Render::DwGdi || (app.opts.input_log.is_none() && !app.opts.ime) {
             return;
         }
+        if app.opts.ime {
+            // 確定文字列が WM_CHAR でも届いていないか（二重入力）を測定ツールが調べるため記録する
+            app.ime.events.push(format!("{{\"t\":{t},\"k\":\"char\",\"c\":{ch}}}"));
+        }
         let i = caret_line(app);
-        let dpi = dw_dpi(app, hwnd);
         let line = &mut app.lines[i];
         match ch {
             0x08 => {
@@ -1007,22 +1081,228 @@ fn on_char(hwnd: HWND, ch: u16) {
             _ => return,
         }
         app.pending_input.push(t);
-        if let Some(dw) = app.dwgdi.as_mut() {
-            dw.dirty_lines.push(i);
+        invalidate_caret_row(app, hwnd);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// IME（IMM32。M-023 / IF-005 の試作）
+
+fn comp_view<'a>(opts: &Opts, ime: &'a Ime) -> Option<CompView<'a>> {
+    opts.ime.then_some((&ime.comp[..], &ime.attr[..], ime.cursor))
+}
+
+fn json_str(s: &[u16]) -> String {
+    let mut o = String::from("\"");
+    for c in String::from_utf16_lossy(s).chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
         }
-        let (y0, y1) = row_px(i, dpi);
-        let (w, _) = client_size(hwnd);
-        let rc = RECT {
-            left: 0,
-            top: y0,
-            right: w as i32,
-            bottom: y1,
-        };
+    }
+    o.push('"');
+    o
+}
+
+/// キャレット行の表示文字列（行＋変換中の文字列）の位置 pos の x と、行の縦の範囲（クライアント座標の物理ピクセル）
+fn caret_line_pos(app: &App, hwnd: HWND, pos: usize) -> Option<(i32, i32, i32)> {
+    let dw = app.dwgdi.as_ref()?;
+    let i = caret_line(app);
+    let dpi = dw_dpi(app, hwnd);
+    let scale = dpi as f32 / 96.0;
+    let shown = [app.lines[i].as_slice(), &app.ime.comp].concat();
+    let layout = unsafe { dw.factory.CreateTextLayout(&shown, &dw.format, 100_000.0, LINE_DIP) }.ok()?;
+    let (y0, y1) = row_px(i, dpi);
+    Some((text_x(&layout, pos.min(shown.len()), scale), y0, y1))
+}
+
+/// IMM32 の入力コンテキスト（使い終わったら解放する）
+struct ImeContext(HWND, HIMC);
+impl ImeContext {
+    fn get(hwnd: HWND) -> Option<ImeContext> {
+        let himc = unsafe { ImmGetContext(hwnd) };
+        (!himc.is_invalid()).then_some(ImeContext(hwnd, himc))
+    }
+    /// 負の値（IMM_ERROR_*）なら None
+    fn string(&self, kind: IME_COMPOSITION_STRING) -> Option<Vec<u8>> {
         unsafe {
-            let _ = InvalidateRect(Some(hwnd), Some(&rc), false);
+            let n = ImmGetCompositionStringW(self.1, kind, None, 0);
+            if n < 0 {
+                return None;
+            }
+            let mut buf = vec![0u8; n as usize];
+            if n > 0 {
+                let m = ImmGetCompositionStringW(self.1, kind, Some(buf.as_mut_ptr() as *mut c_void), n as u32);
+                if m < 0 {
+                    return None;
+                }
+                buf.truncate(m as usize);
+            }
+            Some(buf)
+        }
+    }
+    fn wide(&self, kind: IME_COMPOSITION_STRING) -> Option<Vec<u16>> {
+        let b = self.string(kind)?;
+        Some(b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect())
+    }
+}
+impl Drop for ImeContext {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ImmReleaseContext(self.0, self.1);
+        }
+    }
+}
+
+/// 候補ウィンドウ・変換位置を、キャレットの位置に合わせる（IF-005 §3）
+fn ime_set_windows(hwnd: HWND) {
+    let Some(Some((x, y0, y1, w))) = with_app(|app| {
+        let pos = app.lines[caret_line(app)].len() + app.ime.cursor;
+        caret_line_pos(app, hwnd, pos).map(|(x, y0, y1)| (x, y0, y1, client_size(hwnd).0 as i32))
+    }) else {
+        return;
+    };
+    let Some(ctx) = ImeContext::get(hwnd) else { return };
+    unsafe {
+        let cf = COMPOSITIONFORM {
+            dwStyle: CFS_POINT,
+            ptCurrentPos: POINT { x, y: y0 },
+            rcArea: RECT::default(),
+        };
+        let _ = ImmSetCompositionWindow(ctx.1, &cf);
+        let cand = CANDIDATEFORM {
+            dwIndex: 0,
+            dwStyle: CFS_EXCLUDE,
+            ptCurrentPos: POINT { x, y: y1 },
+            rcArea: RECT {
+                left: 0,
+                top: y0,
+                right: w,
+                bottom: y1,
+            },
+        };
+        let _ = ImmSetCandidateWindow(ctx.1, &cand);
+        let mut p = POINT { x, y: y0 };
+        let _ = ClientToScreen(hwnd, &mut p);
+        let t = qpc();
+        with_app(|app| {
+            app.ime
+                .events
+                .push(format!("{{\"t\":{t},\"k\":\"pos\",\"x\":{},\"top\":{},\"bottom\":{}}}", p.x, p.y, p.y + y1 - y0));
+        });
+    }
+}
+
+fn on_ime_composition(hwnd: HWND, flags: u32) {
+    let t = qpc();
+    let Some(ctx) = ImeContext::get(hwnd) else { return };
+    let result = (flags & GCS_RESULTSTR.0 != 0).then(|| ctx.wide(GCS_RESULTSTR)).flatten();
+    let comp = (flags & GCS_COMPSTR.0 != 0)
+        .then(|| {
+            let text = ctx.wide(GCS_COMPSTR)?;
+            let attr = if flags & GCS_COMPATTR.0 != 0 { ctx.string(GCS_COMPATTR).unwrap_or_default() } else { Vec::new() };
+            let cursor = if flags & GCS_CURSORPOS.0 != 0 {
+                (unsafe { ImmGetCompositionStringW(ctx.1, GCS_CURSORPOS, None, 0) }).max(0) as usize
+            } else {
+                text.len()
+            };
+            Some((text, attr, cursor))
+        })
+        .flatten();
+    drop(ctx);
+    with_app(|app| {
+        if let Some(r) = &result {
+            // 確定文字列を挿入する（FR-039）
+            let i = caret_line(app);
+            app.lines[i].extend_from_slice(r);
+            app.ime.events.push(format!("{{\"t\":{t},\"k\":\"commit\",\"s\":{}}}", json_str(r)));
+        }
+        match comp {
+            Some((text, attr, cursor)) => {
+                app.ime
+                    .events
+                    .push(format!("{{\"t\":{t},\"k\":\"comp\",\"s\":{},\"cursor\":{cursor}}}", json_str(&text)));
+                app.ime.comp = text;
+                app.ime.attr = attr;
+                app.ime.cursor = cursor;
+            }
+            None if result.is_some() => {
+                app.ime.comp.clear();
+                app.ime.attr.clear();
+                app.ime.cursor = 0;
+            }
+            None => {}
+        }
+        app.ime.pending.push(t);
+        invalidate_caret_row(app, hwnd);
+    });
+    ime_set_windows(hwnd);
+}
+
+fn ime_clear(hwnd: HWND, kind: &str) {
+    let t = qpc();
+    with_app(|app| {
+        app.ime.events.push(format!("{{\"t\":{t},\"k\":\"{kind}\"}}"));
+        if !app.ime.comp.is_empty() {
+            app.ime.comp.clear();
+            app.ime.attr.clear();
+            app.ime.cursor = 0;
+            invalidate_caret_row(app, hwnd);
         }
     });
 }
+
+/// IMR_QUERYCHARPOSITION：変換中の文字列の dwCharPos 文字目の位置（スクリーン座標）を返す
+fn ime_query_char_position(hwnd: HWND, q: &mut IMECHARPOSITION) -> bool {
+    let Some(Some((x, y0, y1))) = with_app(|app| {
+        let pos = app.lines[caret_line(app)].len() + q.dwCharPos as usize;
+        caret_line_pos(app, hwnd, pos)
+    }) else {
+        return false;
+    };
+    let mut p = POINT { x, y: y0 };
+    let mut doc = RECT::default();
+    unsafe {
+        let _ = ClientToScreen(hwnd, &mut p);
+        let _ = GetClientRect(hwnd, &mut doc);
+        let mut tl = POINT { x: doc.left, y: doc.top };
+        let mut br = POINT { x: doc.right, y: doc.bottom };
+        let _ = ClientToScreen(hwnd, &mut tl);
+        let _ = ClientToScreen(hwnd, &mut br);
+        doc = RECT {
+            left: tl.x,
+            top: tl.y,
+            right: br.x,
+            bottom: br.y,
+        };
+    }
+    q.pt = p;
+    q.cLineHeight = (y1 - y0) as u32;
+    q.rcDocument = doc;
+    let t = qpc();
+    with_app(|app| {
+        app.ime.events.push(format!("{{\"t\":{t},\"k\":\"query\",\"pos\":{}}}", q.dwCharPos));
+    });
+    true
+}
+
+/// 測定ツール用：IME をオンにしてひらがな入力にする（WM_APP_IME_OPEN）
+fn ime_open(hwnd: HWND) -> bool {
+    let Some(ctx) = ImeContext::get(hwnd) else { return false };
+    unsafe {
+        let open = ImmSetOpenStatus(ctx.1, true).as_bool();
+        let mode = IME_CMODE_NATIVE | IME_CMODE_FULLSHAPE | IME_CMODE_ROMAN;
+        let mut cur = IME_CONVERSION_MODE::default();
+        let mut sentence = IME_SENTENCE_MODE::default();
+        let _ = ImmGetConversionStatus(ctx.1, Some(&mut cur), Some(&mut sentence));
+        let conv = ImmSetConversionStatus(ctx.1, mode, sentence).as_bool();
+        open && conv
+    }
+}
+
+const WM_APP_IME_OPEN: u32 = WM_APP + 1;
 
 fn write_input_log(app: &App) {
     let Some(path) = &app.opts.input_log else { return };
@@ -1030,13 +1310,17 @@ fn write_input_log(app: &App) {
     unsafe {
         let _ = QueryPerformanceFrequency(&mut freq);
     }
-    let samples = app
-        .input_times
-        .iter()
-        .map(|[a, b]| format!("[{a},{b}]"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let _ = std::fs::write(path, format!("{{\"qpc_freq\":{freq},\"samples\":[{samples}]}}\n"));
+    let pairs = |v: &[[i64; 2]]| v.iter().map(|[a, b]| format!("[{a},{b}]")).collect::<Vec<_>>().join(",");
+    let _ = std::fs::write(
+        path,
+        format!(
+            "{{\"qpc_freq\":{freq},\"samples\":[{}],\"ime_samples\":[{}],\"ime_events\":[{}],\"caret_line\":{}}}\n",
+            pairs(&app.input_times),
+            pairs(&app.ime.times),
+            app.ime.events.join(","),
+            json_str(&app.lines[caret_line(app)]),
+        ),
+    );
 }
 
 fn paint_gdi(app: &mut App, hwnd: HWND, hdc: HDC) {
@@ -1085,14 +1369,16 @@ fn on_paint(hwnd: HWND) {
             }
             Render::DwGdi => {
                 let r = paint_dwgdi(app, hwnd, hdc, ps.rcPaint);
-                if !app.pending_input.is_empty() {
-                    // 転送の完了（GDI のバッチを流した後）の時刻を、待っていたキー入力に付ける
+                if !app.pending_input.is_empty() || !app.ime.pending.is_empty() {
+                    // 転送の完了（GDI のバッチを流した後）の時刻を、待っていたキー入力・IME の通知に付ける
                     unsafe {
                         let _ = GdiFlush();
                     }
                     let t = qpc();
                     let pending = std::mem::take(&mut app.pending_input);
                     app.input_times.extend(pending.into_iter().map(|p| [p, t]));
+                    let pending = std::mem::take(&mut app.ime.pending);
+                    app.ime.times.extend(pending.into_iter().map(|p| [p, t]));
                 }
                 r
             }
@@ -1206,6 +1492,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     r
 }
 
+fn ime_enabled() -> bool {
+    // with_app の中から再入したメッセージでも判定できるよう、APP の借用とは別に持つ
+    IME_ON.with(Cell::get)
+}
+
 fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
@@ -1259,6 +1550,39 @@ fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 on_char(hwnd, wp.0 as u16);
                 LRESULT(0)
             }
+            // IME（--ime のときだけ。M-023 §4.1）
+            WM_IME_SETCONTEXT if ime_enabled() => {
+                // IME 標準の変換ウィンドウを出さない（変換中の文字列は自分で描く）
+                let lp = LPARAM(lp.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize));
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_IME_STARTCOMPOSITION if ime_enabled() => {
+                ime_clear(hwnd, "start");
+                ime_set_windows(hwnd);
+                LRESULT(0)
+            }
+            WM_IME_COMPOSITION if ime_enabled() => {
+                // DefWindowProcW へ渡さない（WM_IME_CHAR / WM_CHAR が重ねて届くのを防ぐ）
+                on_ime_composition(hwnd, lp.0 as u32);
+                LRESULT(0)
+            }
+            WM_IME_ENDCOMPOSITION if ime_enabled() => {
+                ime_clear(hwnd, "end");
+                LRESULT(0)
+            }
+            WM_KILLFOCUS if ime_enabled() => {
+                ime_clear(hwnd, "killfocus");
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_IME_REQUEST if ime_enabled() => match wp.0 as u32 {
+                IMR_QUERYCHARPOSITION => {
+                    let q = &mut *(lp.0 as *mut IMECHARPOSITION);
+                    LRESULT(ime_query_char_position(hwnd, q) as isize)
+                }
+                IMR_RECONVERTSTRING => LRESULT(0), // 再変換は対応しない（仮置き I-14）
+                _ => DefWindowProcW(hwnd, msg, wp, lp),
+            },
+            WM_APP_IME_OPEN => LRESULT(ime_open(hwnd) as isize),
             WM_DESTROY => {
                 with_app(|app| write_input_log(app));
                 let code = with_app(|app| app.error.is_some() as i32).unwrap_or(0);
@@ -1293,6 +1617,7 @@ fn run(opts: Opts, marks: Marks) -> Result<i32> {
         let render = opts.render;
         let show = opts.show;
         let trace = opts.trace;
+        IME_ON.with(|c| c.set(opts.ime));
         let lines = build_lines(opts.content);
         APP.with(|a| {
             *a.borrow_mut() = Some(App {
@@ -1308,6 +1633,7 @@ fn run(opts: Opts, marks: Marks) -> Result<i32> {
                 activated: false,
                 painted: false,
                 error: None,
+                ime: Ime::default(),
             })
         });
 

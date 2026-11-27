@@ -32,6 +32,7 @@ Win32 のウィンドウを 1 枚作り、エディタ 1 画面分のテキス�
 | `--band` | `128` など | dwrite-gdi を帯状に描く（帯の高さ px）。表示前の 1 枚目を転送した後、画面 1 枚分のメモリ DC を解放する |
 | `--decor` | | 現在行・選択範囲・検索の一致・キャレット・変換中の下線を、不透明色で描く |
 | `--input-log <path>` | | キー入力を受け付け（dwrite-gdi のみ）、WM_CHAR の受信と転送完了の QPC 時刻を終了時に書く |
+| `--ime` | | IMM32 で日本語 IME の入力を受け付ける（dwrite-gdi のみ。M-023 の試作）。`--input-log` があれば IME のイベントと時刻も書く |
 | `--report <path>` | | 最初の表示が終わった時点の区間時刻を JSON で書き出す |
 | `--exit-after-paint` | | 最初の表示が終わったら終了する（起動時間の測定用） |
 
@@ -64,6 +65,11 @@ powershell -ExecutionPolicy Bypass -File .\measure.ps1 -SkipStartup -Renders dwr
 # Desktop Duplication で画面に出た時刻（LastPresentTime）を取る。測定中はマウス・キーボードに触らない
 .\target\release\latency.exe --samples 100 --out results\latency.json [--probe-args "--band 128"]
 
+# 日本語 IME（FR-039、AC-050）。プローブを --ime で起動し、IME をオンにして「nihongo」→ 変換 → 候補一覧 → 確定 を繰り返す。
+# 確定した文字列・二重入力・候補一覧の位置（画素で判定）・遅延・メモリを出す。Windows 標準の日本語 IME が既定であること。
+# 測定中はマウス・キーボードに触らない。--shots を付けると 1 回目の各段階の画面を BMP で保存する
+.\target\release\ime.exe --cycles 30 --out results\ime.json [--shots <フォルダ>]
+
 # コールドスタート（NFR-001 の合否条件）。管理者の PowerShell で、Sysinternals RAMMap を使い
 # 毎回スタンバイリスト（ファイルキャッシュ）を空にしてから起動する。RAMMap は一度手動で起動して EULA に同意しておく
 powershell -ExecutionPolicy Bypass -File .\measure.ps1 -SkipIdle -RamMap C:\tools\RAMMap64.exe
@@ -94,7 +100,8 @@ powershell -ExecutionPolicy Bypass -File .\measure.ps1 -SkipIdle -RamMap C:\tool
 
 ## このプロトタイプで分からないこと（次の試作の候補）
 
-- **入力遅延（NFR-005）**：測定方法が未決（TBD-002）。キー入力の注入と表示完了の検出が必要。
+- ~~入力遅延（NFR-005）~~：第 3 回で測定方法を決めた（`latency.exe`、ASM-082）。
 - ~~フリップモデルのスワップチェーン~~：不要になった（Phase 0 第 2 回で描画方式を dwrite-gdi に決定し、GPU を使わないため：ADR-019）。
-- **IME（IMM32）**、10 MB ファイル（NFR-007）、ターミナル（NFR-008）。
+- ~~IME（IMM32）~~：第 4 回で確認した（`ime.exe`）。
+- 10 MB ファイル（NFR-007）、ターミナル（NFR-008）。
 - この PC を基準機に決めた（01 DEP-001、2026-11-27 PO）。ただしプロトタイプの値は製品の値ではないため、製品を実装した後に再計測する。

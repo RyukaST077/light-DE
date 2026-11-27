@@ -36,6 +36,8 @@ IF-005 の IMM32 連携を実装する。`WM_IME_*` を `ImeEvent`（変換中�
 4. `WM_IME_ENDCOMPOSITION`：`ImeEvent::End` → `Some(0)`。
 5. `WM_IME_NOTIFY`：`None`（候補ウィンドウは IME が描く）。
 6. `WM_IME_REQUEST`：`IMR_QUERYCHARPOSITION` は `handler` から指定文字の位置（DIP → 物理ピクセル、スクリーン座標）を得て `IMECHARPOSITION` を埋め `Some(1)`。`IMR_RECONVERTSTRING` は `Some(0)`（I-14）。その他は `None`。
+   - Windows 11 標準の日本語 IME は、候補一覧の位置をこの答え（`dwCharPos` = 0、変換中の文字列の先頭）で決める。`ImmSetCandidateWindow` で渡した位置より優先される。
+   - 変換中の文字列が 1 回変わるたびに、平均 約 9.5 回問い合わせてくる。答えを求めるときは、キャレット行のテキストレイアウト（行＋変換中の文字列）を 1 回の更新の間は使い回し、問い合わせのたびに作り直さない（Phase 0 第 4 回：作り直す試作では、アプリ内の遅延の p95 が普通のキー入力の 1.3 ms に対して 7.1 ms だった）。
 
 ### 4.2 `ImeControl` の実装
 | メソッド | 概要 | 実装 |
@@ -72,3 +74,9 @@ pub struct Clause { pub range: Range<usize>, pub target: bool }  // target: ATTR
 - `ImmGetContext` が NULL：何もしない（IF-005 §4）。
 - `ImmGetCompositionStringW` が負の値：その通知を捨てる。
 - UTF-16 の不正（対になっていないサロゲート）は U+FFFD に置き換える。
+
+## 改訂履歴
+| バージョン | 日付 | 変更内容 | 承認者 |
+| -- | -- | -- | -- |
+| 1.0 | 2026-11-27 | ゲート4合意 | PO |
+| 1.1 | 2026-11-28 | Phase 0 第 4 回の結果を §4.1 の手順 6（`IMR_QUERYCHARPOSITION`）に追記 | PO |

@@ -2,5 +2,8 @@
 .claude/.cache/
 .claude/settings.local.json
 
+# scripts/auto-dev.cjs の実行ログ・状態
+.auto-dev/
+
 # Git Bash (Cygwin/MSYS) のクラッシュダンプ
 *.stackdump

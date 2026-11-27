@@ -20,6 +20,16 @@ $ARGUMENTS
 
 You **MUST** consider the user input before proceeding (if not empty).
 
+## Auto Mode (`--auto`)
+
+If `$ARGUMENTS` contains `--auto`, read `../_shared/auto-mode.md` (relative to this SKILL.md) and follow it. It overrides the interactive steps below:
+
+- **Step 2 (incomplete checklists)**: do not ask. If the only incomplete items are in `checklists/requirements.md`, proceed and log one assumption listing them. Any other incomplete checklist → BLOCKED.
+- **Retry resume**: skip tasks already marked `[X]`.
+- **Step 8 (task failure)**: emit `status=FAILED` with the failing task ID.
+- **Step 9 (deviation log)**: also log each accepted deviation as an assumption. Never accept a high-risk deviation: fix the code back to the spec, or BLOCKED if that is impossible.
+- **Completion Report**: brief, ending with the result line.
+
 ## Pre-Execution Checks
 
 **Check for extension hooks (before implementation)**:
@@ -129,6 +139,7 @@ self-contained and include:
      - **FAIL**: One or more checklists have incomplete items
 
    - **If any checklist is incomplete**:
+     > **Auto mode (`--auto`)**: do not ask — see "Auto Mode" above.
      - Display the table with incomplete item counts
      - **STOP** and ask: "Some checklists are incomplete. Do you want to proceed with implementation anyway? (yes/no)"
      - Wait for user response before continuing

@@ -19,6 +19,15 @@ $ARGUMENTS
 
 You **MUST** consider the user input before proceeding (if not empty).
 
+## Auto Mode (`--auto`)
+
+If `$ARGUMENTS` contains `--auto`, read `../_shared/auto-mode.md` (relative to this SKILL.md) and follow it. It overrides the interactive steps below:
+
+- **Mode A step 5 (pick a unit)**: do not ask. Pick the lowest-numbered backlog row whose Spec is not done and not `⛔`. If `docs/` defines dependencies or priority between units (e.g. `05_Feature_List.md`), skip units whose prerequisites are not implemented yet. If none qualifies, emit `status=EMPTY`.
+- **Step 8c `[NEEDS CLARIFICATION]`**: do not present questions. Resolve each marker with the recommended option and log an assumption. High-risk markers: resolve the others first, then BLOCKED.
+- **Step 8c, validation still failing after 3 iterations**: BLOCKED, reason `spec quality: <items>`.
+- **Completion Report**: brief, ending with the result line.
+
 ## Initial Input from `docs/` (decompose into units)
 
 This command is **docs-driven** and works on **one feature unit per invocation**. The
@@ -54,6 +63,7 @@ When `$ARGUMENTS` does not name a concrete feature unit (empty, or a request lik
 
 5. Present the unit list and **ask which unit to specify now**. Wait for the choice (this
    preserves the interactive flow). Once chosen, continue as Mode B for that unit.
+   > **Auto mode (`--auto`)**: do not ask — see "Auto Mode" above.
 
 ### Mode B — Specify one unit
 
@@ -257,6 +267,7 @@ Given that feature description, do this:
         4. If still failing after 3 iterations, document remaining issues in checklist notes and warn user
 
       - **If [NEEDS CLARIFICATION] markers remain**:
+        > **Auto mode (`--auto`)**: do not ask — see "Auto Mode" above.
         1. Extract all [NEEDS CLARIFICATION: ...] markers from the spec
         2. **LIMIT CHECK**: If more than 3 markers exist, keep only the 3 most critical (by scope/security/UX impact) and make informed guesses for the rest
         3. For each clarification needed (max 3), present options to user in this format:

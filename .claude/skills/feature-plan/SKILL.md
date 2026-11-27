@@ -20,6 +20,15 @@ $ARGUMENTS
 
 You **MUST** consider the user input before proceeding (if not empty).
 
+## Auto Mode (`--auto`)
+
+If `$ARGUMENTS` contains `--auto`, read `../_shared/auto-mode.md` (relative to this SKILL.md) and follow it. It overrides the interactive steps below:
+
+- **Constitution Check (before and after design)**: never justify a violation yourself (no Complexity Tracking entries in auto mode). If a gate fails, BLOCKED with reason `constitution: <principle>`.
+- **NEEDS CLARIFICATION that research cannot settle** (needs a product decision, not a fact): use the recommended option and log it; BLOCKED if high-risk.
+- **New third-party dependency** (library, crate, package, external tool): log each one as an assumption, listing the alternatives considered (including "no dependency").
+- **Completion Report**: brief, ending with the result line.
+
 ## Initial Input from `docs/` (this unit's design)
 
 Planning runs for **one feature unit** (resolved by the setup-plan script → `FEATURE_SPEC`). Pull in
@@ -95,6 +104,7 @@ After planning completes, if `specs/backlog.md` exists, mark this unit's **Plan*
    - Fill Technical Context (mark unknowns as "NEEDS CLARIFICATION")
    - Fill Constitution Check section from constitution
    - Evaluate gates (ERROR if violations unjustified)
+     > **Auto mode (`--auto`)**: do not ask — see "Auto Mode" above.
    - Phase 0: Generate research.md (resolve all NEEDS CLARIFICATION)
    - Phase 1: Generate data-model.md, contracts/, quickstart.md
    - Phase 1: Update agent context by invoking `/feature-agent-context-update` (see Phase 1, step 4)

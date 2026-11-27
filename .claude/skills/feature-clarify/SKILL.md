@@ -20,6 +20,15 @@ $ARGUMENTS
 
 You **MUST** consider the user input before proceeding (if not empty).
 
+## Auto Mode (`--auto`)
+
+If `$ARGUMENTS` contains `--auto`, read `../_shared/auto-mode.md` (relative to this SKILL.md) and follow it. It overrides the interactive steps below:
+
+- **Step 5 (questioning loop)**: do not present questions. Answer each queued question (max 5) with your Recommended/Suggested answer, integrate it per step 6 as `- Q: … → A: … (ASSUMPTION A-NNN)`, and log it.
+- **High-risk question**: do not answer or integrate it; finish the others, then BLOCKED after step 9.
+- **Spec missing / prerequisite script fails**: `status=FAILED`.
+- **Completion Report**: brief, ending with the result line.
+
 ## Pre-Execution Checks
 
 **Check for extension hooks (before clarification)**:
@@ -151,6 +160,7 @@ Execution steps:
     - If more than 5 categories remain unresolved, select the top 5 by (Impact * Uncertainty) heuristic.
 
 5. Sequential questioning loop (interactive):
+    > **Auto mode (`--auto`)**: do not ask — see "Auto Mode" above.
     - Present EXACTLY ONE question at a time.
     - For multiple‑choice questions:
        - **Analyze all options** and determine the **most suitable option** based on:

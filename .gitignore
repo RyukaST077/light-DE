@@ -1,0 +1,6 @@
+# Claude Code: hook が生成する状態キャッシュ・個人設定
+.claude/.cache/
+.claude/settings.local.json
+
+# Git Bash (Cygwin/MSYS) のクラッシュダンプ
+*.stackdump

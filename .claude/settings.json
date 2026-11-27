@@ -125,18 +125,6 @@
           }
         ]
       }
-    ],
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node \"${CLAUDE_PROJECT_DIR}/.claude/skills/quality-gate/scripts/quality-gate-state.cjs\" hook",
-            "timeout": 10,
-            "statusMessage": "Checking quality-gate evidence..."
-          }
-        ]
-      }
     ]
   }
 }

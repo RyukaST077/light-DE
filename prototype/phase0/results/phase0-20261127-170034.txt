@@ -1,0 +1,27 @@
+Phase 0 probe measurement  20261127-170034
+OS   : Microsoft Windows 11 Home 10.0.26300
+CPU  : Intel(R) Core(TM) 7 150U (12 logical)
+GPU  : Intel(R) Graphics  1920x1200 @60Hz
+rustc: rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+NFR-003 exe size : 282,112 bytes  (<= 10,000,000)  PASS
+
+== Startup: process creation -> first frame presented (warm, 20 runs)
+render   content   median      p95      max |    main  window     gfx  target  NFR-001
+d2d-hw   empty     157.3    183.6    187.2 |    19.5    28.8    31.6   148.5  (FAIL warm)
+d2d-hw   mixed     255.2    307.2    325.8 |    18.5    28.2    30.6   156.7  (FAIL warm)
+d2d-sw   empty     125.4    141.4    145.3 |    24.9    36.9    39.7   115.3  (FAIL warm)
+d2d-sw   mixed     152.4    174.2    175.3 |    21.4    29.7    32.8   101.5  (FAIL warm)
+gdi      empty      92.6    113.2    114.0 |    29.3    41.0    41.1    92.6  (PASS warm)
+gdi      mixed     105.9    122.2    145.6 |    27.5    41.8    41.9   105.9  (FAIL warm)
+  columns main/window/gfx/target = median ms from process creation to the end of each step
+
+== Idle: 60 s window starting 10 s after first paint
+render   content    PWS max     commit         WS   CPU avg  threads    GPU ded    GPU shr  NFR-002 / NFR-004
+d2d-hw   empty     27.23MB    42.83MB    53.41MB    0.000%        4     0.00MB    27.42MB  PASS / PASS
+d2d-hw   mixed     71.56MB    87.95MB    99.36MB    0.000%        4     0.00MB    69.04MB  FAIL / PASS
+d2d-sw   empty     10.22MB    11.90MB    28.19MB    0.000%       15     0.00MB     3.61MB  PASS / PASS
+d2d-sw   mixed     16.92MB    25.11MB    37.84MB    0.000%       12     0.00MB     3.61MB  PASS / PASS
+gdi      empty      1.35MB     1.79MB    12.88MB    0.000%        3     0.00MB     0.00MB  PASS / PASS
+gdi      mixed      1.46MB     2.04MB    13.83MB    0.000%        3     0.00MB     0.00MB  PASS / PASS
+  PWS = private working set (Task Manager "Memory"), MB = 1,000,000 bytes

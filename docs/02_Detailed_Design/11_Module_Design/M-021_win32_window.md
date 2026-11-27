@@ -1,0 +1,132 @@
+# M-021 win32_window
+
+← FNC-001、FNC-002、FNC-005、FNC-024、FNC-034、SCR-001、IF-008、FR-001、FR-041、FR-069、NFR-001、NFR-004、ADR-002、ADR-018、03 §6.2（起動予算）、仮置き M-06、I-01 ／ → [M-020](M-020_platform.md)、[M-022](M-022_win32_render.md)、[M-023](M-023_win32_ime.md)、M-001、M-029
+
+## 1. 概要
+メインウィンドウの作成、ウィンドウプロシージャ、メッセージループ、タイマー、DPI 変更、UI スレッドへの通知（`UiWaker`）を実装する。受け取った入力・イベントは OS に依存しない形（`WinEvent`）に変換して `WindowHandler`（`ui` 側が実装：M-029）へ渡す。
+
+## 2. パッケージ/配置
+- **Package**：`ulide-platform-win32`
+- **File**：`crates/platform-win32/src/window.rs`、`input.rs`（キー・マウスの変換）、`theme.rs`（アプリモードの取得・タイトルバー）
+
+## 3. 依存関係 (Dependencies)
+- `windows`（`Win32_UI_WindowsAndMessaging`、`Win32_UI_HiDpi`、`Win32_Graphics_Dwm`、`Win32_Graphics_Gdi`、`Win32_System_Registry`（`RegGetValueW` のみ：I-02）、`Win32_System_Threading`）
+- M-022（描画の作成・リサイズ・DPI 変更）、M-023（`WM_IME_*` の処理）
+
+## 4. 公開メソッド/関数定義
+### 4.1 `create_main_window`
+#### 概要
+起動手順の「ウィンドウ生成」区間（予算 10 ms：03 §6.2）。
+#### 引数
+| 引数名 | 型 | 必須 | 説明 |
+| -- | -- | -- | -- |
+| handler | `Box<dyn WindowHandler>` | 〇 | イベントの受け手（M-029） |
+| dark | `bool` | 〇 | タイトルバーをダークにするか（M-035 で決定済みのテーマ） |
+#### 返り値
+| 型 | 説明 |
+| -- | -- |
+| `Result<Win32Window, PlatformError>` | ウィンドウ（`Window`・`UiWaker` を実装） |
+#### 処理フロー
+1. `RegisterClassExW`（`CS_DBLCLKS`、背景ブラシなし、アイコンはリソース）。
+2. `MonitorFromPoint(カーソル位置)` → `GetMonitorInfoW` の作業領域の 80%（最大 1,600 × 1,000 DIP、`GetDpiForMonitor` で物理ピクセルへ）を中央に置く（07 共通 §3.1）。
+3. `CreateWindowExW(WS_OVERLAPPEDWINDOW)` を **非表示のまま** 作る（仮置き M-38: 最初のフレームを描く前に表示すると白い画面が一瞬出る）。
+4. `DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE, dark)`。
+5. `GWLP_USERDATA` に `WindowState`（handler・タイマー表など）を結び付ける。
+
+### 4.2 `show_and_first_paint`
+#### 概要
+03 §6.2 の「1 枚目の描画（10 ms）」と「表示・アクティブ化（35 ms）」の区間。編集可能状態（NFR-001 の終点）を作る。M-022 の描画器は、M-001 の手順 6 で作成済み。
+#### 処理フロー
+1. 非表示のまま、M-022 の `prerender(|r, rect| handler.paint(r, rect))` で、1 枚目を画面 1 枚分のメモリ DC に描き終える（仮置き M-38）。
+2. `DwmSetWindowAttribute(DWMWA_TRANSITIONS_FORCEDISABLED, TRUE)` で DWM の表示アニメーションを止める（M-38）。
+3. `ShowWindow(SW_SHOWNORMAL)`。
+   - この中でウィンドウがアクティブ化される。フォーカスの設定と入力の仕組みの初期化で、Phase 0 では約 25〜35 ms かかった。
+   - 表示をアクティブ化より先に行う方式（`SW_SHOWNA` の後で `SetForegroundWindow`）は使わない（M-38）。
+4. `UpdateWindow`：`WM_PAINT` を同期で処理する。M-022 は表示前に描いた画面 1 枚分のメモリ DC を `BitBlt` し、その後に解放して帯状の描画に切り替える（M-022 §4.2、仮置き M-42）。
+5. 最初の `WM_PAINT` の `EndPaint` の直後に、環境変数 `ULIDE_PERF_READY` があれば、その名前の名前付きイベントを `OpenEventW(EVENT_MODIFY_STATE)` → `SetEvent` → `CloseHandle`（仮置き M-06。変数が無ければ何もしない）。
+6. `DwmSetWindowAttribute(DWMWA_TRANSITIONS_FORCEDISABLED, FALSE)` に戻す。最小化・最大化のアニメーションは OS の設定どおりにする。
+
+### 4.3 `run_message_loop`
+- `GetMessageW` → `TranslateMessage` → `DispatchMessageW`。アイドル時は `GetMessageW` で待つだけで、タイマー・ポーリングを持たない（NFR-004）。
+- `WM_QUIT` で戻り値を返す。
+
+### 4.4 ウィンドウプロシージャ（`WinEvent` への変換）
+| メッセージ | 扱い |
+| -- | -- |
+| `WM_PAINT` | `BeginPaint` → M-022 の `paint_frame(hdc, rcPaint, |r, band| handler.paint(r, band))` → `EndPaint`。M-022 が無効領域を帯に分け、帯ごとに `handler.paint` を呼んで描き、転送する。`ULIDE_PERF_INPUT_LOG` があれば（M-05）、`EndPaint` の後に `GdiFlush` → QPC を取り、待っている入力の受信時刻と組にして記録する |
+| `WM_ERASEBKGND` | 1 を返す（消去しない） |
+| `WM_SIZE` | M-022 のリサイズ → `handler.resized(size_dip)` |
+| `WM_DPICHANGED` | 推奨矩形（`lParam`）へ `SetWindowPos` → M-022 の DPI 変更 → `handler.dpi_changed(dpi)`（FR-041） |
+| `WM_GETMINMAXINFO` | 最小 480 × 320 DIP（現在の DPI で物理ピクセルへ） |
+| `WM_KEYDOWN`／`WM_SYSKEYDOWN` | `KeyEvent { vk, ctrl, shift, alt, repeat }`。`handler.key()` が処理済みを返したら 0 を返す。Alt 単独の押下→離しで他のキーを挟まなかった場合と F10 は `MenuActivate`（07 共通 §3.6）。Alt+F4・Alt+Space は `DefWindowProcW` へ。`ULIDE_PERF_INPUT_LOG` があれば（M-05）、`WM_KEYDOWN` の受信時の QPC を「待っている入力」に加える |
+| `WM_CHAR` | 上位サロゲートは保持し、次の下位サロゲートと結合して `TextInput(String)`。制御文字（0x00〜0x1F、0x7F）はキーで処理済みのため捨てる |
+| `WM_IME_*` | M-023 へ委譲 |
+| マウス（`WM_*BUTTON*`、`WM_MOUSEMOVE`、`WM_MOUSEWHEEL`、`WM_MOUSEHWHEEL`） | 座標を DIP に変換して `MouseEvent`。クリック回数は `WM_LBUTTONDBLCLK` を 2、その後 `GetDoubleClickTime` 以内・`SM_CXDOUBLECLK` 内の 3 回目を 3 とする（仮置き M-39: Win32 は 3 回目を通知しないため、S-25 のトリプルクリックを自前で数える） |
+| `WM_SETCURSOR` | クライアント領域では `handler.cursor_at(pt)`（I ビーム・左右／上下の矢印・矢印）を `SetCursor` |
+| `WM_SETFOCUS`／`WM_KILLFOCUS` | `handler.focus(bool)`（IME の変換中表示を消す：IF-005 §5） |
+| `WM_TIMER` | 該当タイマーを `KillTimer`（すべて 1 回だけ動くタイマー）→ `handler.timer(id)` |
+| `WM_APP_NOTIFY`（`WM_APP + 1`） | `handler.notified()`（チャネルを空になるまで読む：M-002） |
+| `WM_CLOSE` | `handler.close_requested()`（`app.exit`）。`DefWindowProcW` へ渡さない |
+| `WM_QUERYENDSESSION` | `handler.session_ending()`（未保存タブの即時退避：仮置き S-29）→ `TRUE` |
+| `WM_ENDSESSION`（`wParam=TRUE`） | 外部プロセスの終了（M-026）と退避フォルダの扱いを `handler` に任せ、戻ったら 0 |
+| `WM_DESTROY` | `PostQuitMessage(0)` |
+
+### 4.5 `Window` トレイトの実装
+| メソッド | 実装 |
+| -- | -- |
+| `invalidate(rect_dip)` | 物理ピクセルへ変換して `InvalidateRect(FALSE)` |
+| `set_timer(id, ms)`／`kill_timer(id)` | `SetTimer`／`KillTimer`。タイマー ID は §5 の `TimerId` |
+| `set_title(&str)` | `SetWindowTextW` |
+| `capture(bool)` | `SetCapture`／`ReleaseCapture`（ドラッグ選択・分割線） |
+| `dpi()` | `GetDpiForWindow`（0 なら 96：IF-008 §4） |
+| `set_dark_titlebar(bool)` | `DwmSetWindowAttribute`（失敗は無視） |
+
+### 4.6 `apps_use_light_theme`（`Display` の一部）
+- IF-008 §3 の `RegGetValueW`。失敗時は `true`（ライト）。起動時に 1 回だけ呼ぶ（I-16）。
+
+### 4.7 `Win32Waker::wake`
+- `PostMessageW(hwnd, WM_APP_NOTIFY, 0, 0)`。キューに同じメッセージが既にある場合も重複して送る（受け手がチャネルを空にするので害はない）。`Send + Sync`（`HWND` の値だけを持つ）。
+
+## 5. 内部構造 (Struct/Member)
+```rust
+pub const WM_APP_NOTIFY: u32 = WM_APP + 1;
+
+#[repr(usize)]
+pub enum TimerId {               // すべて 1 回だけ動く（アイドル時は 0 個：NFR-004）
+    Snapshot = 1,                // 退避（TBL-003 §4、M-014）
+    StatusClear = 2,             // I- の 5 秒（S-03）
+    PtyResize = 3,               // 50 ms（IF-001 §3.3）
+    FindDebounce = 4,            // 150 ms（S-18）
+    DragAutoScroll = 5,          // ドラッグ中だけ 50 ms ごとに再設定
+}
+
+pub trait WindowHandler {
+    fn paint(&mut self, r: &mut dyn Renderer, dirty: RectDip);
+    fn resized(&mut self, size: SizeDip);
+    fn dpi_changed(&mut self, dpi: u32);
+    fn key(&mut self, e: KeyEvent) -> bool;
+    fn text(&mut self, s: &str);
+    fn ime(&mut self, e: ImeEvent);
+    fn mouse(&mut self, e: MouseEvent);
+    fn cursor_at(&self, p: PointDip) -> CursorShape;
+    fn focus(&mut self, gained: bool);
+    fn timer(&mut self, id: TimerId);
+    fn notified(&mut self);
+    fn close_requested(&mut self);
+    fn session_ending(&mut self);
+}
+
+struct WindowState {
+    handler: Box<dyn WindowHandler>,
+    renderer: crate::render::D2dRenderer,
+    ime: crate::ime::ImeState,
+    pending_high_surrogate: Option<u16>,
+    alt_alone: bool,
+    clicks: ClickCounter,        // 3 回クリックの判定（M-39）
+    dpi: u32,
+}
+```
+
+## 6. エラーハンドリング
+- `RegisterClassExW`・`CreateWindowExW` の失敗：`Internal` を返し、M-001 が `MessageBoxW` で示して終了（描画できないため：I-23 と同じ扱い）。
+- ウィンドウプロシージャ内のパニックはフックでエラーログを書いて終了する（UI スレッドのパニック：00_Module_Common §1.3）。ウィンドウプロシージャを越えて巻き戻さないよう、各ハンドラ呼び出しを `catch_unwind` で囲み、捕まえたら `std::process::abort` の前にログを書く。

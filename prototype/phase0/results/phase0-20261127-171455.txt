@@ -1,0 +1,13 @@
+Phase 0 probe measurement  20261127-171455
+OS   : Microsoft Windows 11 Home 10.0.26300
+CPU  : Intel(R) Core(TM) 7 150U (12 logical)
+GPU  : Intel(R) Graphics  1920x1200 @60Hz
+rustc: unknown (rustc not on PATH)
+
+NFR-003 exe size : 280,576 bytes  (<= 10,000,000)  PASS
+
+== Idle: 60 s window starting 10 s after first paint
+render   content    PWS max     commit         WS   CPU avg  threads    GPU ded    GPU shr  NFR-002 / NFR-004
+d2d-hw   code      27.32MB    42.94MB    53.60MB    0.000%        4     0.00MB    27.41MB  PASS / PASS
+d2d-sw   code      11.11MB    13.49MB    29.16MB    0.011%       13     0.00MB     3.61MB  PASS / PASS
+  PWS = private working set (Task Manager "Memory"), MB = 1,000,000 bytes

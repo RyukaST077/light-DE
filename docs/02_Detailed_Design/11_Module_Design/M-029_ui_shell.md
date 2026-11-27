@@ -1,0 +1,123 @@
+# M-029 ui_shell
+
+← SCR-001、SCR-005、SCR-006、SCR-018、FNC-001、FNC-002、FNC-022、FNC-034、FR-001、FR-002、FR-031、NFR-004、NFR-020、ADR-018、ASM-107 ／ 画面 → [00_Screen_Common](../07_Screen_Design/00_Screen_Common.md) §3.1、§3.3、§3.5、§3.7、§3.9、[SCR-001](../07_Screen_Design/SCR-001_メインウィンドウ.md) ／ → M-002、M-030〜M-036、M-020（`Renderer`、`Window`）
+
+## 1. 概要
+メインウィンドウ（SCR-001）の枠を受け持つ。領域の配置（レイアウト）、メニューバー、タブバー、ステータスバー、分割線、フォーカスの移動、パネルの開閉、通知（W-／I-）の表示時間を管理し、各領域の描画・入力を子のビュー（M-030〜M-033）へ振り分ける。状態は M-002 の `AppState` を読むだけで、変更は `Command`（M-034）を返して M-002 に依頼する。
+
+## 2. パッケージ/配置
+- **Package**: `ulide-ui`
+- **File**: `crates/ui/src/shell.rs`（メニューは `crates/ui/src/shell/menu.rs`、タブバーは `shell/tabbar.rs`、ステータスバーは `shell/statusbar.rs`）
+
+## 3. 依存関係
+- `ulide_platform::{Renderer, Window}`（M-020）：描画、無効化、タイマー、ポップアップメニュー、カーソル形状
+- M-034 keymap：キー → `Command`、メニュー定義
+- M-035 theme：配色・UI フォント
+- M-036 messages：通知・タイトルの文言
+- M-030〜M-033：各領域のビュー
+
+## 4. 公開メソッド/関数定義
+### 4.1 `Shell::layout`
+#### 概要
+クライアント領域の大きさと DPI から各領域の矩形を求める（07 共通 §3.1）。
+
+#### 引数
+| 引数名 | 型 | 必須 | 説明 |
+| -- | -- | -- | -- |
+| client | `SizeDip` | 〇 | クライアント領域（DIP） |
+| panels | `&PanelState` | 〇 | ツリー・ターミナルの表示有無と大きさ |
+| conflict_bar | `bool` | 〇 | アクティブなタブが競合状態か（SCR-010） |
+
+#### 返り値
+| 型 | 説明 |
+| -- | -- |
+| `Layout` | 各領域の矩形（DIP） |
+
+#### 処理フロー
+1. 上端からメニューバー 26、下端からステータスバー 24 を取る。
+2. ツリー表示中なら左から幅 `clamp(tree_width, 120, client.w × 0.6)`、続けて分割線 4。
+3. ターミナル表示中なら残りの下側に高さ `clamp(term_height, 80, client_h × 0.8)`（初回は 30%）、その上に分割線 4、見出し 22 はターミナル領域の先頭。
+4. 残りの上端にタブバー 30、競合時は競合バー 32、残りをエディタ。
+5. パネルの大きさはウィンドウのリサイズで比率ではなく DIP の絶対値を保ち、範囲外になったら範囲内に収める（07 共通 §3.4）。
+
+### 4.2 `Shell::paint`
+#### 概要
+`WM_PAINT` の無効化領域に交差する領域だけを描く（CON-004）。
+
+#### 引数
+| 引数名 | 型 | 必須 | 説明 |
+| -- | -- | -- | -- |
+| r | `&mut dyn Renderer` | 〇 | 描画先 |
+| state | `&AppState` | 〇 | 表示する状態 |
+| dirty | `RectPx` | 〇 | 無効化された領域 |
+
+#### 返り値
+| 型 | 説明 |
+| -- | -- |
+| `()` | — |
+
+#### 処理フロー
+1. メニューバー（`chrome_bg`、項目名とアクセスキーの下線は Alt 押下中のみ）。
+2. タブバー：タブ幅＝表示名の幅＋40（80〜240）、状態表示（`●`、`[読み取り専用]`、`⚠`、`[ディスク上に無し]`＋取り消し線：SCR-001 §2.2）。表示名の重複時は「名前 — 親フォルダ名」（仮置き S-16）。はみ出したら `‹` `›`。
+3. 各ビューの `paint` を呼ぶ。フォーカス中の領域に 1 DIP の `focus_border`。
+4. ステータスバー（§4.5）。
+
+### 4.3 `Shell::on_input`
+#### 概要
+キー・マウスを受け、ショートカット判定（M-034）→ フォーカス中のビューの順に渡す。
+
+#### 引数
+| 引数名 | 型 | 必須 | 説明 |
+| -- | -- | -- | -- |
+| ev | `InputEvent` | 〇 | キー（仮想キー・修飾・IME 変換中か）、文字、マウス、ホイール |
+
+#### 返り値
+| 型 | 説明 |
+| -- | -- |
+| `Vec<Command>` | M-002 に依頼するコマンド（空なら何もしない） |
+
+#### 処理フロー
+1. IME 変換中のキーは IME に任せる（07 共通 §3.6）。
+2. `keymap.lookup(focus, chord)`。一致すればそのコマンドを返す。ターミナルにフォーカスがある場合の素通しは M-034 の規則（仮置き S-07）。
+3. Alt 単独・F10 はメニューバーにフォーカスを移す（←→ で移動、↓／Enter で開く、Esc で戻る）。Alt＋英字はアクセスキーのメニューを開く。
+4. 分割線のドラッグ・Ctrl+Shift+←→（16 DIP）でパネルの大きさを変える（`view.resize_panel`）。
+5. F6／Shift+F6 は表示中の領域（ツリー → エディタ → ターミナル）を巡回する。
+6. それ以外はフォーカス中のビュー（またはオーバーレイ）の `on_input` に渡す。
+
+### 4.4 `Shell::open_menu`
+- 07 共通 §3.7 のメニューを `MenuDef`（M-034）から作り、`Window::track_popup_menu`（オーナードロー、テーマの配色）で表示する。実行できない項目はグレー（`Command::is_enabled(&AppState)`）。
+
+### 4.5 `Shell::notify` ／ ステータスバー
+| 引数名 | 型 | 必須 | 説明 |
+| -- | -- | -- | -- |
+| msg | `Message`（M-036） | 〇 | W- または I- の通知 |
+
+- 左端に 1 件だけ表示する。W- が表示中なら I- では置き換えない（W- が優先：07 共通 §3.3）。W- は条件の解消（`clear_warning(id)`）か次の W- で置き換わる（仮置き S-02）。I- は 5 秒後に消すワンショットタイマー `TIMER_INFO` を設定し、表示中だけ動かす（仮置き S-03）。I-002・I-009 は完了通知まで消さない。
+- 右側は右端から 行・列 → 文字コード → 改行コード → `● 未保存` → `読み取り専用`（07 共通 §3.3。列は書記素単位・1 始まり）。
+
+### 4.6 `Shell::title_text`
+- 「{表示名}{未保存なら ●} — {ワークスペース名} — Ultra Lightweight IDE」（SCR-001 §6）。変化したときだけ `SetWindowTextW` を依頼する。
+
+## 5. 内部構造
+```rust
+pub struct Shell {
+    layout: Layout,
+    panels: PanelState,
+    focus: Area,                 // Tree | Editor | Terminal | MenuBar | Overlay
+    menu_focus: Option<usize>,   // メニューバーの選択位置
+    tab_scroll: f32,             // タブバーの横スクロール（DIP）
+    status: StatusSlot,          // 左端の通知
+    drag: Option<SplitterDrag>,
+}
+pub struct PanelState { pub tree_visible: bool, pub tree_width: f32,
+                        pub term_visible: bool, pub term_height: Option<f32> } // None＝初回は 30%
+pub struct Layout { pub menu: RectDip, pub tree: Option<RectDip>, pub tabbar: RectDip,
+                    pub conflict: Option<RectDip>, pub editor: RectDip,
+                    pub term_header: Option<RectDip>, pub terminal: Option<RectDip>, pub status: RectDip }
+enum StatusSlot { Empty, Warning(Message), Info { msg: Message, sticky: bool } }
+```
+- パネルの状態は実行中だけ保持し、保存しない（ASM-107）。
+
+## 6. エラーハンドリング
+- 描画の失敗（デバイス喪失）は M-022 が処理し、本モジュールは全体を無効化して再描画する。
+- 範囲外のパネルの大きさは範囲内に収める（エラーにしない）。最小ウィンドウ 480 × 320 は M-021 が `WM_GETMINMAXINFO` で守る。

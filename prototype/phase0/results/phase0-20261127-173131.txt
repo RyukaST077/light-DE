@@ -1,0 +1,21 @@
+Phase 0 probe measurement  20261127-173131
+OS   : Microsoft Windows 11 Home 10.0.26300
+CPU  : Intel(R) Core(TM) 7 150U (12 logical)
+GPU  : Intel(R) Graphics  1920x1200 @60Hz
+rustc: rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+NFR-003 exe size : 301,568 bytes  (<= 10,000,000)  PASS
+
+== Idle: 60 s window starting 10 s after first paint
+render     content    PWS max     commit         WS   CPU avg  threads    GPU ded    GPU shr  NFR-002 / NFR-004
+dwrite-gdi empty      5.13MB     5.63MB    18.07MB    0.000%        3     0.00MB     0.00MB  PASS / PASS
+dwrite-gdi code       5.12MB     5.64MB    18.10MB    0.000%        3     0.00MB     0.00MB  PASS / PASS
+dwrite-gdi jp         5.14MB     5.70MB    18.89MB    0.000%        3     0.00MB     0.00MB  PASS / PASS
+dwrite-gdi emoji      5.16MB     5.69MB    18.82MB    0.000%        3     0.00MB     0.00MB  PASS / PASS
+dwrite-gdi mixed      5.17MB     5.73MB    19.06MB    0.000%        3     0.00MB     0.00MB  PASS / PASS
+d2d-sw     empty     10.11MB    11.77MB    28.27MB    0.000%       12     0.00MB     3.61MB  PASS / PASS
+d2d-sw     code      11.14MB    13.57MB    29.37MB    0.006%       13     0.00MB     3.61MB  PASS / PASS
+d2d-sw     jp        11.26MB    13.61MB    30.23MB    0.000%       12     0.00MB     3.61MB  PASS / PASS
+d2d-sw     emoji     19.19MB    25.81MB    40.14MB    0.000%       14     0.00MB     3.61MB  PASS / PASS
+d2d-sw     mixed     17.14MB    24.57MB    38.27MB    0.000%       15     0.00MB     3.61MB  PASS / PASS
+  PWS = private working set (Task Manager "Memory"), MB = 1,000,000 bytes

@@ -1,0 +1,21 @@
+Phase 0 probe measurement  20261127-170935
+OS   : Microsoft Windows 11 Home 10.0.26300
+CPU  : Intel(R) Core(TM) 7 150U (12 logical)
+GPU  : Intel(R) Graphics  1920x1200 @60Hz
+rustc: rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+NFR-003 exe size : 282,112 bytes  (<= 10,000,000)  PASS
+
+== Startup: process creation -> first frame presented (warm, 20 runs)
+render   content   median      p95      max |    main  window     gfx   shown  target  NFR-001
+d2d-hw   empty     132.3    147.5    150.1 |    15.7    22.6    24.5    67.7   124.8  (FAIL warm)
+d2d-hw   code      142.4    168.8    171.7 |    17.2    25.6    28.3    72.4   133.0  (FAIL warm)
+d2d-hw   mixed     197.9    238.4    239.5 |    17.0    24.0    26.3    66.9   123.8  (FAIL warm)
+d2d-sw   empty     132.9    149.6    152.2 |    27.0    40.5    43.9    96.1   121.3  (FAIL warm)
+d2d-sw   code      129.0    156.3    166.9 |    31.6    40.5    43.8    94.8   118.1  (FAIL warm)
+d2d-sw   mixed     162.5    181.6    183.8 |    19.8    28.7    31.3    82.7   105.2  (FAIL warm)
+gdi      empty      74.3     90.9     92.6 |    20.6    29.2    29.3    73.7    74.3  (PASS warm)
+gdi      code       79.1     96.6    102.0 |    21.7    31.3    31.3    76.9    79.1  (PASS warm)
+gdi      mixed      92.8    115.5    116.0 |    22.0    35.1    35.2    80.0    92.8  (PASS warm)
+  columns main/window/gfx/shown/target = median ms from process creation to the end of each step
+

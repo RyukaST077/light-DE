@@ -1,0 +1,15 @@
+Phase 0 probe measurement  20261127-211212
+OS   : Microsoft Windows 11 Home 10.0.26300
+CPU  : Intel(R) Core(TM) 7 150U (12 logical)
+GPU  : Intel(R) Graphics  1920x1200 @60Hz
+rustc: rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+NFR-003 exe size : 301,568 bytes  (<= 10,000,000)  PASS
+
+== Startup: process creation -> first frame presented (cold (standby list emptied), 20 runs)
+render     content show                      median     p95     max |   main window    gfx target  rendr  shown  NFR-001
+dwrite-gdi empty  prerender+notransition      40.6    62.3    68.9 |    8.8   13.7   14.8   15.0   15.8   39.9  PASS
+dwrite-gdi mixed  prerender+notransition      44.7    57.4    60.8 |    7.3   12.5   13.6   13.9   17.0   42.3  PASS
+  columns main..shown = median ms from process creation to the end of each step (-1 = not applicable)
+  target = render target / bitmap target created, rendr = first frame drawn into the memory DC (dwrite-gdi)
+

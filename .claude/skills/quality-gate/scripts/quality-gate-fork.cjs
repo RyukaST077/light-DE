@@ -69,7 +69,8 @@ const prompt = [
 
 const isCmd = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(bin);
 const command = isCmd ? `"${bin}"` : bin;
-const args = ['-p', '--resume', session, '--fork-session', '--permission-mode', 'bypassPermissions'];
+// The gate is an audit: always review on Opus, regardless of the main session's model.
+const args = ['-p', '--resume', session, '--fork-session', '--model', 'opus', '--permission-mode', 'bypassPermissions'];
 let child;
 try {
   child = spawn(command, args, {

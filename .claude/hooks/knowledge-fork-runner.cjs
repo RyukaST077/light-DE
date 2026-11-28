@@ -3,7 +3,7 @@
 //
 //   Spawned (detached) by knowledge-fork-launch.cjs. Runs
 //
-//     claude -p --resume <session> --fork-session --permission-mode bypassPermissions
+//     claude -p --resume <session> --fork-session --model sonnet --permission-mode bypassPermissions
 //
 //   The prompt is written to stdin instead of becoming a command argument. This also lets a
 //   Windows npm shim (`claude.cmd`) run through cmd.exe without exposing user text to shell parsing.
@@ -161,6 +161,8 @@ const claudeArgs = [
   '-p',
   '--resume', session,
   '--fork-session',
+  // Recording is execution work (drafting a report from a resolved trouble): run it on Sonnet.
+  '--model', 'sonnet',
   '--permission-mode', 'bypassPermissions',
 ];
 // Node requires .cmd/.bat files to run through a Windows command shell. All shell-visible args are

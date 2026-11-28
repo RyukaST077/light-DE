@@ -2,6 +2,7 @@
 name: update-skill
 description: 既存 Skill（.claude/skills/<name>/）を安全に更新するための Skill。引数で対象 Skill のパスと更新要望（自然言語）を受け取り、現状読み取り → 影響範囲の分析 → 差分ドラフト提示 → 承認 → 書き出し、までを一連でガイドする。ユーザが「Skill を更新して」「この Skill に○○を追加」「<skill名>のdescriptionを直して」などと言ったら起動する。既存 Skill の編集専用（新規作成は skillify を使う）。
 argument-hint: <skill-path> "<update-description>"
+model: opus
 ---
 
 # 目的

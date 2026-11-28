@@ -9,6 +9,7 @@ metadata:
   source: "templates/commands/plan.md"
 user-invocable: true
 disable-model-invocation: false
+model: opus
 ---
 
 
@@ -159,6 +160,12 @@ Command ends after Phase 1 (Design & Contracts) and the post-design Constitution
    - For each integration → patterns task
 
 2. **Generate and dispatch research agents**:
+
+   Spawn each research task via the Agent tool with `subagent_type: "general-purpose"` and
+   `model: "sonnet"` (never `fork`, which ignores `model`). Research is information gathering;
+   the decisions recorded in research.md stay with this Opus session. Independent tasks MAY be
+   dispatched in parallel in one message. Each prompt must be self-contained (the unknown, the
+   feature context, relevant constraints) and ask for a short report: findings, options, sources.
 
    ```text
    For each unknown in Technical Context:

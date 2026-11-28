@@ -9,6 +9,7 @@ metadata:
   source: "templates/commands/clarify.md"
 user-invocable: true
 disable-model-invocation: false
+model: opus
 ---
 
 

@@ -3,6 +3,7 @@ name: generate-design-docs
 description: 既存コードベース（および docs/00_As_Is/ の現状調査結果）から、アーキテクチャ設計書・基本設計書・機能一覧の3点を、02_plan と同一テンプレート・同一 ID 体系（FNC/SCR/RPT/IF/BAT・ADR）でリバース生成するスキル。生成物は AS-IS メタ情報付きで docs/01_Project_Design/ に出力され、feature-specify（Spec Kit フロー）の入力としてそのまま使える。ユーザが「既存コードから設計書を作って」「設計書をリバース生成して」「既存システムの設計書を起こして」「generate-design-docs を実行して」と言ったら起動する。
 disable-model-invocation: true
 user-invocable: true
+model: sonnet
 ---
 
 # generate-design-docs

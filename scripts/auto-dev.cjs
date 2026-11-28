@@ -11,7 +11,7 @@
 //   --max-units <n>        process at most n units (default: all)
 //   --retries <n>          retries per step after FAILED (default: 2)
 //   --budget-usd <n>       per-session spending cap (passed as --max-budget-usd)
-//   --model <name>         model for the sessions (default: CLI default)
+//   --model <name>         one model for every step (default: per step, see STEPS[].model)
 //   --permission-mode <m>  default: bypassPermissions (required for unattended runs)
 //   --stop-on-blocked      stop the whole run when a unit gets BLOCKED
 //   --allow-main           allow committing on main/master (default: switch to a new branch)
@@ -41,12 +41,14 @@ const STATE = path.join(WORK, 'state.json');
 const CONFIG = path.join(__dirname, 'auto-dev.config.json');
 const CLAUDE = process.env.CLAUDE_BIN || 'claude';
 
+// model: evaluation/audit steps on Opus, execution steps on Sonnet. implement runs Opus as the
+// orchestrator/reviewer; the skill itself dispatches Sonnet implementer subagents.
 const STEPS = [
-  { name: 'specify', col: 'Spec', prompt: (u) => `/feature-specify --auto ${u}` },
-  { name: 'clarify', col: null, prompt: () => '/feature-clarify --auto' },
-  { name: 'plan', col: 'Plan', prompt: () => '/feature-plan --auto' },
-  { name: 'tasks', col: 'Tasks', prompt: () => '/feature-tasks' },
-  { name: 'implement', col: 'Implement', prompt: () => '/feature-implement --auto' },
+  { name: 'specify', col: 'Spec', model: 'sonnet', prompt: (u) => `/feature-specify --auto ${u}` },
+  { name: 'clarify', col: null, model: 'opus', prompt: () => '/feature-clarify --auto' },
+  { name: 'plan', col: 'Plan', model: 'opus', prompt: () => '/feature-plan --auto' },
+  { name: 'tasks', col: 'Tasks', model: 'sonnet', prompt: () => '/feature-tasks' },
+  { name: 'implement', col: 'Implement', model: 'opus', prompt: () => '/feature-implement --auto' },
 ];
 
 const SYSTEM = [
@@ -222,7 +224,8 @@ async function runStep(step, row, opts, cfg, attempt, lastFailure) {
   let sys = SYSTEM;
   if (lastFailure) sys += ` The previous attempt of this step failed: ${lastFailure} — find and fix the cause, then continue.`;
   args.push('--append-system-prompt', sys);
-  if (opts.model) args.push('--model', opts.model);
+  const model = opts.model || step.model;
+  if (model) args.push('--model', model);
   if (opts.budget) args.push('--max-budget-usd', String(opts.budget));
 
   const tm = cfg.timeoutMinutes[step.name] || (step.name === 'implement' ? 180 : cfg.timeoutMinutes.default || 30);

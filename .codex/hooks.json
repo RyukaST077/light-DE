@@ -1,0 +1,33 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node 'c:\\Users\\ryu01\\OneDrive\\デスクトップ\\workspace\\light-DE\\.codex\\hooks\\consult-on-failure.cjs'",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node 'c:\\Users\\ryu01\\OneDrive\\デスクトップ\\workspace\\light-DE\\.codex\\hooks\\consult-on-prompt.cjs'",
+            "timeout": 10,
+            "statusMessage": "Checking knowledge/ for this trouble..."
+          },
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PROJECT_DIR}/.claude/skills/quality-gate/scripts/quality-gate-state.cjs\" baseline",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

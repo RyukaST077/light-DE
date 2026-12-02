@@ -26,3 +26,9 @@ Claude Code 向けのプロジェクトガイド。
 6. feature-tasks：計画を、依存関係の順に並べた tasks.md に分解します。
 7. feature-implement：tasks.md のタスクを順に実装します。
 
+
+<!-- SPECKIT START -->
+## Active Spec Kit Feature
+
+- Implementation plan: `specs/007-find-replace/plan.md`
+<!-- SPECKIT END -->

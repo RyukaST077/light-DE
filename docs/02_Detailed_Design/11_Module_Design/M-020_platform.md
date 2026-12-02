@@ -152,6 +152,12 @@ pub struct PickSpec { pub kind: PickKind, pub title: String, pub initial_folder:
 pub enum PickResult { Selected(PathBuf), Cancelled }
 ```
 
+- 実装の注記（単位 #3）：`PlatformError` に `backup: Option<PathBuf>` を加えた（保存の後始末でバックアップを戻せなかった場合のパス：M-028 §4.3。PO 判断 2026-11-29 でバックアップを作らなくなったため常に `None`）。`TaskSpec` に `title` を加えた（`platform-win32` が ui の文言に依存しないため）。
+- 実装の注記（単位 #3）：`FsOps` にはこの単位で使う 3 メソッド（`read_file`・`stat`・`write_atomic`）だけを置き、残りは使う単位で足す（R-03、R-07）。上の定義は完成形。
+
+- 単位 #8 の注記（specs/008-workspace-file-tree、R-02、R-14）：`DirEntry { name, is_dir, is_reparse }`（`unreadable` は持たない：子の読み取り不可は展開時の `PermissionDenied`）、`FsOps::list_dir(path, chunk)`（5,000 件ごと）、`Window::mark_perf(PerfMark)`（既定は何もしない）、`WindowHandler::probe_tree`／`probe_quick_open` を足した。
+- 単位 #9 の `FakeRecycle` は指定された `RecycleOutcome` または `PlatformError` を返し、呼び出しを記録する。名前入力の描画には `layout_owner::TREE_NAME_INPUT = 0xFFFF_FF04` を割り当てる。
+
 ## 6. エラーハンドリング
 - すべての失敗は `PlatformError` で返す。利用者の取り消しはエラーにせず `PickResult::Cancelled` 等で返す（08 共通 §2.3）。
 - トレイトのメソッドはパニックしない契約とする。実装側でパニックが起きた場合は呼び出し側（M-003）の `catch_unwind` で `Internal` に変換される。

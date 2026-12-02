@@ -64,6 +64,8 @@
 3. 各ビューの `paint` を呼ぶ。フォーカス中の領域に 1 DIP の `focus_border`。
 4. ステータスバー（§4.5）。
 
+- 実装の注記（単位 #4：specs/004-tab-management R-10）：タブバーは `shell/tabbar.rs`（純粋な配置・当たり判定・`ensure_visible`・`step`）。タブ幅は `clamp(表示名の幅 + 40, 80, 240)`、はみ出すときだけ左右の矢印（各 20 DIP）、閉じる位置は `●`／`×`。ツールチップは OS のホバー（タイマー無し）でタブの 4 DIP 下に、クライアント領域内へ自前で描く。`popup_owner { MenuBar, Tab(id) }` でタブの右クリックメニュー（閉じる／保存／名前を付けて保存／─／パスのコピー）を振り分ける。パスのコピーは単位 #5 まで無効。
+
 ### 4.3 `Shell::on_input`
 #### 概要
 キー・マウスを受け、ショートカット判定（M-034）→ フォーカス中のビューの順に渡す。
@@ -85,6 +87,9 @@
 4. 分割線のドラッグ・Ctrl+Shift+←→（16 DIP）でパネルの大きさを変える（`view.resize_panel`）。
 5. F6／Shift+F6 は表示中の領域（ツリー → エディタ → ターミナル）を巡回する。
 6. それ以外はフォーカス中のビュー（またはオーバーレイ）の `on_input` に渡す。
+
+- 実装の注記（単位 #1）：`Shell::on_key_down`／`on_key_up`／`on_menu_result` は `InputResult { commands, open_menu, repaint, handled }` を返す。app のコントローラーが `commands` を dispatch し、`open_menu` を `Window::popup_menu` に渡す。`ViewFocusNext`／`ViewFocusPrev` は Shell 内で適用し、`commands` に含めない。
+- 実装の注記（単位 #1）：ポップアップ表示中の Alt の離しはメニューのループに吸われる。そのため、Alt 押下中の状態（アクセスキーの下線）は、メニューの結果を受けた時点と、Alt 修飾の無いキーを受けた時点で解除する。
 
 ### 4.4 `Shell::open_menu`
 - 07 共通 §3.7 のメニューを `MenuDef`（M-034）から作り、`Window::track_popup_menu`（オーナードロー、テーマの配色）で表示する。実行できない項目はグレー（`Command::is_enabled(&AppState)`）。
@@ -123,3 +128,8 @@ enum StatusSlot { Empty, Warning(Message), Info { msg: Message, sticky: bool } }
 ## 6. エラーハンドリング
 - 描画の失敗（デバイス喪失）は M-022 が処理し、本モジュールは全体を無効化して再描画する。
 - 範囲外のパネルの大きさは範囲内に収める（エラーにしない）。最小ウィンドウ 480 × 320 は M-021 が `WM_GETMINMAXINFO` で守る。
+
+## 改訂履歴
+| バージョン | 日付 | 変更内容 | 承認者 |
+| -- | -- | -- | -- |
+| 1.1 | 2026-11-28 | 単位 #1（001-app-shell-skeleton）の実装に合わせて具体化を注記（InputResult、Alt 押下状態の解除） | — |

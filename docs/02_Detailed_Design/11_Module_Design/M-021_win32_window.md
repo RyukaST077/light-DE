@@ -27,7 +27,7 @@
 | -- | -- |
 | `Result<Win32Window, PlatformError>` | ウィンドウ（`Window`・`UiWaker` を実装） |
 #### 処理フロー
-1. `RegisterClassExW`（`CS_DBLCLKS`、背景ブラシなし、アイコンはリソース）。
+1. `RegisterClassExW`（`CS_DBLCLKS`、背景ブラシなし、アイコンはリソース）。ウィンドウクラス名は `ULIDE.Main`（単位 #1 の実装）。
 2. `MonitorFromPoint(カーソル位置)` → `GetMonitorInfoW` の作業領域の 80%（最大 1,600 × 1,000 DIP、`GetDpiForMonitor` で物理ピクセルへ）を中央に置く（07 共通 §3.1）。
 3. `CreateWindowExW(WS_OVERLAPPEDWINDOW)` を **非表示のまま** 作る（仮置き M-38: 最初のフレームを描く前に表示すると白い画面が一瞬出る）。
 4. `DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE, dark)`。
@@ -37,7 +37,7 @@
 #### 概要
 03 §6.2 の「1 枚目の描画（10 ms）」と「表示・アクティブ化（35 ms）」の区間。編集可能状態（NFR-001 の終点）を作る。M-022 の描画器は、M-001 の手順 6 で作成済み。
 #### 処理フロー
-1. 非表示のまま、M-022 の `prerender(|r, rect| handler.paint(r, rect))` で、1 枚目を画面 1 枚分のメモリ DC に描き終える（仮置き M-38）。
+1. 非表示のまま、先にハンドラーへ最初のクライアントサイズを `resized` で通知してから（単位 #1 の実装：レイアウトを確定させるため）、M-022 の `prerender(|r, rect| handler.paint(r, rect))` で、1 枚目を画面 1 枚分のメモリ DC に描き終える（仮置き M-38）。
 2. `DwmSetWindowAttribute(DWMWA_TRANSITIONS_FORCEDISABLED, TRUE)` で DWM の表示アニメーションを止める（M-38）。
 3. `ShowWindow(SW_SHOWNORMAL)`。
    - この中でウィンドウがアクティブ化される。フォーカスの設定と入力の仕組みの初期化で、Phase 0 では約 25〜35 ms かかった。
@@ -53,10 +53,10 @@
 ### 4.4 ウィンドウプロシージャ（`WinEvent` への変換）
 | メッセージ | 扱い |
 | -- | -- |
-| `WM_PAINT` | `BeginPaint` → M-022 の `paint_frame(hdc, rcPaint, |r, band| handler.paint(r, band))` → `EndPaint`。M-022 が無効領域を帯に分け、帯ごとに `handler.paint` を呼んで描き、転送する。`ULIDE_PERF_INPUT_LOG` があれば（M-05）、`EndPaint` の後に `GdiFlush` → QPC を取り、待っている入力の受信時刻と組にして記録する |
+| `WM_PAINT` | `BeginPaint` → M-022 の `paint_frame(hdc, rcPaint, |r, band| handler.paint(r, band))` → `EndPaint`。M-022 が無効領域を帯に分け、帯ごとに `handler.paint` を呼んで描き、転送する。`ULIDE_PERF_INPUT_LOG` があれば（M-05）、`EndPaint` の後に `GdiFlush` → QPC を取り、待っている入力の受信時刻と組にして記録する。単位 #16（specs/012-fast-full-repaint）：`ULIDE_PERF_READY` と `ULIDE_PERF_PAINT_LOG` の両方があるときだけ（`perf::prof_enabled()` の 1 回の分岐）、`BeginPaint` の前に `prof_paint_begin`（QPC・較正のループ・`QueryThreadCycleTime`）、`EndPaint` → `GdiFlush` の後に `prof_paint_end(t1, flush)` で 1 回の描き直しの段階別の記録を残す（入力ログの `done` と同じ `t1`）。`WM_KEYDOWN`・`WM_CHAR` の処理時間も記録に足す。`WM_DESTROY` で JSON Lines に書き出す（上限 10,000 件） |
 | `WM_ERASEBKGND` | 1 を返す（消去しない） |
-| `WM_SIZE` | M-022 のリサイズ → `handler.resized(size_dip)` |
-| `WM_DPICHANGED` | 推奨矩形（`lParam`）へ `SetWindowPos` → M-022 の DPI 変更 → `handler.dpi_changed(dpi)`（FR-041） |
+| `WM_SIZE` | M-022 のリサイズ → `handler.resized(size_dip)`（単位 #1 の実装：その後、プラットフォーム側でも全体を無効化する） |
+| `WM_DPICHANGED` | 推奨矩形（`lParam`）へ `SetWindowPos` → M-022 の DPI 変更 → `handler.dpi_changed(dpi)`（FR-041）。単位 #1 では提示された矩形の適用と全体の無効化だけを行う（フォント・レイアウトの追従は単位 #2） |
 | `WM_GETMINMAXINFO` | 最小 480 × 320 DIP（現在の DPI で物理ピクセルへ） |
 | `WM_KEYDOWN`／`WM_SYSKEYDOWN` | `KeyEvent { vk, ctrl, shift, alt, repeat }`。`handler.key()` が処理済みを返したら 0 を返す。Alt 単独の押下→離しで他のキーを挟まなかった場合と F10 は `MenuActivate`（07 共通 §3.6）。Alt+F4・Alt+Space は `DefWindowProcW` へ。`ULIDE_PERF_INPUT_LOG` があれば（M-05）、`WM_KEYDOWN` の受信時の QPC を「待っている入力」に加える |
 | `WM_CHAR` | 上位サロゲートは保持し、次の下位サロゲートと結合して `TextInput(String)`。制御文字（0x00〜0x1F、0x7F）はキーで処理済みのため捨てる |
@@ -147,7 +147,19 @@ struct WindowState {
     dpi: u32,
 }
 ```
+- 実装の注記（単位 #1：A-017）：`WindowHandler` は `ulide-platform` の `ui` モジュールに置く（M-020 §4.1）。各メソッドは `win: &dyn Window` を引数で受け取る（`ui` が `platform-win32` に依存しないため）。上のシグネチャは概念を示し、実際の引数は `win` が加わる。
+- 実装の注記（単位 #1：A-019）：`popup_menu`・`close` は、ハンドラーの借用を外した後に実行する後回し処理（deferred action）とする。`TrackPopupMenuEx`・`DestroyWindow` はメッセージを同期で送り返すため、借用中に呼ぶと再入するのを避ける。
 
 ## 6. エラーハンドリング
 - `RegisterClassExW`・`CreateWindowExW` の失敗：`Internal` を返し、M-001 が `MessageBoxW` で示して終了（描画できないため：I-23 と同じ扱い）。
 - ウィンドウプロシージャ内のパニックはフックでエラーログを書いて終了する（UI スレッドのパニック：00_Module_Common §1.3）。ウィンドウプロシージャを越えて巻き戻さないよう、各ハンドラ呼び出しを `catch_unwind` で囲み、捕まえたら `std::process::abort` の前にログを書く。
+
+## 改訂履歴
+| バージョン | 日付 | 変更内容 | 承認者 |
+| -- | -- | -- | -- |
+| 1.1 | 2026-11-28 | 単位 #1（001-app-shell-skeleton）の実装に合わせて具体化を注記（ウィンドウクラス名、show_and_first_paint、WM_SIZE・WM_DPICHANGED、A-017、A-019） | — |
+| 1.2 | 2026-11-28 | 単位 #2 の実装に合わせた注記（WM_CHAR・ホイール・タイマー・WM_CAPTURECHANGED・WM_DPICHANGED の全手順・EditorProbe・入力ログ） | — |
+| 1.3 | 2026-11-28 | 単位 #3（003-file-open-save）の実装に合わせて注記（後回しのダイアログの待ち行列、WM_APP_NOTIFY の再ポスト、.opened の位置） | — |
+| 1.4 | 2026-11-29 | 単位 #5（specs/005-clipboard-ime）の実装に合わせて注記（マウス押下・WM_KILLFOCUS の前の CPS_COMPLETE、focus_changed、ime_complete の後回し、`WM_APP + 0x52` A-019） | — |
+| 1.5 | 2026-11-30 | 単位 #16（specs/012-fast-full-repaint）の実装に合わせて注記：`WM_PAINT` の段階別の記録（`ULIDE_PERF_PAINT_LOG`、測定モードだけ） | — |
+| 1.6 | 2026-12-03 | 単位 #11（specs/011-recovery-errlog）の実装に合わせて注記（`WM_QUERYENDSESSION` の `session_ending`、測定時だけの `WM_APP + 0x54`＝内部エラーの注入 A-011・A-030） | — |

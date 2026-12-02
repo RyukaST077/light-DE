@@ -3,7 +3,7 @@
 ← FNC-008、SCR-018、IF-009、TBL-004、FR-009、BRL-008、ADR-017、03 §6.4、§10.1 ／ → [M-028 win32_fs](M-028_win32_fs.md)、[M-003 workers](M-003_workers.md)、[M-001 app_main](M-001_app_main.md)
 
 ## 1. 概要
-エラー・警告・パニックを TBL-004 の書式でエラーログに追記する。UI スレッドは記録をチャネルに送るだけで、ディスク I/O はログ専用スレッドが行う（00_Module_Common §1.5、§1.6）。ファイルの内容・編集内容・検索語・ターミナルの入出力・操作履歴は書かない（FR-009）。
+エラー・警告・パニックを TBL-004 の書式でエラーログに追記する。UI スレッドは記録をチャネル（実装は待ち行列：下記 §4.2 の注記、deviations.md #27）に送るだけで、ディスク I/O はログ専用スレッドが行う（00_Module_Common §1.5、§1.6）。ファイルの内容・編集内容・検索語・ターミナルの入出力・操作履歴は書かない（FR-009）。
 
 ## 2. パッケージ/配置
 - **Package**: `ulide-core`
@@ -61,7 +61,7 @@
 - 単位 #11 の注記（R-15、A-009、A-026）：メソッド名は `ErrLog::write_sync(rec)`（引数は `info`・`backtrace` ではなく整形前の `Record`）。**重複抑止（`Dedup`）を通さず**、呼んだスレッドで 4.3 の手順を行う（パニックの記録を落とさない）。スレッド名は `main`・`ulide-worker-io`・`ulide-worker-scan`・`other` の**固定の名前だけ**（`detail="thread=main"` など）で、パニックの文言・場所（ファイル名・行）は書かない（文言には切り出した対象の文字列＝ファイルの内容が入りうる：FR-009）。スタックは `std::backtrace` ではなく platform-win32 の `capture_frames(skip, max=64)`（`RtlCaptureStackBackTrace`＋`GetModuleHandleExW`＋`GetModuleFileNameW` のファイル名だけ）で `Frame { module, offset }` の列にする（記号の解決のコードを引き込まず、strip した exe でも同じ形になる）。ワーカーのパニックは `record`（非同期）で `worker_panic` を書く。ログ専用スレッド自身のパニックはフックが何もしない（再帰の防止）。
 
 ### 4.5 `ErrLog::flush(timeout)`
-正常終了時に、チャネルに残った記録を最大 200 ms 待って書き切る。
+正常終了時に、チャネル（実装は待ち行列：deviations.md #27）に残った記録を最大 200 ms 待って書き切る。
 
 ## 5. 内部構造
 ```rust

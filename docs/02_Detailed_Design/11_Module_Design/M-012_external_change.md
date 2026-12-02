@@ -61,6 +61,8 @@ IF-002 の変更通知と保存前の再確認（ASM-109）から、タブで開
 - `reload`：`Reload` を出す。成功したら保存済み・Undo 履歴と退避内容を破棄（M-014 `remove_entry`）。開けない場合は E-101〜103 を表示して競合のまま（SCR-010 §4）。
 
 ### 4.4 `update_watch_targets(workspace_root, tabs, watch)`
+
+監視対象は参照数ではなく「望む集合」との差だけを登録・解除する。除外先に開いたタブがある場合は親フォルダを個別に監視する（R-06・A-003）。
 タブの追加・削除・パス変更のたびに呼ぶ。ワークスペース外のタブのパスの親フォルダを集め、参照数で `FsWatch::watch(dir, recursive=false, filter)`／`FsWatch::unwatch(id)` を呼ぶ（参照数 0→1 で watch、1→0 で unwatch）（IF-002 §3）。
 
 ## 5. 内部構造

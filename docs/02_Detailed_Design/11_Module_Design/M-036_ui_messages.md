@@ -47,7 +47,7 @@
 | `Open` | `InvalidEncoding` | E-101 |
 | `Open` | `TooLarge { size }` | E-102（{size} を 3 桁区切り） |
 | `Open` | `Platform(_)` | E-103 |
-| `Save`／`SaveAs` | すべて（`Cancelled` を除く） | E-104（`ReplaceFileW` のバックアップが残った場合は補足を追加：IF-009 §5） |
+| `Save`／`SaveAs` | すべて（`Cancelled` を除く） | E-104（バックアップは作らなくなったため補足は発生しない：PO 判断 2026-11-29、IF-009 §5） |
 | `OpenFolder` | `Platform(_)` | E-201 |
 | `CreateFile`／`CreateFolder`／`Rename` | `InvalidName(reason)` | E-202（{名前の理由}＝§4.3） |
 | `CreateFile`／`CreateFolder`／`Rename`／`Delete` | `Platform(_)` | E-203（{作成／名前変更／削除}を操作から） |

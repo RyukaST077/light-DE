@@ -9,6 +9,7 @@
 - **Package**：`ulide-app`（bin、実行ファイル名 `ulide.exe`：仮置き M-01）
 - **File**：`crates/app/src/main.rs`
 - **リンカ設定**：`build.rs` でマニフェスト（`asInvoker`、PerMonitorV2、comctl32 v6、`activeCodePage=UTF-8`）とバージョン情報を埋め込む。`/SUBSYSTEM:WINDOWS`、`/DELAYLOAD:shell32.dll;ole32.dll;comdlg32.dll;propsys.dll`（03 §6.2）。
+- 実装の注記（単位 #3）：遅延ロードに `comctl32.dll`・`bcrypt.dll` を加える。`/DELAYLOAD` は `windows` crate の raw-dylib でも効いたため、A-014 の手動解決は不要（R-09）。
 
 ## 3. 依存関係 (Dependencies)
 - `ulide_platform_win32::Win32Platform`：OS 実装一式の生成（M-021〜M-028）
@@ -45,9 +46,9 @@
 | 9 | `window.run_message_loop()`（M-021）。`WM_QUIT` まで戻らない | — |
 | 10 | 終了処理（§4.2） | — |
 
-### 4.2 shutdown（内部関数）
 - 単位 #11 の注記（specs/011-recovery-errlog、R-03、R-04、A-002、A-003、A-008）：手順 4 の `instance_id` の生成・自フォルダ `recovery\<instance_id>\`・`lock` の作成は起動時には行わず、**最初の退避**（ワーカーの `Store::ensure_dir`）で作る。一度も編集しない起動ではデータ領域に何も書かず、手順 4 の予算（3 ms）も使わない。W-101 は起動時ではなく最初の退避の機会（作れなかったとき）に出し、以後も次の退避の機会に作り直す。手順 8 は最初の描画の後（`fire_perf_open` と同じ位置）に `<データ領域>\recovery` の有無を `stat` で 1 回だけ調べ、**あるときだけ** `Job::Recovery`（走査）を `Lane::Io` に出す（無ければワーカーのスレッドも作らない）。
 
+### 4.2 shutdown（内部関数）
 #### 概要
 M-016 の終了手順で「終了可」となり `PostQuitMessage` された後の後片付け。
 
@@ -58,9 +59,9 @@ M-016 の終了手順で「終了可」となり `PostQuitMessage` された後�
 4. ログワーカーの書き込み待ちを最大 200 ms（TBL-004 のミューテックス待ちと同じ上限）。
 5. M-026 の `WindowJob::terminate_all()` を呼んでからプロセス終了。呼べなかった場合も、ジョブオブジェクトのハンドルはプロセス終了で閉じられ、残った子プロセスを OS が終了する（ADR-008）。
 
-### 4.3 panic_hook（内部関数）
 - 単位 #11 の注記（specs/011-recovery-errlog、R-10、A-005）：手順 3 は `Instance::remove` ではなく、手順 2 の前に出す `Job::Recovery(Finish { keep })`（`keep` ＝未保存のタブがある）で行う（手順 2 の最大 1 秒の待ちの中で終わる）。`keep=false` はロックを閉じて自フォルダを削除し、`recovery\` が空なら `recovery\` も削除する。`keep=true`（単位 #14 の確認が入る前に未保存のまま閉じられた場合）はまだ退避していない未保存のタブを先に退避してからロックだけを閉じ、フォルダとエントリは残す（次の起動の復元確認の対象）。
 
+### 4.3 panic_hook（内部関数）
 #### 概要
 UI スレッドのパニックを記録して終了する（00_Module_Common §1.3）。
 
@@ -69,9 +70,9 @@ UI スレッドのパニックを記録して終了する（00_Module_Common §1
 2. UI スレッドの場合：`errlog::write_sync(Level::Error, "app", "panic", 位置, バックトレース)`（M-015。ログワーカーを経由せず同期で書く）。
 3. `std::process::abort()`。退避フォルダは残るため、次回起動時に SCR-007 で復元できる（NFR-011）。
 
-## 5. 内部構造 (Struct/Member)
 - 単位 #11 の注記（specs/011-recovery-errlog、R-15、A-009、A-026）：フックは `main` の最初（ウィンドウの作成の前）に登録する。手順 1 は「ログ専用スレッド（`ulide-errlog`）自身なら何もしない」（再帰の防止）とし、ワーカーのパニックも**記録だけ**する（記録は `record` で非同期。`catch_unwind` による `Internal`（E-901）への変換は M-003 のまま）。手順 2 の記録は `module=panic`、`event=ui_panic`／`worker_panic`、`kind=Internal`、`detail=Text("thread=<固定のスレッド名>")`、バックトレースは `ulide_platform_win32::capture_frames(skip=2, max=64)`（`RtlCaptureStackBackTrace`＋`GetModuleHandleExW`＋`GetModuleFileNameW` のファイル名だけ）で得た `<モジュール名>+0x<オフセット>` の列。**パニックの文言・場所（ファイル名・行）は書かない**（文言には切り出した対象の文字列＝ファイルの内容が入りうる：FR-009）。UI スレッドは `ErrLog::write_sync`（ログ専用スレッドを経由せず、重複抑止も通さず同期に書く）、それ以外は `record`。既定のフック（標準エラーへの出力）は呼ばない。
 
+## 5. 内部構造 (Struct/Member)
 ```rust
 /// 起動時に保持し、初回描画後にステータスバーへ出す警告
 struct StartupNotices {

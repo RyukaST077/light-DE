@@ -21,6 +21,26 @@ Release ビルドの IDE を別プロセスとして起動し、TBL-005 §2.6 �
 - `windows`（DXGI、Toolhelp、ProcessStatus、Pdh、Threading、Input）
 - M-038 perf_verdict：判定・記録・RPT-001 の出力
 - 測定対象の IDE（M-001）が読む環境変数（§4.1、仮置き M-06）
+- 実装の注記（単位 #2）：IDE との測定用の窓口は次のとおり（`ULIDE_PERF_READY` があるときだけ有効）。
+  - `ULIDE.EditorProbe`／`WM_APP + 0x50`：IDE はウィンドウのプロパティ `ULIDE.EditorProbe` を付ける。perf は `SendMessageTimeoutW(WM_APP + 0x50, wParam＝perf のメッセージ専用ウィンドウ、lParam＝行（1 始まり、0＝なし）)` で要求し、IDE は `WM_COPYDATA`（`dwData = 0x554C4944`）の JSON 1 行で返す。内容そのものは含めない。項目は `hash`・`len`・`lines`・`line`・`col`・`sel`・`top`・`dpi`・`line_len`・`line_hash` に、E2E のクリック位置・画素の判定用の `text_left`・`text_top`・`line_h`（DIP）を加える（A-017、A-021）。
+  - `dpi --simulate <dpi>`：`WM_APP + 0x51`（測定時だけ IDE が受ける）で表示スケールの変更を模擬し、WM_DPICHANGED の処理全体（DPI の保持・行の高さ・行の間隔・状態の保持・復帰）を判定する。実際の表示スケールの切り替えは人が行う確認として残す（specs/002 A-018、A-032）。
+  - `ULIDE_PERF_INPUT_LOG`：§4.1 のとおり（入力遅延は `latency` サブコマンドが使う）。
+  - サブコマンドの追加：`e2e --only edit|shell`（編集の E20〜E34／単位 #1 の E01〜E13 だけ）、`latency`（§4.3 の入力遅延の手順）、`dpi [--attach]`（DPI・行の間隔・ぼやけの判定）。`idle` の出力に `exe_bytes`（NFR-003）を加える（A-029）。
+- 実装の注記（単位 #3）：
+  - サブコマンドの追加：`open`・`savekill`、`latency --during-open`、`e2e --only file`（ファイルの開閉・保存の E40〜E59）。
+  - プローブ（`WM_APP + 0x50` の返答）に `doc`・`dialog`・`dialog_kind`・`notice`・`load_done_qpc` を加える（R-13）。
+- 実装の注記（単位 #5：specs/005-clipboard-ime）：
+  - サブコマンドの追加：`e2e --only clip`（クリップボードの E80〜E90）、`e2e --only ime`（日本語 IME の E91〜E99）、`ime [--cycles 30] [--shots]`（変換→確定の往復を繰り返し、確定の成否・二重挿入・候補ウィンドウの位置・IME の遅延・メモリを判定する）。
+  - プローブに `ime` のオブジェクトを加える（変換中の文字列のハッシュと長さだけ。文字列そのものは含めない：EditorProbe.ime、M-020 §4.1）。
+  - `WM_APP + 0x52`：IME のオン（wParam＝1。元の状態を保存）／元に戻す（wParam＝0）。測定時だけ IDE が受ける。`0x51` は DPI の模擬が使っているため（A-019）。
+  - 入力ログ（`ULIDE_PERF_INPUT_LOG`）に `ime_samples`（`kind = 1`：`WM_IME_COMPOSITION` の受信 → 描画完了の組）を加える。
+- 実装の注記（単位 #7：specs/007-find-replace）：
+  - サブコマンドの追加：`e2e --only find`（検索・置換の E115〜E133）、`findperf`（検索・置換の測定）。
+  - プローブに `find` を加える（件数・状態・矩形だけで、検索語・置換語・本文は含めない）。バーが閉じているときは JSON の末尾を `,"find":null` で終える（A-019）。
+  - E131 の IME の切り替えは `WM_APP + 0x52`（単位 #5）を使う。`0x51` は DPI の模擬（A-027）。
+
+- 単位 #8 の注記（specs/008-workspace-file-tree、R-14、A-019）：probe JSON に `tree`・`quick_open`・`marks`（`tree`・`index`・`cands` の時刻）を足した。サブコマンド `treeperf`（TP1〜TP5）と `idle --s2`・`latency --s2`、E2E の E134〜E158（`e2e --only tree`）を足した。
+- 単位 #9 では `e2e --only ops`（E159〜E183）と `treeopperf`（TO1〜TO9）を追加する。probe は `tree.op`・`tree.editing`・`tabs[].missing`・`popup`・`marks.treeop` を返し、名前入力は文字数・選択範囲・行位置などの状態だけを記録する（specs/009-tree-file-ops、R-12）。
 
 ## 4. 公開メソッド/関数定義
 ### 4.1 `launch`（IDE の起動）
@@ -58,6 +78,15 @@ Release ビルドの IDE を別プロセスとして起動し、TBL-005 §2.6 �
 | L1 | S2 で「Ctrl+P → ファイル名 → Enter → 入力 → Ctrl+S → Ctrl+W」「Ctrl+@ → `dir` → Alt+T, C」を 8 時間繰り返す | `soak_mem_ratio`（開始時と 8 時間後のアイドル時メモリ） |
 | （サイズ） | ビルド成果物と展開済みパッケージ | `exe_size_bytes`、`install_size_bytes` |
 
+- 実装の注記（単位 #4：specs/004-tab-management contracts/perf-cli.md）：`e2e --only tab`（E60〜E79）、`latency --tab-switch`、`tabmem`、`idle --tabs N --dirty K` を追加。プローブに `tabs`／`active`／`tabbar`／`hover`／`tooltip`／`dialog_target` を加える（表示名だけで、パスは含めない）。E57 の期待値は「新しいタブが開く（C-004 なし）」に変更（A-016）。E12 は Ctrl+W を何もしないキーから外す（タブを閉じるため）。
+
+- 単位 #16 の注記（PO 判断 2026-12-01）：**描画の速さの予算は、CPU を温めた条件で判定する**。
+  - SC：`findperf` の sync、`latency --page`、`latency --tab-switch`。
+  - 条件：測定ツールが別の物理コアの CPU を回し続ける。`--warm other` で、空回しは測定ツールの中だけ、IDE は回さない。
+  - 通常（`--warm none`、CPU が冷えた）の値も参考として記録する。開発機では CPU のアイドル復帰で p95 が 2〜4 倍になる（specs/012-fast-full-repaint research.md R-20）。
+  - 文字入力の後退の確認は、同じ時間帯に変更前の IDE（`--exe`）と交互に測って比べる。
+  - アイドル復帰の影響は、基準機 DEP-001 で確かめ直す。
+
 ### 4.3 プローブ（測り方）
 | 指標 | 方法 |
 | -- | -- |
@@ -93,6 +122,8 @@ Release ビルドの IDE を別プロセスとして起動し、TBL-005 §2.6 �
 | H1 ファイル | 50,000,000 バイト（上限ちょうど。BRL-008） |
 - 生成先は一時フォルダ。毎回同じ内容を作り直す（仮置き M-57: リポジトリに大きなファイルを置かない。シード固定で再現性を保つ）。
 
+- 単位 #8 の注記（specs/008-workspace-file-tree、R-14）：S2（ASM-071 の合成プロジェクト）と E2E 用の `ws_a`・`ws_b`・大きなフォルダを固定シードで生成し、ハッシュを確かめる（S2 の生成物のハッシュ `0x35f876a75780166d`）。
+
 ### 4.6 `run`
 1. ビルド成果物のサイズを測る。
 2. シナリオごとに §4.2 を実行。各試行の後に IDE を `WM_CLOSE` で終了させ、5 秒で終わらなければ強制終了して失敗 1 回。
@@ -110,3 +141,13 @@ pub struct RawMetric { pub metric: &'static str, pub scenario: &'static str, pub
 ## 6. エラーハンドリング
 - 試行の失敗（起動しない、イベントが来ない、遅延の変化が検出できない、強制終了）は `failures` に数え、判定は M-038 が BRL-018 で `indeterminate` にする（EX-031）。測定は中断しない。
 - ハーネス自体の失敗（権限・Desktop Duplication を作れない等）は終了コード 2 でジョブを失敗にする。データ領域の退避フォルダは必ず元に戻す（`Drop` で戻す）。
+
+## 改訂履歴
+| バージョン | 日付 | 変更内容 | 承認者 |
+| -- | -- | -- | -- |
+| 1.1 | 2026-11-28 | 単位 #2 の実装に合わせた注記（EditorProbe の項目、入力ログ、e2e --only・latency・dpi、idle の exe_bytes） | — |
+| 1.2 | 2026-11-28 | 単位 #3（003-file-open-save）の実装に合わせて注記（open・savekill・latency --during-open・e2e --only file、probe の doc／dialog／dialog_kind／notice／load_done_qpc R-13） | — |
+| 1.3 | 2026-11-29 | 単位 #5（specs/005-clipboard-ime）の実装に合わせて注記（e2e --only clip／ime、ime サブコマンド、probe の ime、`WM_APP + 0x52`、入力ログの ime_samples） | — |
+| 1.4 | 2026-11-30 | 単位 #7（specs/007-find-replace）の実装に合わせて注記（e2e --only find の E115〜E133、`findperf`、probe の `find`、E131 は `WM_APP + 0x52` A-019・A-027） | — |
+| 1.5 | 2026-11-30 | 単位 #16（specs/012-fast-full-repaint）の実装に合わせて注記：`paintprof --scenario find\|page\|tab [--samples] [--gap] [--warm none\|pin\|sibling\|other] [--no-dup]`（`ULIDE_PERF_PAINT_LOG` の段階別の記録と入力ログを突き合わせ、速い・遅い標本の集計・待ち行列・較正との相関を出す。`--warm` は測定ツールの中だけで CPU を固定・空回しする）、`e2e --only repaint`（E233〜E242：操作の直後とウィンドウ全体の描き直しの後の画面が画素単位で一致）、`latency`・`findperf` のシナリオの準備を関数に分けて共有（受入のコマンドの引数・既定値・判定は不変） | — |
+| 1.6 | 2026-12-01 | 単位 #16 の PO 判断 2026-12-01 を注記（§4.2：描画の速さの予算は `--warm other` で判定し、冷えた CPU の値は参考。`findperf`・`latency --page`／`--tab-switch` に `--warm`） | PO |

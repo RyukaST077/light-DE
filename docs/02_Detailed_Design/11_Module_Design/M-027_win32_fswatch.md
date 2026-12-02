@@ -47,6 +47,8 @@ IF-002 のファイル変更通知を実装する（`FsWatch` トレイト）。
 4. 「終了」の指示で全監視を `CancelIoEx` して閉じ、スレッドを終える。
 
 ## 5. 内部構造 (Struct/Member)
+
+保存処理の `.tmp-`＋16進数字8桁の一時名は除外する。通知のまとまりは監視対象ごとに 4,096 項目を上限とし、超えた場合はあふれを伝える。
 ```rust
 pub struct Win32FsWatch { port: OwnedHandle, thread: Option<JoinHandle<()>>, next_id: AtomicU32 }
 

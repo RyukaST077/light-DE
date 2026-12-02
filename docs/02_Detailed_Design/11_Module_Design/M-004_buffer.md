@@ -48,6 +48,7 @@
 1. バイト位置 → ropey の文字位置へ変換（`byte_to_char`）。
 2. `remove` の前に削除される文字列を取り出して `Edit` に入れる。
 3. `revision += 1`（00_Module_Common §1.4 の古い結果の判定に使う）。
+- 単位 #7 の注記（specs/007-find-replace、R-04）：`Buffer::replace(range, text) -> Edit` を足す。削除と挿入を 1 つの `Edit`（`removed`・`inserted` の両方）で返し、置換 1 件を Undo の 1 要素にする。`revision` は削除と挿入の両方をしたとき 2 増える（片方だけなら 1）。`Edit.revision` は処理後の最終値。
 
 ### 4.4 行と改行
 | 関数 | 説明 |
@@ -69,6 +70,8 @@
 | `next_word(byte) / prev_word(byte)` | Unicode の単語境界（Ctrl+←→、Ctrl+BackSpace、ダブルクリック：仮置き S-25） |
 
 - 書記素の判定は、該当行の周辺だけを取り出して行う（rope 全体を走査しない：NFR-005）。
+- 実装の注記（単位 #2、R-03）：単語の移動先は次のとおり。Ctrl+→＝次の「空白以外の区間」の先頭（行末なら次の行の先頭）、Ctrl+←＝前の「空白以外の区間」の先頭（行頭なら前の行の末尾）。区間の切れ目は UAX #29 のまま（A-007）。行の残りが空白だけなら Ctrl+→ は行末、前が空白だけなら Ctrl+← は行頭（A-030）。
+- 実装の注記（単位 #2、A-027）：`insert`／`remove` の位置が要求するのは文字境界だけ。書記素境界は editor（M-006）が保証する（Undo で CRLF の CR だけを戻すなど、書記素の内側の位置が正当に生じるため）。
 
 ### 4.6 Buffer::snapshot / Buffer::to_bytes
 | 関数 | 説明 |
@@ -76,6 +79,8 @@
 | `snapshot() -> BufferSnapshot` | rope の O(1) 複製と `bom`・`revision` |
 | `BufferSnapshot::to_bytes(&self) -> Vec<u8>` | 保存用：BOM ありなら `EF BB BF` を先頭に付け、rope のバイト列を続ける（既存の改行は rope にそのまま入っているため変更されない：BRL-002 2）。ワーカー上で呼ぶ |
 | `BufferSnapshot::raw_bytes()` | 退避用：BOM なしのバイト列（TBL-003） |
+
+- 単位 #7 の注記（specs/007-find-replace、R-01）：`Buffer::chunks` と `BufferSnapshot::chunks` を足す（rope のチャンク `&str` の列。検索 `find_all` が rope ではなくチャンクの列を受け取るため。M-007 §4.1）。
 
 ## 5. 内部構造 (Struct/Member)
 ```rust
@@ -107,3 +112,9 @@ pub struct BufferSnapshot { pub rope: ropey::Rope, pub bom: bool, pub revision: 
 ## 6. エラーハンドリング
 - 位置が範囲外・文字境界でない：呼び出し側の不具合として `debug_assert!`。リリースビルドでは最も近い有効な位置に丸める（パニックさせない）。
 - バッファのサイズ制限は持たない（開く時の上限は M-009 の BRL-001。編集で 50 MB を超えても受け付ける：TBL-003 §4）。
+
+## 改訂履歴
+| バージョン | 日付 | 変更内容 | 承認者 |
+| -- | -- | -- | -- |
+| 1.1 | 2026-11-28 | 単位 #2 の実装に合わせた注記（単語の移動先 R-03・A-030、insert／remove の位置の不変条件 A-027） | — |
+| 1.2 | 2026-11-30 | 単位 #7（specs/007-find-replace）の実装に合わせた注記（`Buffer::chunks`、`Buffer::replace` と revision の増え方 R-01・R-04） | — |

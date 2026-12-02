@@ -44,7 +44,7 @@
 | 観点 | 規則 |
 | -- | -- |
 | 通信 | IDE 本体はネットワーク通信をしない（ネットワーク系 crate は cargo-deny で禁止：ADR-014）。IF-006 の HTTPS は CI 環境の `git` が行う |
-| 権限 | OS ユーザーの権限で動く（マニフェスト `asInvoker`）。昇格・権限の付与・ACL の変更をしない（保存時の ACL は `ReplaceFileW` が元のファイルから引き継ぐ） |
+| 権限 | OS ユーザーの権限で動く（マニフェスト `asInvoker`）。昇格・権限の付与・ACL の変更をしない（保存時の DACL は、元のファイルが保護された DACL または明示的な ACE を持つときだけ IDE が元のファイルから一時ファイルへ写す。継承だけなら同じフォルダの一時ファイルが同じ ACL を継承する。所有者・SACL は引き継がない：IF-009 §3.3） |
 | 実行 | ファイルを開く操作で `ShellExecuteW` 等の実行・関連付け起動 API を呼ばない（FR-068、BRL-017）。プロセスを起動するのは IF-001（設定されたシェル）だけ |
 | 実行ファイルの探索 | IF-001 のシェルは IDE が自分でフルパスに解決してから起動する（カレントフォルダ・ワークスペース内の同名ファイルを拾わない：IF-001 §3） |
 | DLL の読み込み | 起動直後に `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` を呼び、遅延読み込みの DLL もシステムフォルダからだけ読む（仮置き I-01: 作業フォルダ・ワークスペースに置かれた同名 DLL の読み込みを防ぐ） |
@@ -76,7 +76,7 @@ OS から返るエラーを、IDE のエラー種別（kind：TBL-004 §2.1）�
 | -- | -- |
 | NotFound | `ERROR_FILE_NOT_FOUND`(2)、`ERROR_PATH_NOT_FOUND`(3)、`ERROR_INVALID_DRIVE`(15)、`ERROR_BAD_NETPATH`(53)、`ERROR_BAD_NET_NAME`(67) |
 | PermissionDenied | `ERROR_ACCESS_DENIED`(5)、`ERROR_WRITE_PROTECT`(19)、`ERROR_PRIVILEGE_NOT_HELD`(1314)、`E_ACCESSDENIED` |
-| Locked | `ERROR_SHARING_VIOLATION`(32)、`ERROR_LOCK_VIOLATION`(33)、`ERROR_USER_MAPPED_FILE`(1224)、`ERROR_UNABLE_TO_REMOVE_REPLACED`(1175) |
+| Locked | `ERROR_SHARING_VIOLATION`(32)、`ERROR_LOCK_VIOLATION`(33)、`ERROR_USER_MAPPED_FILE`(1224) |
 | DiskFull | `ERROR_HANDLE_DISK_FULL`(39)、`ERROR_DISK_FULL`(112)、`ERROR_DISK_QUOTA_EXCEEDED`(1295) |
 | InvalidName | `ERROR_INVALID_NAME`(123)、`ERROR_BAD_PATHNAME`(161)、`ERROR_FILENAME_EXCED_RANGE`(206)、`ERROR_DIRECTORY`(267) |
 | AlreadyExists | `ERROR_FILE_EXISTS`(80)、`ERROR_ALREADY_EXISTS`(183) |

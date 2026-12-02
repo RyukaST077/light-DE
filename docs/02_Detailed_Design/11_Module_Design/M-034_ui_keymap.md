@@ -46,6 +46,7 @@
 | Ctrl+X ／ Ctrl+C ／ Ctrl+V ／ Ctrl+A | `EditCut` ／ `EditCopy` ／ `EditPaste` ／ `EditSelectAll` | エディタ |
 | Ctrl+F ／ Ctrl+H | `EditFind` ／ `EditReplace` | 全体 |
 | Ctrl+`VK_OEM_3`（JIS の @） | `ViewToggleTerminal` | 全体（仮置き S-05） |
+| Ctrl+Shift+T（Ctrl+@ の代替） | `ViewToggleTerminal` | 全体（PO 判断 2026-11-28。表示は Ctrl+@ のまま） |
 | Ctrl+B | `ViewToggleTree` | 全体 |
 | Ctrl+Shift+C ／ Ctrl+Shift+V | `TerminalCopy` ／ `TerminalPaste` | ターミナル |
 | F6 ／ Shift+F6 | `ViewFocusNext` ／ `ViewFocusPrev` | 全体 |
@@ -58,9 +59,11 @@
 
 - 修飾の判定は完全一致（Ctrl+Shift+S は Ctrl+S に一致しない）。Ctrl+Y と Ctrl+Shift+Z は同じコマンド（ASM-059）。
 - 受入（AC-076）のため、§4.2 の全行を表駆動の単体テストで確認する。
+- 実装の注記（単位 #1）：Ctrl+@ は JIS 配列の `VK_OEM_3`（'@' キー）を前提とする。101 配列＋日本語 IME では `VK_OEM_3`（'`' キー）が IME により半角/全角（VK 0xF3／0xF4）に変換されて IDE に届かない（単位 #1 の E2E で確認）。代替キーとして Ctrl+Shift+T を追加する（PO 判断 2026-11-28）。英字キーのため IME に奪われず、配列に依存しない。メニューのショートカット表示は先頭の Ctrl+@ のまま。
+- 実装の注記（単位 #5：specs/005-clipboard-ime、A-003）：エディタのコンテキストメニューは、フォーカスがエディタで変換中でないとき、Shift+F10 とアプリケーションキー（`VK_APPS`）で開く（項目と有効／無効は SCR-001 §4.4）。エディタの右クリックでも開く（カーソルは動かさない）。
 
 ### 4.3 ターミナルにフォーカスがあるとき IDE が処理するキー
-Ctrl+`VK_OEM_3`、Ctrl+Tab／Ctrl+Shift+Tab、Ctrl+Shift+C／V、F6／Shift+F6、Alt・F10・Alt＋英字、Alt+F4、Ctrl+Shift+←→（07 共通 §3.6）。これ以外はシェルへ渡す。
+Ctrl+`VK_OEM_3`、Ctrl+Shift+T、Ctrl+Tab／Ctrl+Shift+Tab、Ctrl+Shift+C／V、F6／Shift+F6、Alt・F10・Alt＋英字、Alt+F4、Ctrl+Shift+←→（07 共通 §3.6）。これ以外はシェルへ渡す。
 
 ### 4.4 `menus`
 #### 返り値
@@ -77,6 +80,9 @@ Ctrl+`VK_OEM_3`、Ctrl+Tab／Ctrl+Shift+Tab、Ctrl+Shift+C／V、F6／Shift+F6�
 | アクティブなタブが読み取り専用 | `FileSave`、`EditCut`、`EditPaste`、`EditUndo`、`EditRedo`（`FileSaveAs` は有効） |
 | ワークスペース未選択、またはツリーで何も選択していない | `TreeNewFile`、`TreeNewFolder`、`TreeRename`、`TreeDelete`（ルート選択時は `TreeRename`・`TreeDelete` も無効） |
 | ターミナルが未起動 | `TerminalClose`、`TerminalCopy`、`TerminalPaste` |
+
+- 実装の注記（単位 #1：A-018）：`is_enabled` は `&AppState` ではなく、ui の `CommandContext`（`has_tabs`・`active_read_only`・`workspace_open`・`tree_selection`・`terminal_running`）で判定する。結果は `Command::is_available()`（中身のあるコマンドだけ true）との論理積とする。
+- 単位 #9 では `CommandContext.tree_busy` が `true` の間、作成・名前変更・削除を無効にする。`tree_selection_is_file` は `TreeOpen` の可否判定に使う（R-10、R-11、A-001）。
 
 ## 5. 内部構造
 ```rust
@@ -99,6 +105,9 @@ pub enum Command {
     ConflictKeep(TabId), ConflictReload(TabId),
     RecoveryRestore(EntryId), RecoveryDiscard(EntryId), RecoveryLater,
 }
+// 注記（単位 #2、2026-11-28）：EditorInput／EditorMouse は Command に入れず、EditorView が入力を
+// ulide_core::EditCmd に変換し controller が直接 EditorState::apply を呼ぶ（Command は Copy + Eq を保つ。
+// specs/002-text-editing-basics/assumptions.md A-024）。
 pub enum OpenFrom { Tree, QuickOpen, Dialog, Recovery, Perf }
 pub struct KeyChord { pub vk: u16, pub ctrl: bool, pub shift: bool, pub alt: bool }
 pub enum KeyAction { Run(Command), PassToView, PassToShell }
@@ -106,7 +115,14 @@ pub struct MenuDef { pub title: &'static str, pub access: char, pub items: &'sta
 pub enum MenuItem { Item { label: &'static str, shortcut: Option<&'static str>, cmd: CommandId }, Separator }
 ```
 - 内部コマンド名（07 共通 §5 の `file.open` 等）と列挙子の対応は `Command::name()` で返す（ログ・試験の表示用）。
+- 単位 #9 のツリーメニューは `TreeOpen`（`tree.open`）と `TreeCopyPath`（`tree.copy_path`）を使う。名前入力の確定は `TreeAction::CommitName` で app に渡す（M-031 §4.2）。
 
 ## 6. エラーハンドリング
 - 未定義のキーは `PassToView`（エラーにしない）。
 - 無効なコマンドがメニュー以外（キー）から来た場合は M-002 が何もせずに捨てる（読み取り専用の編集は I-006：仮置き S-27）。
+
+## 改訂履歴
+| バージョン | 日付 | 変更内容 | 承認者 |
+| -- | -- | -- | -- |
+| 1.1 | 2026-11-28 | 単位 #1（001-app-shell-skeleton）の実装に合わせて具体化を注記（is_enabled の CommandContext A-018、Ctrl+@ の前提） | — |
+| 1.2 | 2026-11-29 | 単位 #5（specs/005-clipboard-ime）の実装に合わせて注記（エディタのコンテキストメニューを Shift+F10・アプリケーションキー・右クリックで開く A-003） | — |

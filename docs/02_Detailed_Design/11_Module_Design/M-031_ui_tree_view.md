@@ -53,6 +53,9 @@
 | 右クリック、Shift+F10、アプリケーションキー | コンテキストメニュー：開く（ファイルのみ）／新しいファイル／新しいフォルダ／名前の変更／削除／パスのコピー（仮置き S-31） |
 | 文字キー（名前入力中でない） | 先頭文字が一致する次の兄弟以降の行へ選択を移す（仮置き M-51: エクスプローラーと同じ頭文字ジャンプ。キーボード操作（NFR-020）の補助） |
 
+- 単位 #8 の注記（specs/008-workspace-file-tree、R-08、A-016）：`on_input` は `on_key`・`on_char`（頭文字ジャンプ）・`on_mouse` に分け、`Vec<Command>` ではなく `TreeInput { handled, action: Option<TreeAction> }` を返す。`select`・`reveal`・`row_rect` は単位 #9 から使える公開の関数。
+- 単位 #9 では `TreeAction` に `CommitName`・`CancelName`・`ContextMenu` を追加した。名前入力中は入力欄でキー・文字・IME・入力欄上のクリックを処理し、ツリーのメニュー・展開・折りたたみ・ファイルを開く操作を抑止する（R-09、R-10）。
+
 ### 4.3 `TreeView::name_error`
 - M-002 から E-202 を受けたら、SCR-018 を閉じた後に名前入力へ戻し、入力を保持する（SCR-001 §2.1 No.6）。成功時は名前入力を閉じ、作成・変更後のノードを選択する。新しいファイルはタブで開く（仮置き S-30。M-002 が `file.open_path` を続けて発行）。
 
@@ -73,6 +76,9 @@ enum EditTarget { NewFile { parent: NodeId }, NewFolder { parent: NodeId }, Rena
 struct RowRef { node: NodeId, depth: u16 }
 ```
 - 単一選択のみ（仮置き S-45）。
+
+- 単位 #8 の注記（specs/008-workspace-file-tree、R-08）：表示行は `rows`（展開済みを深さ優先で平らにしたもの）を持ち、列挙の塊が届いたフォルダの範囲だけ `rebuild_range` で差し替える。行 22 DIP・字下げ 16 DIP。
+- 単位 #9 の `NameEdit` は対象・`TextInput`・元の名前を保持する。新規作成は `RowRef` の `F_EDIT` で示す仮の行に、名前変更は対象の行に入力欄を描く（R-09）。
 
 ## 6. エラーハンドリング
 - 名前の検証エラー（E-202）・OS の拒否（E-203）は M-011 が返し、表示は M-036／M-025。ツリーは M-011 の再列挙結果で実際の状態を表示する（FR-047）。

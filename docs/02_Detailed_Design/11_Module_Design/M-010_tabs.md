@@ -36,6 +36,8 @@
 3. 新しいタブを、アクティブなタブの右隣に挿入してアクティブにする（仮置き M-23: 一般的なエディタの挙動。関連するファイルが近くに並ぶ）。
 4. 表示名を付け直す（§4.6）。
 
+- 実装の注記：「一度も編集されていない」は `Tab.ever_edited` の 1 つの印で判定する。編集して Undo で戻した「無題-1」は置き換えない（S-04）。表示名は `display_names()` が付け、同名が複数あるときは「name — 親フォルダ名」、親がドライブ直下なら「C:」にする（S-16）。（単位 #4 で実装：specs/004-tab-management data-model §1・R-01）
+
 ### 4.3 Tabs::on_edited
 #### 概要
 編集（M-006 の `changed`）の後に呼ぶ。保存済み → 未保存。退避の予約は呼び出し側（M-002）が M-014 の `on_edit` を呼ぶ。
@@ -76,6 +78,7 @@
 ### 4.7 Tabs::needs_close_confirm
 #### 概要
 閉じる・終了の確認（SCR-005、SCR-008）の対象かを返す（BRL-006）。未保存・競合のタブは `true`。「ディスク上に無し」のタブも、保存済みの内容であっても `true` とする（仮置き M-22: ディスク上の元のファイルが無いため、閉じるとその内容の唯一の写しが失われる）。
+- 単位 #9 では `Tab.missing` が `true` のタブを、保存済みでも閉じる確認の対象にする（A-005）。
 
 ### 4.8 Tabs::close / next / prev / activate
 - `close(id)`：削除し、右隣（無ければ左隣）をアクティブにする。0 個になれば空状態（07 共通 §3.5）。
@@ -84,14 +87,15 @@
 
 ### 4.9 Tabs::on_path_renamed
 IDE 内の名前変更（M-011）・別名保存でパスが変わったとき、`old` と一致する（配下を含む）タブの `path`・`final_path` を `new` に置き換え、表示名を更新し、監視対象の付け替えを M-012 `update_watch_targets` に依頼する。
+- 単位 #9 では `on_path_renamed` が変更したタブの ID を返す。呼び出し側がタブ表示を更新し、拡張子によって言語が変わる場合は構文ハイライトを切り替える（R-08、A-012）。
 
 ## 5. 内部構造 (Struct/Member)
+
+`Tab` は `conflict`、`confirm_on_next_save`、`ack` を持つ。保存・再読み込みが成功すると解除する。再読み込みでは Undo を初期化し、古い検索・描画結果を再適用しないようバッファの版を進める。
 ```rust
 pub struct Tabs {
     order: Vec<TabId>,               // タブバーの並び順
     tabs: HashMap<TabId, Tab>,
-
-`Tab` は `conflict`、`confirm_on_next_save`、`ack` を持つ。保存・再読み込みが成功すると解除する。再読み込みでは Undo を初期化し、古い検索・描画結果を再適用しないようバッファの版を進める。
     active: Option<TabId>,
     next_id: u32,                    // tab_id（TBL-002 の tab_id）
     next_untitled: u32,              // 無題-n の n
@@ -118,6 +122,17 @@ pub struct Tab {
 pub enum TabState { Saved, Modified, Conflict, Missing }
 ```
 
+- 実装の注記（単位 #3）：`saved_rev`（revision）は `saved_state`（Undo の `state_id`：M-005 §5）に置き換える。未保存の判定は、保存時の `saved_state` と現在の `state_id` の比較で行う（R-10）。
+- 実装の注記（単位 #3）：タブ一覧（`Tabs`）が入る前は、1 つの文書だけを持つ単一文書の段階で動く（A-001）。
+- 実装の注記：`Tabs` は `order + HashMap` ではなく `Vec<Tab>`（並び順そのもの）＋ `active: Option<TabId>` ＋ `next_id` ＋ `untitled`（無題-n の連番）で持つ。探索は線形（タブ数が少ないため：R-01）。`Tab` に `ever_edited: bool`（S-04）と `view: TabView { top_line, scroll_x }`（`ViewState` の代わり）を持つ。（単位 #4 で実装：specs/004-tab-management data-model §1）
+
+- 単位 #9 の `Tab.missing` は削除後、ディスク上に存在しないタブに立てる。タブには［ディスク上に無し］と取り消し線を表示し、保存成功時や同じパスへの再作成時に解除する（FR-018、A-011、A-013）。
+
 ## 6. エラーハンドリング
 - 存在しない `TabId`：何もしない（ワーカーの結果がタブを閉じた後に届いた場合）。
 - 保存の失敗：状態を変えず、エラーは呼び出し側（M-002）が E-104 として表示する。
+
+## 改訂履歴
+| バージョン | 日付 | 変更内容 | 承認者 |
+| -- | -- | -- | -- |
+| 1.1 | 2026-11-28 | 単位 #3（003-file-open-save）の実装に合わせて注記（`saved_rev` → `saved_state`、単一文書の段階 A-001） | — |

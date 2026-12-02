@@ -223,6 +223,7 @@ ASM-059 の基本ショートカット（FR-063）に、NFR-020（全 P0 操作�
 | Ctrl+X ／ C ／ V ／ A | 切り取り／コピー／貼り付け／すべて選択 | エディタ | ASM-059 |
 | Ctrl+F ／ Ctrl+H | 検索／置換（`edit.find` ／ `edit.replace`） | 全体 | ASM-059 |
 | Ctrl+@ | ターミナルパネルの表示切り替え（`view.toggle_terminal`）。仮想キー `VK_OEM_3` に割り当てる（JIS 配列で `@`、US 配列では `` ` `` になる）（仮置き S-05） | 全体 | ASM-059 |
+| Ctrl+Shift+T | Ctrl+@ の代替（`view.toggle_terminal`）。US 配列＋日本語 IME では Ctrl+@ が IME に奪われて届かないため（PO 判断 2026-11-28）。メニューの表示は Ctrl+@ | 全体 | M-034 §4.2 |
 | Ctrl+B | ファイルツリーパネルの表示切り替え（`view.toggle_tree`） | 全体 | ASM-059 |
 | Ctrl+Shift+C ／ Ctrl+Shift+V | ターミナルのコピー／貼り付け | ターミナル | ASM-059 |
 | Ctrl+C（ターミナル） | シェルへ割り込み（0x03）を送る | ターミナル | ASM-059 |
@@ -238,7 +239,7 @@ ASM-059 の基本ショートカット（FR-063）に、NFR-020（全 P0 操作�
 | Alt+F4 | 終了（`app.exit`） | 全体 | OS 標準 |
 
 - ショートカットの判定は、フォーカス中の領域のキーマップ → 全体のキーマップの順に行う。IME の変換中（コンポジション中）のキーは IME に渡し、ショートカットとして扱わない。
-- ターミナルにフォーカスがある場合、上表の「全体」のうち Ctrl+C・Ctrl+V・Ctrl+A・Ctrl+Z・Ctrl+Y・Ctrl+X・Ctrl+H・Ctrl+B・Ctrl+F・Ctrl+P・Ctrl+N・Ctrl+O・Ctrl+S・Ctrl+W はシェルへの入力として渡す（制御文字）（仮置き S-07: シェルの操作（Ctrl+C 割り込み、Ctrl+A 等の行編集）を優先する。IDE の操作は F6 でエディタへ戻るか、メニュー（Alt）から行う）。ターミナルにフォーカスがあっても IDE が処理するのは Ctrl+@、Ctrl+Tab／Ctrl+Shift+Tab、Ctrl+Shift+C／V、F6／Shift+F6、Alt・F10・Alt+英字、Alt+F4。
+- ターミナルにフォーカスがある場合、上表の「全体」のうち Ctrl+C・Ctrl+V・Ctrl+A・Ctrl+Z・Ctrl+Y・Ctrl+X・Ctrl+H・Ctrl+B・Ctrl+F・Ctrl+P・Ctrl+N・Ctrl+O・Ctrl+S・Ctrl+W はシェルへの入力として渡す（制御文字）（仮置き S-07: シェルの操作（Ctrl+C 割り込み、Ctrl+A 等の行編集）を優先する。IDE の操作は F6 でエディタへ戻るか、メニュー（Alt）から行う）。ターミナルにフォーカスがあっても IDE が処理するのは Ctrl+@、Ctrl+Shift+T、Ctrl+Tab／Ctrl+Shift+Tab、Ctrl+Shift+C／V、F6／Shift+F6、Alt・F10・Alt+英字、Alt+F4。
 
 ### 3.7 メニュー構成（自前描画、ADR-018）
 | メニュー | 項目（ショートカット） |

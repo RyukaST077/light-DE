@@ -39,11 +39,13 @@
 6. `Buffer::from_loaded(text, bom, lf, crlf, new_file_eol)`（新しい改行は BRL-002 の決定表：M-004 §4.1）。
 7. **C4／C5**：`read_file` が返した読み取り専用の判定（属性、または書き込み用に開けない：仮置き I-19）をそのまま `read_only` にする。
 
+- 実装の注記（単位 #3）：NUL の検査と改行の集計は `std` だけで行う（`memchr` は使わない：R-04、A-013）。`TooLarge { size }` のサイズは `fs.stat` で取る。
+
 ### 4.2 plan_save
-#### 概要
-保存の手順を決める（UI スレッド。M-010 の `save_plan` から呼ぶ）。
 
 競合または保持後のタブを上書きするときは `NeedConfirmExternal` を返す。C-006 への応答が承認の場合に上書きを依頼する。
+#### 概要
+保存の手順を決める（UI スレッド。M-010 の `save_plan` から呼ぶ）。
 #### 引数 (Arguments)
 | 引数名 | 型 | 必須 | 説明 |
 | -- | -- | -- | -- |
@@ -114,3 +116,8 @@ pub struct SaveJob {
 | 保存直前の外部変更 | `Conflict` | SCR-011（C-006） |
 | 保存の失敗 | `Platform(kind)` | E-104（EX-011）。元のファイルは保存前のまま（BRL-003） |
 | 中断（`cancel`） | `Cancelled` | 表示しない |
+
+## 改訂履歴
+| バージョン | 日付 | 変更内容 | 承認者 |
+| -- | -- | -- | -- |
+| 1.1 | 2026-11-28 | 単位 #3（003-file-open-save）の実装に合わせて注記（NUL・改行の集計は std で行う R-04・A-013、TooLarge のサイズは stat） | — |

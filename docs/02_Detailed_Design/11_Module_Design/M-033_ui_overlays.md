@@ -35,6 +35,8 @@
 4. Esc・外側のクリック・Ctrl+P → 閉じて直前の領域へフォーカスを戻す。
 5. 件数欄：0 件は I-003、200 件超は「200 件以上（上位 200 件を表示）」。
 
+- 単位 #8 の注記（specs/008-workspace-file-tree、R-09、R-10、A-007、A-010、A-012）：フォーカスは `Area` を増やさず副フォーカス。入力欄は `TextInput`（`layout_owner::QUICK_OPEN_INPUT = 0xFFFF_FF03`。`0xFFFF_FF04` は単位 #9 の名前入力に予約）。一致部分は太字ではなく `focus_border` の色。画面の外の押下は閉じてから同じ押下を従来の経路へ渡す。表示中のキーは Alt+F4・F6 以外をこの画面が受け、受けたら `Shell::key_taken` を呼ぶ（Alt+文字でメニューバーへ入らない）。
+
 ### 4.2 `FindBar`
 | 関数 | 概要 |
 | -- | -- |
@@ -55,21 +57,24 @@
 | Tab ／ Shift+Tab | バー内の項目を移動 |
 
 - 件数欄：`{i}/{n}`、0 件は I-004 と検索語の枠を `error` 色、100,000 件以上は「100,000+」（仮置き S-37）、ワーカー検索中は「検索中…」。
+- 単位 #7 の注記（specs/007-find-replace、R-07、A-002、A-007、A-016）：バーのフォーカスは `Area` を増やさず `Area::Editor` の中の副フォーカスとして持つ（M-029 にも注記）。バーが閉じているときの F3 は何もしない。エディタにフォーカスがあるときの Esc はバーを閉じる（現在の一致は選択のまま）。
 - 読み取り専用のタブでは置換語・［置換］・［すべて置換］を無効にする（BRL-012 5）。
 - 検索語・置換語は 1,000 文字まで、改行を含めない（貼り付けは最初の改行の前まで）（仮置き S-35）。
 
 ### 4.3 `ConflictBar`
+
+競合バーは `Renderer::draw_text` で描画し、狭い場合は文言を省略する。再読み込み中は両ボタンを無効にする。
 - アクティブなタブが競合状態のときだけ、高さ 32 で描く（背景 `conflict_bar_bg`、左端 3 DIP の `warning` 色の線、文言 C-010、右寄せのボタン 2 つ）。
 - ［IDE の内容を保持］・Alt+K → `conflict.keep(tab_id)`、［ディスクから再読み込み］・Alt+R → `conflict.reload(tab_id)`。Alt+K／Alt+R はエディタにフォーカスがあり、競合タブがアクティブなときだけ有効（M-034 のエディタ領域のキーマップ）。再読み込み中はボタンを無効にする。
 
-
-競合バーは `Renderer::draw_text` で描画し、狭い場合は文言を省略する。再読み込み中は両ボタンを無効にする。
 ### 4.4 `TextInput`
 | 関数 | 概要 |
 | -- | -- |
 | `new(initial: &str, max_chars: usize)` | 1 行の入力欄 |
 | `on_input(InputEvent) -> TextInputResult` | 文字入力・BackSpace・Delete・←→・Home・End・Shift 選択・Ctrl+A・Ctrl+C／X／V・Ctrl+Z（直前の 1 段のみ）・IME（M-023 経由の変換中文字列と確定）。Enter／Esc は `Commit`／`Cancel` を返す |
 | `text() -> &str` ／ `select_range(a, b)` | |
+
+- 単位 #7 の注記（R-08、A-021）：`TextInput` は単位 #8（ファイル名検索）・#9（ツリーの名前入力）が使える汎用の部品として `overlays/text_input.rs` に置く。整形の `LayoutKey.owner` は入力欄ごとの固定値で、`layout_owner::FIND_INPUT = 0xFFFF_FF01`・`layout_owner::REPLACE_INPUT = 0xFFFF_FF02`（`0xFFFF_FF03`・`0xFFFF_FF04` は単位 #8・#9 用に予約）。
 
 ## 5. 内部構造
 ```rust
@@ -84,6 +89,7 @@ pub struct TextInput { text: String, caret: usize, anchor: usize, max_chars: usi
                        undo: Option<(String, usize)>, composition: Option<String> }
 pub enum TextInputResult { Changed, Commit, Cancel, None }
 ```
+- 単位 #7 の注記（R-07、R-08、A-016、A-021）：フォーカスは `Area` を増やさず `Area::Editor` の副フォーカス、`TextInput` の `owner` は §4.4 の注記の固定値。`FindHighlights` の範囲は `MatchRange`（M-007 §5）。
 
 ## 6. エラーハンドリング
 - 候補を開けない場合（E-101〜E-103）は M-002 が SCR-018 を表示する。オーバーレイは閉じたまま。

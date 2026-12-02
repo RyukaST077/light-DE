@@ -32,7 +32,7 @@ IF-009（ファイルシステム入出力）と IF-004（ゴミ箱）、パス�
 5. `GetFileInformationByHandle` の更新日時・サイズを `Baseline`、`GetFinalPathNameByHandleW(FILE_NAME_NORMALIZED)` を `final_path` として返す。
 
 ### 4.3 `write_atomic(path, bytes, expected)`
-#### 処理フロー（IF-009 §3.3、ADR-009、I-17、I-18）
+#### 処理フロー（IF-009 §3.3、ADR-009、I-17）
 1. 保存先が存在すれば `GetFinalPathNameByHandleW` で最終的なパスへ解決（リンク先のフォルダで置換する）。
 2. `expected` があれば現在の更新日時・サイズと比べ、違えば書かずに `ExternallyModified(stat)`。
 3. 一時ファイル `<名前>.tmp-<乱数 8 桁>`（乱数は `BCryptGenRandom` 4 バイトの 16 進：00_Data_Common §3.4）を `CREATE_NEW` で作る。`ERROR_FILE_EXISTS` なら乱数を変えて最大 3 回。作れなければそのエラー（フォールバックしない）。
@@ -50,6 +50,8 @@ IF-009（ファイルシステム入出力）と IF-004（ゴミ箱）、パス�
 - 子フォルダの読み取り可否は列挙時には調べない（展開時に `ERROR_ACCESS_DENIED` なら `unreadable`：M-011 が FR-014 の表示に使う）。
 - 除外の適用は呼び出し側（M-011）が `chunk` の中で行う。
 
+- 単位 #8 の注記（specs/008-workspace-file-tree、R-02）：`FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)` で列挙し、`.`・`..` を除いて 5,000 件ごとに渡す。再解析ポイントは `is_reparse` を立てて辿らない。`ERROR_DIRECTORY` は `NotFound`。
+
 ### 4.5 作成・名前変更・削除
 | メソッド | 実装 |
 | -- | -- |
@@ -59,27 +61,32 @@ IF-009（ファイルシステム入出力）と IF-004（ゴミ箱）、パス�
 | `delete_file`／`remove_dir` | `DeleteFileW`／`RemoveDirectoryW` |
 | `delete_permanent` | ファイルは `DeleteFileW`。フォルダは明示的なスタックで深さ優先に列挙し、ファイルを `DeleteFileW`、空になったフォルダを `RemoveDirectoryW`。再解析ポイントは中へ進まず、ファイルのリンクは `DeleteFileW`、フォルダのリンク・ジャンクションは `RemoveDirectoryW`（I-13）。最初の失敗でそのエラーを返す（読み取り専用属性は外さない） |
 
+- 単位 #9 では名前の衝突を示す OS エラーを `AlreadyExists` に、読み取り専用ファイルの削除拒否を `PermissionDenied` に変換する。エラーコードは `PlatformError` で返す（§4.10）。
+- 完全削除で列挙するディレクトリは、再解析ポイントを開く設定でハンドルを取得し、その属性を列挙前後に確認する。配下の処理中は共有モードで通常の名前変更を防ぎ、属性の不整合を検出した場合は処理を中止する。
+
 ### 4.6 `append_locked`（エラーログ、TBL-004）
 1. `CreateMutexW(NULL, FALSE, "Local\UltraLightIDE.ErrorLog")` → `WaitForSingleObject(200 ms)`（`WAIT_ABANDONED` も取得できたものとして続ける）。時間切れなら `Locked`。
 2. 現在のサイズ（`GetFileAttributesExW`）で `rotate(size)` が真なら、`MoveFileExW(error.log, error.1.log, MOVEFILE_REPLACE_EXISTING)`。
 3. `CreateFileW(FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_ALWAYS)` → 1 回の `WriteFile` → 閉じる → `ReleaseMutex`。
 - フォルダ（`logs`）が無ければ `CreateDirectoryW` で作る（データ領域のフォルダは必要時に作る：00_Data_Common §2.1）。
+- 単位 #11 の注記（R-14）：親フォルダを作るのは、追記のために開いたときに `ERROR_PATH_NOT_FOUND` が返ったときだけで、**1 段だけ**（`logs\` まで。データ領域が無ければ作れずに失敗＝記録を捨てる）。作った後（または競合で既にあった後）にもう一度開く。手順 2 の世代の切り替えの `MoveFileExW` が失敗したときは、**そのエラーを返して追記しない**（大きくなった `error.log` に書き続けない）。手順 3 の書き込みは 1 回の `WriteFile` で、全量が書けなければ `Io`。ミューテックスは `WAIT_ABANDONED` も取得できたものとして続け、時間切れは `Locked`。
 
 ### 4.7 ロックファイル（TBL-002）
 | メソッド | 実装 |
 | -- | -- |
 | `create_lock(path, content)` | `CreateFileW(GENERIC_WRITE, 0, CREATE_NEW)` → 診断情報（`pid= started=`）を書き、ハンドルを `LockHandle` として返す（プロセス終了まで保持） |
-- 単位 #11 の注記（R-14）：親フォルダを作るのは、追記のために開いたときに `ERROR_PATH_NOT_FOUND` が返ったときだけで、**1 段だけ**（`logs\` まで。データ領域が無ければ作れずに失敗＝記録を捨てる）。作った後（または競合で既にあった後）にもう一度開く。手順 2 の世代の切り替えの `MoveFileExW` が失敗したときは、**そのエラーを返して追記しない**（大きくなった `error.log` に書き続けない）。手順 3 の書き込みは 1 回の `WriteFile` で、全量が書けなければ `Io`。ミューテックスは `WAIT_ABANDONED` も取得できたものとして続け、時間切れは `Locked`。
 | `try_claim_lock(path)` | `CreateFileW(GENERIC_READ, 0, OPEN_EXISTING)`：成功 → `Claimed`（そのまま保持して他ウィンドウからの二重復元を防ぐ：SCR-007）、`ERROR_SHARING_VIOLATION` → `InUse`、`ERROR_FILE_NOT_FOUND` → `CREATE_NEW` で作って `Claimed` |
+
+- 単位 #11 の注記（R-03、R-09、A-027）：`try_claim_lock` は、ファイルが無い（`ERROR_FILE_NOT_FOUND`・`ERROR_PATH_NOT_FOUND`）とき**作らずに `LockClaim::Missing` を返す**（上表の「作って `Claimed`」は採らない）。作成の途中の他のウィンドウのフォルダにロックを作ると、そのウィンドウの `create_lock`（`CREATE_NEW`）を妨げるため。目録があるときだけ、呼び出し側（M-014 §4.7）が `create_lock` で確保する。`create_lock` は内容（`pid=<PID> started=<UTC>`）の書き込みに失敗したとき、ハンドルを閉じてファイルを**削除**してからそのエラーを返す（空のロックを残さない）。`LockHandle` は Drop で `CloseHandle`（プロセスの終了でも外れる）。
 
 ### 4.8 `move_to_recycle(path)`（IF-004）
 #### 処理フロー
 1. `SHQueryRecycleBinW(ドライブのルート)` が失敗なら `CannotRecycle`（I-12 の 1 段目）。
 2. 呼び出し元のワーカーではなく、専用の STA スレッドを作り（`CoInitializeEx(COINIT_APARTMENTTHREADED)`）、そこで `IFileOperation` を作って IF-004 §3 のフラグを設定、`ProgressSink` を `Advise`、`DeleteItem` → `PerformOperations`。
 3. `ProgressSink::PreDeleteItem(dwFlags, item)`：`dwFlags & TSF_DELETE_RECYCLE_IF_POSSIBLE == 0` なら `cannot_recycle = true` にして `HRESULT_FROM_WIN32(ERROR_CANCELLED)` を返す（I-12 の 2 段目）。それ以外は `S_OK`。
-- 単位 #11 の注記（R-03、R-09、A-027）：`try_claim_lock` は、ファイルが無い（`ERROR_FILE_NOT_FOUND`・`ERROR_PATH_NOT_FOUND`）とき**作らずに `LockClaim::Missing` を返す**（上表の「作って `Claimed`」は採らない）。作成の途中の他のウィンドウのフォルダにロックを作ると、そのウィンドウの `create_lock`（`CREATE_NEW`）を妨げるため。目録があるときだけ、呼び出し側（M-014 §4.7）が `create_lock` で確保する。`create_lock` は内容（`pid=<PID> started=<UTC>`）の書き込みに失敗したとき、ハンドルを閉じてファイルを**削除**してからそのエラーを返す（空のロックを残さない）。`LockHandle` は Drop で `CloseHandle`（プロセスの終了でも外れる）。
-
 4. `cannot_recycle` なら `CannotRecycle`、`PerformOperations` 成功かつ `GetAnyOperationsAborted` が偽なら `Recycled`、その他は `map_error`。スレッドを終了し、結果を返す。
+
+- 単位 #9 の実装では `Lane::Io` のジョブがスタック 256 KiB の STA スレッドを起動し、終了を待って結果を返す（R-02）。進捗シンクは対象の `DeleteItem` に渡し、`COPYENGINE_E_*` は §4.10 の対応で変換する。
 
 ### 4.9 `stat(path)`
 - `GetFileAttributesExW(GetFileExInfoStandard)`。`ERROR_FILE_NOT_FOUND`／`ERROR_PATH_NOT_FOUND` はエラーではなく `exists=false`。
@@ -100,7 +107,7 @@ struct ProgressSink { cannot_recycle: Cell<bool> }
 
 fn rand8() -> String;                  // BCryptGenRandom（BCRYPT_USE_SYSTEM_PREFERRED_RNG）4 バイト → 16 進 8 桁
 fn temp_name(target: &Path) -> PathBuf;    // <名前>.tmp-<rand8>
-fn backup_name(target: &Path) -> PathBuf;  // <名前>.bak-<rand8>
+fn copy_metadata(old: &Path, tmp: &Path);  // 作成日時・属性・DACL を一時ファイルへ最善努力で写す（失敗は WARN のみ）
 ```
 
 ## 6. エラーハンドリング

@@ -45,6 +45,11 @@ UI スレッドから重い処理（ファイルの読み込み・保存・列�
 | -- | -- | -- | -- |
 | id | `JobId` | 〇 | 対象 |
 
+- 単位 #7 の注記（specs/007-find-replace、R-03、A-020）：1 MB 超の検索は §5 の `Job::Search` の代わりに `Job::Find { req, tab, snapshot, query, limit }`（`Lane::Scan`）とし、結果は `Notify::Found`。`req` を `cancels` に登録して（今までは `Load` だけ）前の検索を `cancel` で取り消し、`try_recv` で `Found` を受けたら `req` を `cancels` から外す。
+- 実装の注記：新しい「開く」操作は、読み込み中の前のジョブを取り消さない。複数の読み込みは既存の Io レーンに順に並ぶ（FR-014 の置き換え：A-005）。（単位 #4 で実装：specs/004-tab-management R-05）
+
+- 単位 #8 の注記（specs/008-workspace-file-tree、R-01、A-013）：`Lane::Scan` に `Job::ListDir`（5,000 件ごとに `Notify::DirListed`、最後に `last: true` と結果）・`Job::IndexSlice`（100 ms ずつの区切り。続きは UI が結果を受けてから出し直す）・`Job::QueryIndex`（10 万件超の名前の検索）を足した。どれも `req` を `cancels` に登録し、最後の通知で外す。
+
 ### 4.3 worker_loop（内部関数）
 #### 処理フロー/ロジック
 1. チャネルからジョブを受け取る（無ければ待つ。CPU を使わない：NFR-004）。

@@ -35,6 +35,8 @@
 4. 一致した次の検索位置は一致の終端（重なる一致は数えない）。
 5. 一致の境界が書記素の途中になる場合も一致として扱う（完全一致の定義どおり。BRL-012 は書記素の扱いを定めていない）（仮置き M-18: 結合文字の一部だけの検索でも見つかる方が利用者に分かりやすい）。
 
+- 単位 #7 の注記（specs/007-find-replace、R-01、R-02、A-012）：`find_all` は rope ではなくチャンク（`&str`）の列を受け取り、手順 2 の「境界の前後をつなぐ」の代わりに KMP の状態をチャンクの境界をまたいで持ち越す（区別しない場合は 1 文字ずつ `fold` してから文字単位の KMP）。一致は `Range<usize>` ではなく `MatchRange { start: u32, end: u32 }`（8 バイト、元の本文のバイト位置）。
+
 ### 4.2 FindState::update / next / prev
 #### 概要
 検索バーの状態（SCR-003）。`update(query, matches)` で結果を置き換え、現在の一致を「カーソル位置以降で最初の一致」にする。`next`／`prev` は端で折り返す。選択範囲を現在の一致に合わせ、`EditorState` のカーソルを移す（Undo は `seal`）。
@@ -65,6 +67,8 @@
 3. `undo.begin_group()` → 末尾の一致から先頭へ向かって置き換え（前の位置がずれないように）→ `end_group()`（1 回の Undo で戻る：FR-029）。
 4. 一致の強調を消し、件数を返す。
 
+- 単位 #7 の注記（R-04、R-06、A-011、A-018）：`replace_one`／`replace_all` は `EditorState` を直接変えず、置換・選択の移動を `EditCmd::ReplaceRanges`／`EditCmd::Select` として `EditorState::apply` に通す（M-006 §4.1）。`search` は計画（`plan_replace_one`、`next`／`prev`）と一致の算出だけを持つ。1 MB 超の 1 件置換の後は、手元の一覧の後ろの一致を長さの差だけずらした仮の一覧から次の一致を選び、すぐにワーカーで再検索する。
+
 ## 5. 内部構造 (Struct/Member)
 ```rust
 pub struct Query { pub text: String, pub case_sensitive: bool }
@@ -83,6 +87,7 @@ pub const MATCH_LIMIT: usize = 100_000;              // 仮置き S-37
 pub const SYNC_SEARCH_LIMIT: usize = 1_000_000;      // 1 MB（仮置き S-18）
 pub const DEBOUNCE: Duration = Duration::from_millis(150);
 ```
+- 単位 #7 の注記（R-02、R-03、A-012）：`Matches.ranges` は `Vec<MatchRange>`、`Matches.revision` の代わりに `FindState.key = (TabId, revision)` を持ち、ワーカーの結果は `req` と `key` の両方が一致したときだけ反映する。`count_label()` は `CountLabel` の列挙を返し、判定の順は 検索語が空 → 検索中（`pending`）→ 一致なし（I-004）→ `{i}/{n}`（打ち切りは `{i}/100,000+`）。
 
 ## 6. エラーハンドリング
 - 読み取り専用での置換：`EditRejected::ReadOnly`（置換ボタンは M-033 で無効化しておく）。

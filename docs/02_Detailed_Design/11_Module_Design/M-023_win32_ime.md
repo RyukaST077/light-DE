@@ -47,6 +47,10 @@ IF-005 の IMM32 連携を実装する。`WM_IME_*` を `ImeEvent`（変換中�
 | `enable(bool)` | 入力を受け付けない領域で IME を外す | `ImmAssociateContextEx(hwnd, None, if on { IACE_DEFAULT } else { 0 })` |
 
 - `ImmGetContext` で得たコンテキストは各呼び出しの終わりに `ImmReleaseContext` する（RAII のガード型）。
+- 実装の注記（単位 #5：specs/005-clipboard-ime）：
+  - `complete()` は後回し処理（M-021 §4.3 の `run_deferred` の最初に実行する）。変換中の文字列の確定は platform が、マウスの押下・フォーカスの喪失の**前**に行う（A-015：controller が `complete()` を呼ぶ形ではない）。
+  - `set_caret` は矩形を物理ピクセルで保持し、`ImmSetCompositionWindow`／`ImmSetCandidateWindow` は変換中（`composing`）の間だけ呼ぶ。`enable(bool)` は状態が変わったときだけ `ImmAssociateContextEx` を呼ぶ。
+  - R-07 の確認結果は specs/005-clipboard-ime/e2e-report.md「R-07 の確認」を参照。
 
 ## 5. 内部構造 (Struct/Member)
 ```rust
@@ -80,3 +84,4 @@ pub struct Clause { pub range: Range<usize>, pub target: bool }  // target: ATTR
 | -- | -- | -- | -- |
 | 1.0 | 2026-11-27 | ゲート4合意 | PO |
 | 1.1 | 2026-11-28 | Phase 0 第 4 回の結果を §4.1 の手順 6（`IMR_QUERYCHARPOSITION`）に追記 | PO |
+| 1.2 | 2026-11-29 | 単位 #5（specs/005-clipboard-ime）の実装に合わせて注記（`complete()` の後回しと platform での確定 A-015、`set_caret`・`enable` の呼び方、R-07 の確認結果の参照先） | — |

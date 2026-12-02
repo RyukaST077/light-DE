@@ -1,0 +1,35 @@
+[package]
+name = "treeops-proto"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "単位 #9 T002 の試作：ごみ箱への移動（IFileOperation）・subst・ごみ箱の後始末を確かめる（製品コードではない・配布物に含めない）"
+
+# 製品のワークスペースに取り込まれないよう、独立したワークスペースにする
+[workspace]
+
+[dependencies]
+# #[implement] のマクロ展開が windows_core を名指しで参照する
+windows-core = "0.61"
+
+[dependencies.windows]
+version = "0.61"
+default-features = false
+features = [
+    # crates/platform-win32 の既存の features のうち、ここで使うもの
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_System_Threading",
+    "Win32_System_Memory",
+    "Win32_Storage_FileSystem",
+    "Win32_Security_Authorization",
+    # 以下は測定・後始末の道具の側だけ（crates/perf が持つ・持てるもの）
+    "Win32_Security",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Diagnostics_ToolHelp",
+]
+
+[profile.release]
+opt-level = 1

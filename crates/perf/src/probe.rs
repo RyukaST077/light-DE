@@ -1,0 +1,1738 @@
+//! `EditorProbe`（contracts/perf-cli.md §3）の perf 側：メッセージ専用ウィンドウと、IDE への要求・`WM_COPYDATA` の受信。
+//!
+//! 要求：`SendMessageTimeoutW(ide, WM_APP + 0x50, wParam = このウィンドウ, lParam = 行番号, SMTO_ABORTIFHUNG, 1000 ms)`。
+//! IDE はその呼び出しの間に `WM_COPYDATA`（`dwData = 0x554C4944`）で JSON 1 行を送ってくる（送信中は
+//! このスレッドが `SendMessageTimeoutW` の中で待っているので、ウィンドウプロシージャが呼ばれる）。
+
+use std::cell::RefCell;
+use std::sync::Once;
+
+use windows::Win32::Foundation::*;
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows_core::{PCWSTR, w};
+
+/// `WM_COPYDATA` の `dwData`
+pub const COPYDATA_ID: usize = 0x554C_4944;
+/// 要求のメッセージ（`WM_APP + 0x50`）
+pub const WM_PROBE: u32 = WM_APP + 0x50;
+
+/// IDE の状態の要約。line・col・top は 1 始まり。text_left・text_top・line_h はクライアントの DIP
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Probe {
+    pub hash: u64,
+    pub len: u64,
+    pub lines: u64,
+    pub line: u64,
+    pub col: u64,
+    pub sel: (u64, u64),
+    pub top: u64,
+    pub dpi: u32,
+    pub line_len: u64,
+    pub line_hash: u64,
+    pub text_left: f64,
+    pub text_top: f64,
+    pub line_h: f64,
+}
+
+/// FNV-1a 64（IDE 側と同じ。オフセット 0xcbf29ce484222325、素数 0x100000001b3）
+pub fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+// ---------------------------------------------------------------------------------------------
+// 最小限の JSON 読み取り（serde なし）。値の種類は数値・文字列・数値 2 つの配列だけ
+
+/// `"key":` の直後（空白を飛ばした位置）の文字列
+fn field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("\"{key}\":");
+    let at = json.find(&pat)? + pat.len();
+    Some(json[at..].trim_start())
+}
+
+fn num_text<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let rest = field(json, key)?;
+    let end = rest
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E')))
+        .unwrap_or(rest.len());
+    (end > 0).then(|| &rest[..end])
+}
+
+fn json_u64(json: &str, key: &str) -> Option<u64> {
+    num_text(json, key)?.parse().ok()
+}
+
+fn json_f64(json: &str, key: &str) -> Option<f64> {
+    num_text(json, key)?.parse().ok()
+}
+
+/// `"key":"<16 桁の 16 進>"`
+fn json_hex(json: &str, key: &str) -> Option<u64> {
+    let rest = field(json, key)?.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    u64::from_str_radix(&rest[..end], 16).ok()
+}
+
+fn json_pair(json: &str, key: &str) -> Option<(u64, u64)> {
+    let rest = field(json, key)?.strip_prefix('[')?;
+    let end = rest.find(']')?;
+    let (a, b) = rest[..end].split_once(',')?;
+    Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+}
+
+/// IDE が返す JSON 1 行を読む。必須のキーが 1 つでも欠けていれば None
+pub fn parse(json: &str) -> Option<Probe> {
+    Some(Probe {
+        hash: json_hex(json, "hash")?,
+        len: json_u64(json, "len")?,
+        lines: json_u64(json, "lines")?,
+        line: json_u64(json, "line")?,
+        col: json_u64(json, "col")?,
+        sel: json_pair(json, "sel")?,
+        top: json_u64(json, "top")?,
+        dpi: json_u64(json, "dpi")? as u32,
+        line_len: json_u64(json, "line_len")?,
+        line_hash: json_hex(json, "line_hash")?,
+        text_left: json_f64(json, "text_left")?,
+        text_top: json_f64(json, "text_top")?,
+        line_h: json_f64(json, "line_h")?,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// 単位 #3 の追加フィールド（contracts/perf-cli.md §4）：`doc`・`dialog`・`dialog_kind`・`notice`・`load_done_qpc`
+
+/// `doc`（表示名・未保存・読み取り専用・BOM と改行の表示・読み込み中・保存中）
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Doc {
+    pub name: String,
+    pub dirty: bool,
+    pub ro: bool,
+    pub enc: String,
+    pub eol: String,
+    pub loading: bool,
+    pub saving: bool,
+}
+
+/// 単位 #2 の `Probe` ＋ 単位 #3 のフィールド
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Full {
+    pub p: Probe,
+    pub doc: Option<Doc>,
+    /// 表示中の C-／E- の ID
+    pub dialog: Option<String>,
+    pub dialog_kind: Option<String>,
+    /// ステータスバーの I- の ID
+    pub notice: Option<String>,
+    pub load_done_qpc: Option<i64>,
+    /// 単位 #4：タブ（並び順）。古い IDE・`tabs` の無い応答では空
+    pub tabs: Vec<TabInfo>,
+    /// アクティブなタブの `TabId`
+    pub active: Option<u64>,
+    pub tabbar: TabBar,
+    /// マウスが乗っているタブ
+    pub hover: Option<Hover>,
+    /// ツールチップを出しているタブ
+    pub tooltip: Option<u64>,
+    /// 表示中の C-004 などの対象のタブ
+    pub dialog_target: Option<u64>,
+    /// 単位 #5：IME の状態。古い IDE・`ime` の無い応答では既定値
+    pub ime: ImeProbe,
+    /// 単位 #6：構文ハイライトの状態。古い IDE・`syntax` の無い応答では None
+    pub syntax: Option<SyntaxProbe>,
+    /// 単位 #7：検索・置換バーの状態。古い IDE・バーが無い（`"find":null`）応答では None
+    pub find: Option<FindInfo>,
+    /// 単位 #8：ファイルツリー。古い IDE・ワークスペースが無い（`"tree":null`）応答では None
+    pub tree: Option<TreeInfo>,
+    /// 単位 #8：ファイル名検索（Ctrl+P）。古い IDE・`"quick_open":null` の応答では None
+    pub quick_open: Option<QuickOpenInfo>,
+    /// 単位 #8：時刻の印（`"marks"`）。古い IDE では None
+    pub marks: Option<Marks>,
+    /// 単位 #9：C-007 の対象がフォルダか（specs/009-tree-file-ops/contracts/perf-cli.md §5）。無ければ None
+    pub dialog_folder: Option<bool>,
+    /// 単位 #9：C-007 の対象の配下の未保存のタブの数
+    pub dialog_unsaved: Option<u64>,
+    /// 単位 #9：E-202 の理由（`InvalidChar`・`Reserved`・`Trailing`・`Empty`・`Duplicate`・`TooLong`）
+    pub dialog_reason: Option<String>,
+    /// 単位 #9：表示中のポップアップメニュー（`"popup":null` なら None）
+    pub popup: Option<PopupInfo>,
+    /// 単位 #9：クリップボードの文字数（中身は道具が OS から読む）
+    pub clipboard_len: Option<u64>,
+    /// 単位 #9：タブの `missing`・`tooltip_dir`（`tabs` と同じ順。`TabInfo` は単位 #4 の形のまま）
+    pub tab_ops: Vec<TabOps>,
+}
+
+/// `tabs[]` の単位 #9 の追加（`missing`・`tooltip_dir`）。`id` で `TabInfo` と対応する
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TabOps {
+    pub id: u64,
+    /// ディスク上に無い（`[ディスク上に無し]`：FR-018）
+    pub missing: bool,
+    /// タブのパスの親フォルダの名前（最後の 1 要素だけ：原則 V）。無題なら None
+    pub tooltip_dir: Option<String>,
+}
+
+/// `popup`（単位 #9）：メニューの持ち主と、項目の ID・有効
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PopupInfo {
+    /// `"tree"` など
+    pub owner: String,
+    pub items: Vec<PopupItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PopupItem {
+    pub id: u64,
+    pub enabled: bool,
+}
+
+impl PopupInfo {
+    /// 項目 `id` の有効（項目が無ければ None）
+    #[allow(dead_code)] // E2E（T051〜T058）が使う
+    pub fn enabled(&self, id: u64) -> Option<bool> {
+        self.items.iter().find(|i| i.id == id).map(|i| i.enabled)
+    }
+}
+
+impl Full {
+    /// `tree.op`（ツリーが無ければ `"none"`）
+    pub fn tree_op(&self) -> &str {
+        self.tree.as_ref().map_or("none", |t| t.op.as_str())
+    }
+    /// 名前入力（表示中でなければ None）
+    pub fn editing(&self) -> Option<&NameEdit> {
+        self.tree.as_ref().and_then(|t| t.editing.as_ref())
+    }
+    /// 名前のタブの単位 #9 の追加（タブが無い・古い IDE なら None）
+    pub fn tab_ops(&self, name: &str) -> Option<&TabOps> {
+        let id = self.tab(name)?.id;
+        self.tab_ops.iter().find(|t| t.id == id)
+    }
+    /// 名前のタブが `missing` か（タブが無ければ None）
+    pub fn tab_missing(&self, name: &str) -> Option<bool> {
+        self.tab_ops(name).map(|t| t.missing)
+    }
+    /// `marks.treeop`（無ければ 0）
+    #[allow(dead_code)] // E2E（T051〜T058）が使う
+    pub fn mark_treeop(&self) -> i64 {
+        self.marks.map_or(0, |m| m.treeop)
+    }
+    /// `marks.tree`（無ければ 0）
+    pub fn mark_tree(&self) -> i64 {
+        self.marks.map_or(0, |m| m.tree)
+    }
+    /// 要約（単位 #9 の失敗の detail 用。名前の文字列・パスは含まない）
+    pub fn ops_brief(&self) -> String {
+        format!(
+            "op {}, editing {:?}, dialog {:?} kind {:?} reason {:?} folder {:?} unsaved {:?}, popup {:?}, clipboard_len {:?}, marks {:?}",
+            self.tree_op(),
+            self.editing().map(|e| (&e.kind, e.chars, e.sel, e.y)),
+            self.dialog,
+            self.dialog_kind,
+            self.dialog_reason,
+            self.dialog_folder,
+            self.dialog_unsaved,
+            self.popup.as_ref().map(|p| (
+                &p.owner,
+                p.items
+                    .iter()
+                    .map(|i| (i.id, i.enabled))
+                    .collect::<Vec<_>>()
+            )),
+            self.clipboard_len,
+            self.marks,
+        )
+    }
+}
+
+/// 矩形 `[x, y, w, h]`（クライアントの DIP。`text_left` と同じ座標）
+pub type RectF = [f64; 4];
+
+/// `find`（単位 #7、contracts/perf-cli.md §4）。検索語・置換語・本文は持たない（原則 V）
+#[derive(Debug, Clone, PartialEq)]
+pub struct FindInfo {
+    pub open: bool,
+    /// `mode == "replace"`（2 段）
+    pub replace_mode: bool,
+    /// `"query"|"case"|"prev"|"next"|"close"|"replace"|"replace_one"|"replace_all"|"editor"`
+    pub focus: String,
+    pub total: u64,
+    /// 1 始まり、無ければ 0
+    pub current: u64,
+    pub truncated: bool,
+    pub pending: bool,
+    pub no_match: bool,
+    pub case_sensitive: bool,
+    pub replace_enabled: bool,
+    pub query_chars: u64,
+    pub replace_chars: u64,
+    pub bar: RectF,
+    /// `FindItem` の順（`find_item` の添字）
+    pub items: [RectF; 8],
+}
+
+/// `FindInfo::items` の添字（`FindItem` の順）
+pub mod find_item {
+    pub const QUERY: usize = 0;
+    pub const CASE: usize = 1;
+    pub const PREV: usize = 2;
+    pub const NEXT: usize = 3;
+    pub const CLOSE: usize = 4;
+    pub const REPLACE: usize = 5;
+    pub const REPLACE_ONE: usize = 6;
+    pub const REPLACE_ALL: usize = 7;
+}
+
+/// `syntax`（単位 #6、contracts/perf-cli.md §4）。内容・トークンは持たない（原則 V）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SyntaxProbe {
+    /// `lang == "rust"`（アクティブなタブの `Highlighter` が Rust）
+    pub rust: bool,
+    /// 続きの解析を予約中か
+    pub pending: bool,
+}
+
+/// `ime`（単位 #5、contracts/perf-cli.md §5）。変換中の文字列そのものは持たない（原則 V）
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ImeProbe {
+    pub composing: bool,
+    pub comp_len: u64,
+    /// 変換中の文字列の FNV-1a
+    pub comp_hash: u64,
+    pub cursor: u64,
+    /// `set_caret` に最後に渡した矩形 `[x, y, w, h]`（物理ピクセル、クライアント座標）
+    pub caret: [i32; 4],
+    pub line: [i32; 4],
+    pub enabled: bool,
+}
+
+/// 矩形 `[x, y, w, h]`（物理ピクセル、クライアント座標）
+pub type Rect4 = (i32, i32, i32, i32);
+
+/// `tabs[]` の 1 つ（単位 #4）
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TabInfo {
+    pub id: u64,
+    pub name: String,
+    pub dirty: bool,
+    pub ro: bool,
+    pub rect: Rect4,
+}
+
+/// `tabbar`（`scroll`・`max_scroll` は DIP、矩形は物理ピクセル）
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TabBar {
+    pub scroll: f64,
+    pub max_scroll: f64,
+    pub arrows: bool,
+    pub view: Rect4,
+    pub arrow_left: Option<Rect4>,
+    pub arrow_right: Option<Rect4>,
+}
+
+/// `hover`：マウスが乗っているタブと、閉じるボタンの上か
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hover {
+    pub id: u64,
+    pub close: bool,
+}
+
+impl Full {
+    /// タブの表示名の並び
+    pub fn tab_names(&self) -> Vec<&str> {
+        self.tabs.iter().map(|t| t.name.as_str()).collect()
+    }
+    pub fn tab(&self, name: &str) -> Option<&TabInfo> {
+        self.tabs.iter().find(|t| t.name == name)
+    }
+    pub fn tab_by_id(&self, id: u64) -> Option<&TabInfo> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+    pub fn active_tab(&self) -> Option<&TabInfo> {
+        self.active.and_then(|id| self.tab_by_id(id))
+    }
+    /// 名前のタブがアクティブか
+    pub fn is_active(&self, name: &str) -> bool {
+        self.active_tab().is_some_and(|t| t.name == name)
+    }
+    /// 要約（失敗の detail 用。単位 #4）
+    pub fn tabs_brief(&self) -> String {
+        let items: Vec<String> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                format!(
+                    "{}{}{}",
+                    if Some(t.id) == self.active { "*" } else { "" },
+                    t.name,
+                    if t.dirty { "●" } else { "" }
+                )
+            })
+            .collect();
+        format!(
+            "tabs [{}], dialog_target {:?}, hover {:?}, tooltip {:?}, scroll {:.1}/{:.1}",
+            items.join(", "),
+            self.dialog_target,
+            self.hover.map(|h| (h.id, h.close)),
+            self.tooltip,
+            self.tabbar.scroll,
+            self.tabbar.max_scroll
+        )
+    }
+}
+
+impl Full {
+    /// アクティブなタブの `Highlighter` が Rust か（`syntax` が無ければ false）
+    pub fn syntax_rust(&self) -> bool {
+        self.syntax.is_some_and(|s| s.rust)
+    }
+    /// 続きの解析を予約中か（`syntax` が無い応答では None）
+    pub fn syntax_pending(&self) -> Option<bool> {
+        self.syntax.map(|s| s.pending)
+    }
+}
+
+impl Full {
+    /// 検索・置換バーが開いているか（`find` が無い応答では false）
+    pub fn find_open(&self) -> bool {
+        self.find.as_ref().is_some_and(|f| f.open)
+    }
+    /// 一致の件数（バーが無ければ None。テストの道具）
+    #[cfg(test)]
+    pub fn find_total(&self) -> Option<u64> {
+        self.find.as_ref().map(|f| f.total)
+    }
+}
+
+impl Full {
+    pub fn doc_name(&self) -> &str {
+        self.doc.as_ref().map_or("", |d| d.name.as_str())
+    }
+    pub fn dirty(&self) -> bool {
+        self.doc.as_ref().is_some_and(|d| d.dirty)
+    }
+    pub fn ro(&self) -> bool {
+        self.doc.as_ref().is_some_and(|d| d.ro)
+    }
+    pub fn busy(&self) -> bool {
+        self.doc.as_ref().is_some_and(|d| d.loading || d.saving)
+    }
+    pub fn eol(&self) -> &str {
+        self.doc.as_ref().map_or("", |d| d.eol.as_str())
+    }
+    pub fn enc(&self) -> &str {
+        self.doc.as_ref().map_or("", |d| d.enc.as_str())
+    }
+    pub fn dialog_is(&self, id: &str) -> bool {
+        self.dialog.as_deref() == Some(id)
+    }
+    /// 要約（失敗の detail 用）
+    pub fn brief(&self) -> String {
+        format!(
+            "doc {:?}, dialog {:?}/{:?}, notice {:?}, len {}, hash {:016x}; {}",
+            self.doc
+                .as_ref()
+                .map(|d| (&d.name, d.dirty, d.ro, d.loading, d.saving)),
+            self.dialog,
+            self.dialog_kind,
+            self.notice,
+            self.p.len,
+            self.p.hash,
+            self.tabs_brief()
+        )
+    }
+}
+
+/// `"key":"…"` の文字列（`\"`・`\\`・`\n`・`\r`・`\t`・`\uXXXX` を戻す）。null・無ければ None
+fn json_string(json: &str, key: &str) -> Option<String> {
+    let rest = field(json, key)?.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut it = rest.chars();
+    loop {
+        match it.next()? {
+            '"' => return Some(out),
+            '\\' => match it.next()? {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let hex: String = it.by_ref().take(4).collect();
+                    out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?).unwrap_or('?'));
+                }
+                c => out.push(c),
+            },
+            c => out.push(c),
+        }
+    }
+}
+
+fn json_bool(json: &str, key: &str) -> Option<bool> {
+    let rest = field(json, key)?;
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// `"doc":{…}` の本体（`"doc":null` なら None）
+fn parse_doc(json: &str) -> Option<Doc> {
+    let rest = field(json, "doc")?;
+    rest.strip_prefix('{')?;
+    Some(Doc {
+        name: json_string(rest, "name")?,
+        dirty: json_bool(rest, "dirty")?,
+        ro: json_bool(rest, "ro")?,
+        enc: json_string(rest, "enc")?,
+        eol: json_string(rest, "eol")?,
+        loading: json_bool(rest, "loading")?,
+        saving: json_bool(rest, "saving")?,
+    })
+}
+
+/// 単位 #2 のフィールドが読めれば `Full`。単位 #3 のフィールドが無い（古い IDE）なら `doc` などは None
+pub fn parse_full(json: &str) -> Option<Full> {
+    let p = parse(json)?;
+    Some(Full {
+        p,
+        doc: parse_doc(json),
+        dialog: json_string(json, "dialog"),
+        dialog_kind: json_string(json, "dialog_kind"),
+        notice: json_string(json, "notice"),
+        load_done_qpc: json_u64(json, "load_done_qpc").map(|v| v as i64),
+        tabs: parse_tabs(json),
+        active: json_u64(json, "active"),
+        tabbar: parse_tabbar(json),
+        hover: parse_hover(json),
+        tooltip: json_u64(json, "tooltip"),
+        dialog_target: json_u64(json, "dialog_target"),
+        ime: parse_ime(json),
+        syntax: parse_syntax(json),
+        find: parse_find(json),
+        tree: parse_tree(json),
+        quick_open: parse_quick_open(json),
+        marks: parse_marks(json),
+        dialog_folder: json_bool(json, "dialog_folder"),
+        dialog_unsaved: json_u64(json, "dialog_unsaved"),
+        dialog_reason: json_string(json, "dialog_reason"),
+        popup: parse_popup(json),
+        clipboard_len: json_u64(json, "clipboard_len"),
+        tab_ops: parse_tab_ops(json),
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// 単位 #4 の追加フィールド（contracts/perf-cli.md §4）：`tabs`・`active`・`tabbar`・`hover`・`tooltip`・`dialog_target`
+
+/// `"key":[a,b,c,d]`（null・無ければ None）
+fn json_rect4(json: &str, key: &str) -> Option<Rect4> {
+    let rest = field(json, key)?.strip_prefix('[')?;
+    let end = rest.find(']')?;
+    let v: Vec<i32> = rest[..end]
+        .split(',')
+        .map(|n| n.trim().parse().ok())
+        .collect::<Option<_>>()?;
+    match v[..] {
+        [a, b, c, d] => Some((a, b, c, d)),
+        _ => None,
+    }
+}
+
+/// `"tabs":[ {...}, {...} ]` の各オブジェクト（文字列の中の括弧は数えない）
+fn tab_objects(json: &str) -> Vec<&str> {
+    array_objects(json, "tabs")
+}
+
+/// `"<key>":[ {...}, {...} ]` の各オブジェクト（文字列の中の括弧は数えない。オブジェクトの入れ子は 1 つの値として返す）
+fn array_objects<'a>(json: &'a str, key: &str) -> Vec<&'a str> {
+    let Some(rest) = field(json, key).and_then(|r| r.strip_prefix('[')) else {
+        return Vec::new();
+    };
+    let (mut out, mut depth, mut start) = (Vec::new(), 0usize, 0usize);
+    let (mut in_str, mut esc) = (false, false);
+    for (i, c) in rest.char_indices() {
+        if in_str {
+            match (esc, c) {
+                (true, _) => esc = false,
+                (false, '\\') => esc = true,
+                (false, '"') => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '{' => {
+                if depth == 0 {
+                    start = i;
+                }
+                depth += 1;
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    out.push(&rest[start..=i]);
+                }
+            }
+            ']' if depth == 0 => break,
+            _ => {}
+        }
+    }
+    out
+}
+
+fn parse_tabs(json: &str) -> Vec<TabInfo> {
+    tab_objects(json)
+        .into_iter()
+        .filter_map(|o| {
+            Some(TabInfo {
+                id: json_u64(o, "id")?,
+                name: json_string(o, "name")?,
+                dirty: json_bool(o, "dirty")?,
+                ro: json_bool(o, "ro")?,
+                rect: json_rect4(o, "rect")?,
+            })
+        })
+        .collect()
+}
+
+fn parse_tabbar(json: &str) -> TabBar {
+    let Some(rest) = field(json, "tabbar").filter(|r| r.starts_with('{')) else {
+        return TabBar::default();
+    };
+    TabBar {
+        scroll: json_f64(rest, "scroll").unwrap_or(0.0),
+        max_scroll: json_f64(rest, "max_scroll").unwrap_or(0.0),
+        arrows: json_bool(rest, "arrows").unwrap_or(false),
+        view: json_rect4(rest, "view").unwrap_or_default(),
+        arrow_left: json_rect4(rest, "arrow_left"),
+        arrow_right: json_rect4(rest, "arrow_right"),
+    }
+}
+
+/// `"ime":{…}`（無い・null・欠けたキーは既定値）。`line` などトップレベルと同名のキーがあるので、
+/// オブジェクトの本体だけを切り出してから読む
+fn parse_ime(json: &str) -> ImeProbe {
+    let Some(rest) = field(json, "ime").filter(|r| r.starts_with('{')) else {
+        return ImeProbe::default();
+    };
+    let body = &rest[..rest.find('}').map_or(rest.len(), |i| i + 1)];
+    let rect = |k: &str| json_rect4(body, k).map_or([0; 4], |(a, b, c, d)| [a, b, c, d]);
+    ImeProbe {
+        composing: json_bool(body, "composing").unwrap_or(false),
+        comp_len: json_u64(body, "comp_len").unwrap_or(0),
+        comp_hash: json_hex(body, "comp_hash").unwrap_or(0),
+        cursor: json_u64(body, "cursor").unwrap_or(0),
+        caret: rect("caret"),
+        line: rect("line"),
+        enabled: json_bool(body, "enabled").unwrap_or(false),
+    }
+}
+
+/// `"syntax":{"lang":"rust","pending":false}`（無い・null・欠けたキーは None）。トップレベルと同名のキーを避けるため
+/// オブジェクトの本体だけを切り出してから読む
+fn parse_syntax(json: &str) -> Option<SyntaxProbe> {
+    let rest = field(json, "syntax").filter(|r| r.starts_with('{'))?;
+    let body = &rest[..rest.find('}').map_or(rest.len(), |i| i + 1)];
+    Some(SyntaxProbe {
+        rust: json_string(body, "lang")? == "rust",
+        pending: json_bool(body, "pending")?,
+    })
+}
+
+/// `a,b,c,d`（`[` `]` の中身）→ 矩形
+fn rect_f_from(inner: &str) -> Option<RectF> {
+    let v: Vec<f64> = inner
+        .split(',')
+        .map(|n| n.trim().parse().ok())
+        .collect::<Option<_>>()?;
+    v.try_into().ok()
+}
+
+/// `"key":[a,b,c,d]`（小数可。null・無ければ None）
+fn json_rectf(json: &str, key: &str) -> Option<RectF> {
+    let rest = field(json, key)?.strip_prefix('[')?;
+    rect_f_from(&rest[..rest.find(']')?])
+}
+
+/// `"key":[[a,b,c,d],…]`：ちょうど 8 個の矩形
+fn json_rect_items(json: &str, key: &str) -> Option<[RectF; 8]> {
+    let mut tail = field(json, key)?.strip_prefix('[')?;
+    let mut out = Vec::new();
+    while let Some(open) = tail.find('[') {
+        let after = &tail[open + 1..];
+        let close = after.find(']')?;
+        out.push(rect_f_from(&after[..close])?);
+        tail = &after[close + 1..];
+    }
+    out.try_into().ok()
+}
+
+/// `"find":{…}`（無い・null・欠けたキーは None）。`pending` などトップレベルや他のオブジェクトと同名のキーが
+/// あるので、オブジェクトの本体だけを切り出してから読む（本体には `{`・`}` の入れ子が無い）
+fn parse_find(json: &str) -> Option<FindInfo> {
+    let rest = field(json, "find").filter(|r| r.starts_with('{'))?;
+    let body = &rest[..rest.find('}').map_or(rest.len(), |i| i + 1)];
+    Some(FindInfo {
+        open: json_bool(body, "open")?,
+        replace_mode: json_string(body, "mode")? == "replace",
+        focus: json_string(body, "focus")?,
+        total: json_u64(body, "total")?,
+        current: json_u64(body, "current")?,
+        truncated: json_bool(body, "truncated")?,
+        pending: json_bool(body, "pending")?,
+        no_match: json_bool(body, "no_match")?,
+        case_sensitive: json_bool(body, "case")?,
+        replace_enabled: json_bool(body, "replace_enabled")?,
+        query_chars: json_u64(body, "query_chars")?,
+        replace_chars: json_u64(body, "replace_chars")?,
+        bar: json_rectf(body, "bar")?,
+        items: json_rect_items(body, "items")?,
+    })
+}
+
+fn parse_hover(json: &str) -> Option<Hover> {
+    let rest = field(json, "hover").filter(|r| r.starts_with('{'))?;
+    Some(Hover {
+        id: json_u64(rest, "id")?,
+        close: json_bool(rest, "close")?,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// 単位 #8（ワークスペース・ファイルツリー・ファイル名検索：specs/008-workspace-file-tree/contracts/perf-cli.md §5）
+
+/// `tree.rows[]` の 1 行（表示中の行だけ）。`name` は表示用に置き換えた名前（S-13）
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TreeRow {
+    pub name: String,
+    pub depth: u64,
+    /// `"file"|"dir"|"link"|"loading"`
+    pub kind: String,
+    /// `"none"|"notloaded"|"loading"|"loaded"|"unreadable"`、単位 #9 で `"deleting"`（削除の実行中）
+    pub state: String,
+    pub expanded: bool,
+    /// 行の上端（クライアントの DIP）
+    pub y: f64,
+}
+
+/// `tree`（単位 #8）。パス・内容は持たない（原則 V）
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TreeInfo {
+    /// ルートの名前（表示用）
+    pub root: Option<String>,
+    pub focus: bool,
+    /// 全表示行（展開済みの項目を深さ優先で平らにしたもの）の中の選択の添字
+    pub selected: Option<u64>,
+    /// 表示の先頭の行の添字
+    pub scroll: u64,
+    pub row_h: f64,
+    /// ツリー領域 `[x, y, w, h]`（クライアントの DIP）
+    pub rect: RectF,
+    /// 列挙（`list_dir`）の回数
+    pub listings: u64,
+    /// `"none"|"building"|"complete"|"truncated"`
+    pub index: String,
+    pub index_len: u64,
+    pub rows: Vec<TreeRow>,
+    /// 単位 #9：`"none"|"editing"|"confirm"|"running"`（古い IDE・キーが無ければ `"none"`）
+    pub op: String,
+    /// 単位 #9：名前入力（表示中だけ）
+    pub editing: Option<NameEdit>,
+}
+
+/// `tree.editing`（単位 #9）。名前の文字列そのものは持たない（原則 V）
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct NameEdit {
+    /// `"new_file"|"new_folder"|"rename"`
+    pub kind: String,
+    /// 入力の文字数
+    pub chars: u64,
+    /// 選択範囲（文字単位）
+    pub sel: (u64, u64),
+    /// 入力の行の上端（クライアントの DIP）
+    pub y: f64,
+}
+
+impl TreeInfo {
+    /// 行の全表示行の中での添字（`scroll` ＋ 先頭の行からの段数）
+    pub fn visible_index(&self, row: &TreeRow) -> u64 {
+        let step = if self.row_h > 0.0 { self.row_h } else { 22.0 };
+        self.scroll + ((row.y - self.rect[1]) / step).round().max(0.0) as u64
+    }
+    /// 選択中の行（表示域の外にあれば None）
+    pub fn selected_row(&self) -> Option<&TreeRow> {
+        let sel = self.selected?;
+        self.rows.iter().find(|r| self.visible_index(r) == sel)
+    }
+    pub fn selected_name(&self) -> Option<&str> {
+        self.selected_row().map(|r| r.name.as_str())
+    }
+    /// 名前の行（表示中の行の最初のもの）
+    pub fn row(&self, name: &str) -> Option<&TreeRow> {
+        self.rows.iter().find(|r| r.name == name)
+    }
+    /// 表示中の行の名前の並び
+    pub fn names(&self) -> Vec<&str> {
+        self.rows.iter().map(|r| r.name.as_str()).collect()
+    }
+}
+
+/// `quick_open`（単位 #8）。検索語は持たない（原則 V）
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct QuickOpenInfo {
+    pub open: bool,
+    pub query_chars: u64,
+    /// 候補の名前（12 行まで）
+    pub items: Vec<String>,
+    pub total: u64,
+    pub selected: u64,
+    /// `"empty"|"count"|"over"|"building"|"no_match"`
+    pub status: String,
+    pub rect: RectF,
+    pub item_rects: Vec<RectF>,
+}
+
+/// `marks`：時刻の印（QPC。0 は無し）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Marks {
+    pub tree: i64,
+    pub index: i64,
+    pub cands: i64,
+    /// 単位 #9：操作の結果を受けた直後の描画（`PerfMark::TreeOp`）。古い IDE では 0
+    pub treeop: i64,
+}
+
+fn json_i64(json: &str, key: &str) -> Option<i64> {
+    num_text(json, key)?.parse().ok()
+}
+
+/// `"key":{…}` の本体（括弧は文字列の中を数えない）。null・無ければ None
+fn object_body<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let rest = field(json, key).filter(|r| r.starts_with('{'))?;
+    let (mut depth, mut in_str, mut esc) = (0usize, false, false);
+    for (i, c) in rest.char_indices() {
+        if in_str {
+            match (esc, c) {
+                (true, _) => esc = false,
+                (false, '\\') => esc = true,
+                (false, '"') => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&rest[..=i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 先頭が `"` の文字列リテラルを読み、（中身、残り）を返す（`\"`・`\\`・`\n`・`\r`・`\t`・`\uXXXX` を戻す）
+fn read_string(s: &str) -> Option<(String, &str)> {
+    let body = s.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut it = body.char_indices();
+    while let Some((i, c)) = it.next() {
+        match c {
+            '"' => return Some((out, &body[i + 1..])),
+            '\\' => match it.next()?.1 {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let hex: String = it.by_ref().take(4).map(|(_, c)| c).collect();
+                    out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?).unwrap_or('?'));
+                }
+                c => out.push(c),
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+/// `"key":["a","b",…]`（null・無ければ None）
+fn json_string_array(json: &str, key: &str) -> Option<Vec<String>> {
+    let mut rest = field(json, key)?.strip_prefix('[')?;
+    let mut out = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if rest.starts_with(']') {
+            return Some(out);
+        }
+        if let Some(r) = rest.strip_prefix(',') {
+            rest = r;
+            continue;
+        }
+        let (s, r) = read_string(rest)?;
+        out.push(s);
+        rest = r;
+    }
+}
+
+/// `"key":[[a,b,c,d],…]`（個数は不定）
+fn json_rect_list(json: &str, key: &str) -> Option<Vec<RectF>> {
+    let mut tail = field(json, key)?.strip_prefix('[')?;
+    let mut out = Vec::new();
+    while let Some(open) = tail.find('[') {
+        // 外側の `]` が先に来たら終わり
+        if tail.find(']').is_some_and(|c| c < open) {
+            break;
+        }
+        let after = &tail[open + 1..];
+        let close = after.find(']')?;
+        out.push(rect_f_from(&after[..close])?);
+        tail = &after[close + 1..];
+    }
+    Some(out)
+}
+
+fn parse_tree_row(o: &str) -> Option<TreeRow> {
+    Some(TreeRow {
+        name: json_string(o, "name")?,
+        depth: json_u64(o, "depth")?,
+        kind: json_string(o, "kind")?,
+        state: json_string(o, "state")?,
+        expanded: json_bool(o, "expanded")?,
+        y: json_f64(o, "y")?,
+    })
+}
+
+/// `"tree":{…}`（無い・null・欠けたキーは None）。行のキー（`name`・`y` など）と混ざらないよう、`rows` より前の部分だけから
+/// 木全体の値を読む
+fn parse_tree(json: &str) -> Option<TreeInfo> {
+    let body = object_body(json, "tree")?;
+    let head = &body[..body.find("\"rows\":").unwrap_or(body.len())];
+    Some(TreeInfo {
+        root: json_string(head, "root"),
+        focus: json_bool(head, "focus")?,
+        selected: json_u64(head, "selected"),
+        scroll: json_u64(head, "scroll")?,
+        row_h: json_f64(head, "row_h")?,
+        rect: json_rectf(head, "rect")?,
+        listings: json_u64(head, "listings")?,
+        index: json_string(head, "index")?,
+        index_len: json_u64(head, "index_len")?,
+        rows: array_objects(body, "rows")
+            .into_iter()
+            .filter_map(parse_tree_row)
+            .collect(),
+        // `op`・`editing` は行のキーと重ならない（行の名前は文字列の中なので `"op":` に当たらない）。並びに依らず本体から読む
+        op: json_string(body, "op").unwrap_or_else(|| "none".to_string()),
+        editing: object_body(body, "editing").and_then(parse_name_edit),
+    })
+}
+
+fn parse_name_edit(o: &str) -> Option<NameEdit> {
+    Some(NameEdit {
+        kind: json_string(o, "kind")?,
+        chars: json_u64(o, "chars")?,
+        sel: json_pair(o, "sel")?,
+        y: json_f64(o, "y")?,
+    })
+}
+
+/// `"popup":{"owner":"tree","items":[{"id":1,"enabled":true},…]}`（無い・null・欠けたキーは None）
+fn parse_popup(json: &str) -> Option<PopupInfo> {
+    let body = object_body(json, "popup")?;
+    Some(PopupInfo {
+        owner: json_string(body, "owner")?,
+        items: array_objects(body, "items")
+            .into_iter()
+            .filter_map(|o| {
+                Some(PopupItem {
+                    id: json_u64(o, "id")?,
+                    enabled: json_bool(o, "enabled")?,
+                })
+            })
+            .collect(),
+    })
+}
+
+/// `tabs[]` の `missing`・`tooltip_dir`（無ければ `missing=false`・None）
+fn parse_tab_ops(json: &str) -> Vec<TabOps> {
+    tab_objects(json)
+        .into_iter()
+        .filter_map(|o| {
+            Some(TabOps {
+                id: json_u64(o, "id")?,
+                missing: json_bool(o, "missing").unwrap_or(false),
+                tooltip_dir: json_string(o, "tooltip_dir"),
+            })
+        })
+        .collect()
+}
+
+/// `"quick_open":{…}`（無い・null・欠けたキーは None）
+fn parse_quick_open(json: &str) -> Option<QuickOpenInfo> {
+    let body = object_body(json, "quick_open")?;
+    Some(QuickOpenInfo {
+        open: json_bool(body, "open")?,
+        query_chars: json_u64(body, "query_chars")?,
+        items: json_string_array(body, "items")?,
+        total: json_u64(body, "total")?,
+        selected: json_u64(body, "selected")?,
+        status: json_string(body, "status")?,
+        rect: json_rectf(body, "rect")?,
+        item_rects: json_rect_list(body, "item_rects")?,
+    })
+}
+
+fn parse_marks(json: &str) -> Option<Marks> {
+    let body = object_body(json, "marks")?;
+    Some(Marks {
+        tree: json_i64(body, "tree")?,
+        index: json_i64(body, "index")?,
+        cands: json_i64(body, "cands")?,
+        treeop: json_i64(body, "treeop").unwrap_or(0),
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// メッセージ専用ウィンドウ
+
+thread_local! {
+    /// 直近に受け取った `WM_COPYDATA` の本文（UTF-8）
+    static LAST: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_COPYDATA {
+        let cds = lp.0 as *const COPYDATASTRUCT;
+        if !cds.is_null() {
+            let cds = unsafe { &*cds };
+            if cds.dwData == COPYDATA_ID && !cds.lpData.is_null() {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)
+                };
+                let text = String::from_utf8_lossy(bytes).into_owned();
+                LAST.with(|l| *l.borrow_mut() = Some(text));
+                return LRESULT(1);
+            }
+        }
+        return LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+static REGISTER: Once = Once::new();
+
+/// perf のメッセージ専用ウィンドウ。作ったスレッドから `probe` を呼ぶこと
+pub struct ProbeWindow {
+    hwnd: HWND,
+}
+
+impl ProbeWindow {
+    pub fn new() -> Option<ProbeWindow> {
+        unsafe {
+            let hinst = GetModuleHandleW(PCWSTR::null()).ok()?;
+            REGISTER.call_once(|| {
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(wndproc),
+                    hInstance: hinst.into(),
+                    lpszClassName: w!("ULIDE.PerfProbe"),
+                    ..Default::default()
+                };
+                RegisterClassW(&wc);
+            });
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("ULIDE.PerfProbe"),
+                w!("ulide-perf probe"),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .ok()?;
+            Some(ProbeWindow { hwnd })
+        }
+    }
+
+    /// IDE のウィンドウが `ULIDE.EditorProbe` を持っているか（`ULIDE_PERF_READY` 付きで起動したか）
+    pub fn available(ide: HWND) -> bool {
+        unsafe { !GetPropW(ide, w!("ULIDE.EditorProbe")).is_invalid() }
+    }
+
+    /// 状態を問い合わせる。`line` は行の情報を得たい行（1 始まり。0 なら行の情報なし）。応答が無ければ None
+    pub fn probe(&self, ide: HWND, line: usize) -> Option<Probe> {
+        self.raw(ide, line).and_then(|s| parse(&s))
+    }
+
+    /// `probe` に単位 #3 のフィールド（`doc`・`dialog`・`notice`…）を足したもの
+    pub fn probe_full(&self, ide: HWND, line: usize) -> Option<Full> {
+        self.raw(ide, line).and_then(|s| parse_full(&s))
+    }
+
+    /// `probe_full` の失敗の理由つき版：応答なし（1 秒以内に返らない・終了）と、JSON の解析の失敗（欠けたキーの名前と
+    /// 長さだけ。値は書かない：原則 V）を分ける
+    pub fn probe_full_diag(&self, ide: HWND, line: usize) -> Result<Full, String> {
+        let s = self
+            .raw(ide, line)
+            .ok_or_else(|| "probe did not answer (no reply within 1000 ms)".to_string())?;
+        parse_full(&s).ok_or_else(|| {
+            const BASE: [&str; 13] = [
+                "hash",
+                "len",
+                "lines",
+                "line",
+                "col",
+                "sel",
+                "top",
+                "dpi",
+                "line_len",
+                "line_hash",
+                "text_left",
+                "text_top",
+                "line_h",
+            ];
+            let missing: Vec<&str> = BASE
+                .iter()
+                .copied()
+                .filter(|k| !s.contains(&format!("\"{k}\":")))
+                .collect();
+            format!(
+                "probe reply could not be parsed ({} bytes; base keys absent: {missing:?})",
+                s.len()
+            )
+        })
+    }
+
+    fn raw(&self, ide: HWND, line: usize) -> Option<String> {
+        LAST.with(|l| *l.borrow_mut() = None);
+        // 返信の `WM_COPYDATA` は IDE が `SMTO_ABORTIFHUNG` で送る。このスレッドが 5 秒以上メッセージを見ていないと
+        // （TO9 の `sleep` など）ハングとみなされ、返信が即座に捨てられる。送る前にキューを覗いてその判定を外す。
+        unsafe {
+            let mut m = MSG::default();
+            let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE);
+        }
+        let mut result = 0usize;
+        let r = unsafe {
+            SendMessageTimeoutW(
+                ide,
+                WM_PROBE,
+                WPARAM(self.hwnd.0 as usize),
+                LPARAM(line as isize),
+                SMTO_ABORTIFHUNG,
+                1000,
+                Some(&mut result),
+            )
+        };
+        if r.0 == 0 {
+            return None;
+        }
+        LAST.with(|l| l.borrow_mut().take())
+    }
+}
+
+impl ProbeWindow {
+    /// エディタに入力が届く状態にして内容を空にする：'x' を打って届かなければ F6 を 1 回押して打ち直す。
+    /// 成功（'x' が届き、Ctrl+A → Delete で空に戻った）なら true
+    pub fn ensure_editor_focus(&self, ide: HWND) -> bool {
+        use crate::input;
+        use std::thread::sleep;
+        use std::time::Duration;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_A, VK_DELETE, VK_F6};
+        let landed = |me: &ProbeWindow| {
+            sleep(Duration::from_millis(300));
+            me.probe(ide, 0).is_some_and(|p| p.len == 1)
+        };
+        input::type_text("x");
+        let mut ok = landed(self);
+        if !ok {
+            input::tap(VK_F6);
+            input::type_text("x");
+            ok = landed(self);
+        }
+        if !ok {
+            return false;
+        }
+        input::key(VK_A, true, false);
+        input::key(VK_DELETE, false, false);
+        sleep(Duration::from_millis(300));
+        self.probe(ide, 0).is_some_and(|p| p.len == 0)
+    }
+}
+
+impl Drop for ProbeWindow {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = "{\"hash\":\"cbf29ce484222325\",\"len\":1234,\"lines\":56,\"line\":7,\"col\":8,\"sel\":[10,20],\"top\":3,\"dpi\":144,\"line_len\":9,\"line_hash\":\"00000000000000ab\",\"text_left\":48.00,\"text_top\":56.13,\"line_h\":17.00}";
+
+    #[test]
+    fn parses_sample() {
+        let p = parse(SAMPLE).expect("parse");
+        assert_eq!(p.hash, 0xcbf2_9ce4_8422_2325);
+        assert_eq!((p.len, p.lines, p.line, p.col), (1234, 56, 7, 8));
+        assert_eq!(p.sel, (10, 20));
+        assert_eq!((p.top, p.dpi, p.line_len), (3, 144, 9));
+        assert_eq!(p.line_hash, 0xab);
+        assert!((p.text_left - 48.0).abs() < 1e-9);
+        assert!((p.text_top - 56.13).abs() < 1e-9);
+        assert!((p.line_h - 17.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tolerates_spaces_and_order() {
+        let j = "{ \"len\": 1, \"hash\": \"00000000000000ff\", \"lines\": 1, \"line\": 1, \"col\": 1, \"sel\": [ 0 , 0 ], \"top\": 1, \"dpi\": 96, \"line_len\": 0, \"line_hash\": \"cbf29ce484222325\", \"text_left\": 40, \"text_top\": 1.5, \"line_h\": 17 }";
+        let p = parse(j).expect("parse");
+        assert_eq!(p.hash, 0xff);
+        assert_eq!(p.sel, (0, 0));
+        assert_eq!(p.text_left, 40.0);
+        assert_eq!(p.line_hash, fnv1a(b""));
+    }
+
+    #[test]
+    fn missing_or_bad_keys_are_none() {
+        assert!(parse("").is_none());
+        assert!(parse("{}").is_none());
+        assert!(parse(&SAMPLE.replace("\"top\":3,", "")).is_none());
+        assert!(parse(&SAMPLE.replace("\"len\":1234", "\"len\":x")).is_none());
+        assert!(parse(&SAMPLE.replace("cbf29ce484222325", "zz")).is_none());
+    }
+
+    const FULL: &str = concat!(
+        "{\"hash\":\"cbf29ce484222325\",\"len\":0,\"lines\":1,\"line\":1,\"col\":1,\"sel\":[0,0],",
+        "\"top\":1,\"dpi\":96,\"line_len\":0,\"line_hash\":\"cbf29ce484222325\",",
+        "\"text_left\":48.00,\"text_top\":30.00,\"line_h\":17.00,",
+        "\"doc\":{\"name\":\"a\\\"b\\\\c\\u65e5.txt\",\"dirty\":true,\"ro\":false,",
+        "\"enc\":\"UTF-8 (BOM)\",\"eol\":\"混在 (LF)\",\"loading\":false,\"saving\":true},",
+        "\"dialog\":\"E-101\",\"dialog_kind\":\"InvalidEncoding\",\"notice\":null,",
+        "\"load_done_qpc\":123456789}"
+    );
+
+    #[test]
+    fn parses_unit3_fields() {
+        let f = parse_full(FULL).expect("parse");
+        let d = f.doc.as_ref().expect("doc");
+        assert_eq!(d.name, "a\"b\\c日.txt");
+        assert!(d.dirty && !d.ro && !d.loading && d.saving);
+        assert_eq!(d.enc, "UTF-8 (BOM)");
+        assert_eq!(f.eol(), "混在 (LF)");
+        assert_eq!(f.dialog.as_deref(), Some("E-101"));
+        assert_eq!(f.dialog_kind.as_deref(), Some("InvalidEncoding"));
+        assert_eq!(f.notice, None);
+        assert_eq!(f.load_done_qpc, Some(123_456_789));
+        assert!(f.dialog_is("E-101") && f.dirty() && f.busy());
+    }
+
+    #[test]
+    fn unit3_fields_null_or_missing() {
+        let j = FULL
+            .replace(
+                &FULL[FULL.find("\"doc\":").unwrap()..],
+                "\"doc\":null,\"dialog\":null,\"dialog_kind\":null,\"notice\":null,\"load_done_qpc\":null}",
+            );
+        let f = parse_full(&j).expect("parse");
+        assert!(f.doc.is_none() && f.dialog.is_none() && f.notice.is_none());
+        assert_eq!(f.load_done_qpc, None);
+        assert_eq!(f.doc_name(), "");
+        // 単位 #2 だけの JSON でも読める
+        assert!(parse_full(SAMPLE).is_some());
+        assert!(parse_full("{}").is_none());
+    }
+
+    const TABS: &str = concat!(
+        "{\"hash\":\"cbf29ce484222325\",\"len\":0,\"lines\":1,\"line\":1,\"col\":1,\"sel\":[0,0],",
+        "\"top\":1,\"dpi\":96,\"line_len\":0,\"line_hash\":\"cbf29ce484222325\",",
+        "\"text_left\":48.00,\"text_top\":30.00,\"line_h\":17.00,",
+        "\"doc\":{\"name\":\"b.txt\",\"dirty\":false,\"ro\":false,",
+        "\"enc\":\"UTF-8\",\"eol\":\"LF\",\"loading\":false,\"saving\":false},",
+        "\"dialog\":\"C-004\",\"dialog_kind\":null,\"notice\":null,\"load_done_qpc\":null,",
+        "\"tabs\":[{\"id\":1,\"name\":\"a}\\\"].txt\",\"dirty\":true,\"ro\":false,\"rect\":[240,26,120,30]},",
+        "{\"id\":2,\"name\":\"b.txt\",\"dirty\":false,\"ro\":true,\"rect\":[360,26,100,30]}],",
+        "\"active\":2,\"tabbar\":{\"scroll\":12.5,\"max_scroll\":80.0,\"arrows\":true,",
+        "\"view\":[260,26,900,30],\"arrow_left\":[240,26,20,30],\"arrow_right\":null},",
+        "\"hover\":{\"id\":1,\"close\":true},\"tooltip\":1,\"dialog_target\":2}"
+    );
+
+    #[test]
+    fn parses_unit4_fields() {
+        let f = parse_full(TABS).expect("parse");
+        assert_eq!(f.tabs.len(), 2);
+        assert_eq!(f.tabs[0].name, "a}\"].txt");
+        assert!(f.tabs[0].dirty && !f.tabs[0].ro);
+        assert_eq!(f.tabs[0].rect, (240, 26, 120, 30));
+        assert!(f.tabs[1].ro && !f.tabs[1].dirty);
+        assert_eq!(f.active, Some(2));
+        assert!(f.is_active("b.txt") && !f.is_active("a}\"].txt"));
+        assert_eq!(f.active_tab().map(|t| t.id), Some(2));
+        assert_eq!(f.tab("b.txt").map(|t| t.rect.0), Some(360));
+        assert_eq!(f.tab_names(), vec!["a}\"].txt", "b.txt"]);
+        assert!((f.tabbar.scroll - 12.5).abs() < 1e-9 && f.tabbar.arrows);
+        assert_eq!(f.tabbar.view, (260, 26, 900, 30));
+        assert_eq!(f.tabbar.arrow_left, Some((240, 26, 20, 30)));
+        assert_eq!(f.tabbar.arrow_right, None);
+        assert_eq!(f.hover, Some(Hover { id: 1, close: true }));
+        assert_eq!((f.tooltip, f.dialog_target), (Some(1), Some(2)));
+        assert!(f.dialog_is("C-004"));
+        assert_eq!(f.doc_name(), "b.txt");
+    }
+
+    #[test]
+    fn unit4_fields_empty_or_missing() {
+        let j = TABS.replace(
+            &TABS[TABS.find("\"doc\":").unwrap()..],
+            "\"doc\":null,\"dialog\":null,\"dialog_kind\":null,\"notice\":null,\"load_done_qpc\":null,\"tabs\":[],\"active\":null,\"tabbar\":{\"scroll\":0.0,\"max_scroll\":0.0,\"arrows\":false,\"view\":[1,2,3,4],\"arrow_left\":null,\"arrow_right\":null},\"hover\":null,\"tooltip\":null,\"dialog_target\":null}",
+        );
+        let f = parse_full(&j).expect("parse");
+        assert!(f.tabs.is_empty() && f.active.is_none() && f.doc.is_none());
+        assert!(f.hover.is_none() && f.tooltip.is_none() && f.dialog_target.is_none());
+        assert!(!f.tabbar.arrows);
+        assert_eq!(f.tabbar.view, (1, 2, 3, 4));
+        // 単位 #3 までの応答でも読める
+        let old = parse_full(SAMPLE).expect("parse");
+        assert!(old.tabs.is_empty() && old.active.is_none());
+    }
+
+    #[test]
+    fn parses_unit5_ime() {
+        let j = SAMPLE.replace(
+            "\"line_h\":17.00}",
+            concat!(
+                "\"line_h\":17.00,\"ime\":{\"composing\":true,\"comp_len\":9,",
+                "\"comp_hash\":\"00000000000000ab\",\"cursor\":3,",
+                "\"caret\":[10,20,2,17],\"line\":[0,20,800,17],\"enabled\":true}}"
+            ),
+        );
+        let f = parse_full(&j).expect("parse");
+        assert_eq!(
+            f.ime,
+            ImeProbe {
+                composing: true,
+                comp_len: 9,
+                comp_hash: 0xab,
+                cursor: 3,
+                caret: [10, 20, 2, 17],
+                line: [0, 20, 800, 17],
+                enabled: true,
+            }
+        );
+        // トップレベルの `line`（7）とは別に読めている
+        assert_eq!(f.p.line, 7);
+    }
+
+    #[test]
+    fn unit5_ime_absent_or_null_is_default() {
+        assert_eq!(parse_full(SAMPLE).expect("parse").ime, ImeProbe::default());
+        let j = SAMPLE.replace("\"line_h\":17.00}", "\"line_h\":17.00,\"ime\":null}");
+        assert_eq!(parse_full(&j).expect("parse").ime, ImeProbe::default());
+        assert!(!ImeProbe::default().enabled);
+    }
+
+    #[test]
+    fn parses_unit6_syntax() {
+        let j =
+            |tail: &str| SAMPLE.replace("\"line_h\":17.00}", &format!("\"line_h\":17.00,{tail}}}"));
+        let f = parse_full(&j("\"syntax\":{\"lang\":\"rust\",\"pending\":true}")).expect("parse");
+        assert_eq!(
+            f.syntax,
+            Some(SyntaxProbe {
+                rust: true,
+                pending: true
+            })
+        );
+        assert!(f.syntax_rust());
+        assert_eq!(f.syntax_pending(), Some(true));
+        let f = parse_full(&j("\"syntax\":{\"lang\":\"plain\",\"pending\":false}")).expect("parse");
+        assert!(!f.syntax_rust());
+        assert_eq!(f.syntax_pending(), Some(false));
+        // 他のフィールドと並んでいても（最後のキーとして）読める。トップレベルの `line` とは別
+        let f = parse_full(&j(
+            "\"ime\":{\"composing\":false,\"line\":[0,1,2,3]},\"syntax\":{\"lang\":\"rust\",\"pending\":false}",
+        ))
+        .expect("parse");
+        assert_eq!(f.syntax_pending(), Some(false));
+        assert_eq!(f.p.line, 7);
+    }
+
+    #[test]
+    fn unit6_syntax_absent_null_or_broken_is_none() {
+        let f = parse_full(SAMPLE).expect("parse");
+        assert!(f.syntax.is_none() && !f.syntax_rust() && f.syntax_pending().is_none());
+        let null = SAMPLE.replace("\"line_h\":17.00}", "\"line_h\":17.00,\"syntax\":null}");
+        assert!(parse_full(&null).expect("parse").syntax.is_none());
+        let broken = SAMPLE.replace(
+            "\"line_h\":17.00}",
+            "\"line_h\":17.00,\"syntax\":{\"lang\":\"rust\"}}",
+        );
+        assert!(parse_full(&broken).expect("parse").syntax.is_none());
+    }
+
+    const FIND_JSON: &str = concat!(
+        "\"find\":{\"open\":true,\"mode\":\"replace\",\"focus\":\"replace_all\",\"total\":3,",
+        "\"current\":1,\"truncated\":false,\"pending\":true,\"no_match\":false,\"case\":true,",
+        "\"replace_enabled\":false,\"query_chars\":3,\"replace_chars\":0,",
+        "\"bar\":[520.50,56.00,420.00,60.00],\"items\":[",
+        "[528.00,62.00,180.00,22.00],[712.00,62.00,22.00,22.00],[736.00,62.00,22.00,22.00],",
+        "[760.00,62.00,22.00,22.00],[784.00,62.00,22.00,22.00],[528.00,90.00,180.00,22.00],",
+        "[712.00,90.00,60.00,22.00],[776.00,90.00,80.00,22.00]]}"
+    );
+
+    fn with_tail(tail: &str) -> String {
+        SAMPLE.replace("\"line_h\":17.00}", &format!("\"line_h\":17.00,{tail}}}"))
+    }
+
+    #[test]
+    fn parses_unit7_find() {
+        // `syntax` の後ろ（最後のキー）に付く。同名の `pending` と取り違えない
+        let j = with_tail(&format!(
+            "\"syntax\":{{\"lang\":\"rust\",\"pending\":false}},{FIND_JSON}"
+        ));
+        let f = parse_full(&j).expect("parse");
+        let find = f.find.as_ref().expect("find");
+        assert!(find.open && find.replace_mode && find.pending && find.case_sensitive);
+        assert!(!find.truncated && !find.no_match && !find.replace_enabled);
+        assert_eq!(find.focus, "replace_all");
+        assert_eq!((find.total, find.current), (3, 1));
+        assert_eq!((find.query_chars, find.replace_chars), (3, 0));
+        assert_eq!(find.bar, [520.5, 56.0, 420.0, 60.0]);
+        assert_eq!(find.items[find_item::QUERY], [528.0, 62.0, 180.0, 22.0]);
+        assert_eq!(find.items[find_item::CLOSE], [784.0, 62.0, 22.0, 22.0]);
+        assert_eq!(
+            find.items[find_item::REPLACE_ALL],
+            [776.0, 90.0, 80.0, 22.0]
+        );
+        assert!(f.find_open() && f.find_total() == Some(3));
+        // `syntax` のほうは `pending:false` のまま
+        assert_eq!(f.syntax_pending(), Some(false));
+        assert_eq!(f.p.line, 7);
+    }
+
+    #[test]
+    fn unit7_find_single_row_mode_and_editor_focus() {
+        let json = FIND_JSON
+            .replace("\"mode\":\"replace\"", "\"mode\":\"find\"")
+            .replace("\"focus\":\"replace_all\"", "\"focus\":\"editor\"");
+        let find = parse_full(&with_tail(&json))
+            .expect("parse")
+            .find
+            .expect("find");
+        assert!(!find.replace_mode);
+        assert_eq!(find.focus, "editor");
+    }
+
+    #[test]
+    fn unit7_find_null_absent_or_broken_is_none() {
+        let f = parse_full(SAMPLE).expect("parse");
+        assert!(f.find.is_none() && !f.find_open() && f.find_total().is_none());
+        let null = with_tail("\"find\":null");
+        assert!(parse_full(&null).expect("parse").find.is_none());
+        // キーが欠ける・矩形が 8 個でない
+        let broken = with_tail(&FIND_JSON.replace("\"total\":3,", ""));
+        assert!(parse_full(&broken).expect("parse").find.is_none());
+        let short = with_tail(&FIND_JSON.replace(",[776.00,90.00,80.00,22.00]", ""));
+        assert!(parse_full(&short).expect("parse").find.is_none());
+    }
+
+    #[test]
+    fn fnv_known_values() {
+        assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_ne!(fnv1a(b"b"), fnv1a(b"a"));
+    }
+
+    /// 自分宛てに WM_COPYDATA を送って、ウィンドウプロシージャが本文を取り込むことを確かめる
+    #[test]
+    fn window_captures_copydata() {
+        let Some(w) = ProbeWindow::new() else {
+            return; // メッセージ専用ウィンドウが作れない環境
+        };
+        LAST.with(|l| *l.borrow_mut() = None);
+        let cds = COPYDATASTRUCT {
+            dwData: COPYDATA_ID,
+            cbData: SAMPLE.len() as u32,
+            lpData: SAMPLE.as_ptr() as *mut std::ffi::c_void,
+        };
+        let r = unsafe {
+            SendMessageW(
+                w.hwnd,
+                WM_COPYDATA,
+                Some(WPARAM(0)),
+                Some(LPARAM(&cds as *const COPYDATASTRUCT as isize)),
+            )
+        };
+        assert_eq!(r.0, 1);
+        let got = LAST.with(|l| l.borrow_mut().take()).expect("captured");
+        assert_eq!(parse(&got).map(|p| p.len), Some(1234));
+        // dwData が違うものは無視する
+        let other = COPYDATASTRUCT { dwData: 1, ..cds };
+        let r = unsafe {
+            SendMessageW(
+                w.hwnd,
+                WM_COPYDATA,
+                Some(WPARAM(0)),
+                Some(LPARAM(&other as *const COPYDATASTRUCT as isize)),
+            )
+        };
+        assert_eq!(r.0, 0);
+        assert!(LAST.with(|l| l.borrow().is_none()));
+    }
+
+    // ----- 単位 #8：tree・quick_open・marks
+
+    const TREE_TAIL: &str = ",\"find\":null,\"tree\":{\"root\":\"ws_a\",\"focus\":true,\"selected\":1,\"scroll\":0,\"row_h\":22.00,\"rect\":[0.00,26.00,240.00,600.50],\"listings\":2,\"index\":\"building\",\"index_len\":1234,\"rows\":[{\"name\":\"ws_a\",\"depth\":0,\"kind\":\"dir\",\"state\":\"loaded\",\"expanded\":true,\"y\":26.00},{\"name\":\"bidi {\\\"x\\\"}\",\"depth\":1,\"kind\":\"dir\",\"state\":\"notloaded\",\"expanded\":false,\"y\":48.00},{\"name\":\"a\\\\u{202E}b.txt\",\"depth\":2,\"kind\":\"file\",\"state\":\"none\",\"expanded\":false,\"y\":70.00}]},\"quick_open\":{\"open\":true,\"query_chars\":4,\"items\":[\"main.rs\",\"MAIN_notes.txt\",\"a\\\"b\"],\"total\":3,\"selected\":0,\"status\":\"count\",\"rect\":[100.00,40.00,500.00,120.00],\"item_rects\":[[100.00,70.00,500.00,22.00],[100.00,92.00,500.00,22.00]]},\"marks\":{\"tree\":123456789,\"index\":0,\"cands\":123456790}}";
+
+    fn append8(tail: &str) -> String {
+        format!("{}{tail}", SAMPLE.trim_end_matches('}'))
+    }
+
+    #[test]
+    fn parses_tree_quick_open_and_marks() {
+        let f = parse_full(&append8(TREE_TAIL)).expect("parse");
+        let t = f.tree.as_ref().expect("tree");
+        assert_eq!(t.root.as_deref(), Some("ws_a"));
+        assert!(t.focus);
+        assert_eq!((t.selected, t.scroll, t.listings), (Some(1), 0, 2));
+        assert_eq!(t.row_h, 22.0);
+        assert_eq!(t.rect, [0.0, 26.0, 240.0, 600.5]);
+        assert_eq!((t.index.as_str(), t.index_len), ("building", 1234));
+        assert_eq!(t.rows.len(), 3);
+        // 名前の中の括弧・引用符・`\u{202E}` の文字列があっても行が壊れない
+        assert_eq!(t.names(), ["ws_a", "bidi {\"x\"}", "a\\u{202E}b.txt"]);
+        assert_eq!(t.rows[1].kind, "dir");
+        assert_eq!(t.rows[1].state, "notloaded");
+        assert!(t.rows[0].expanded && !t.rows[1].expanded);
+        assert_eq!(t.rows[2].depth, 2);
+        assert_eq!(t.rows[2].y, 70.0);
+        // 選択（添字 1）は y = 48 の行
+        assert_eq!(t.selected_name(), Some("bidi {\"x\"}"));
+        assert_eq!(t.visible_index(&t.rows[2]), 2);
+        assert!(t.row("ws_a").is_some() && t.row("zzz").is_none());
+        let q = f.quick_open.as_ref().expect("quick_open");
+        assert!(q.open);
+        assert_eq!((q.query_chars, q.total, q.selected), (4, 3, 0));
+        assert_eq!(q.items, ["main.rs", "MAIN_notes.txt", "a\"b"]);
+        assert_eq!(q.status, "count");
+        assert_eq!(q.rect, [100.0, 40.0, 500.0, 120.0]);
+        assert_eq!(q.item_rects.len(), 2);
+        assert_eq!(q.item_rects[1], [100.0, 92.0, 500.0, 22.0]);
+        assert_eq!(
+            f.marks,
+            Some(Marks {
+                tree: 123_456_789,
+                index: 0,
+                cands: 123_456_790,
+                treeop: 0,
+            })
+        );
+        // 単位 #8 の応答：`op` は none、`editing`・単位 #9 の追加は無し
+        assert_eq!(t.op, "none");
+        assert!(t.editing.is_none() && f.popup.is_none() && f.dialog_reason.is_none());
+        assert_eq!(f.tree_op(), "none");
+        // 既存のフィールドは同じに読める（tree の中の `selected`・`scroll`・`y` などと混ざらない）
+        assert_eq!((f.p.len, f.p.line, f.p.top), (1234, 7, 3));
+        assert!(f.find.is_none());
+    }
+
+    #[test]
+    fn tree_quick_open_and_marks_may_be_null_or_absent() {
+        let j = append8(
+            ",\"tree\":null,\"quick_open\":null,\"marks\":{\"tree\":0,\"index\":0,\"cands\":0}}",
+        );
+        let f = parse_full(&j).expect("parse");
+        assert!(f.tree.is_none() && f.quick_open.is_none());
+        assert_eq!(f.marks, Some(Marks::default()));
+        // 古い IDE：どれも無い
+        let old = parse_full(SAMPLE).expect("parse");
+        assert!(old.tree.is_none() && old.quick_open.is_none() && old.marks.is_none());
+        // ルートなし・選択なし・行なし
+        let j = append8(
+            ",\"tree\":{\"root\":null,\"focus\":false,\"selected\":null,\"scroll\":0,\"row_h\":22.00,\"rect\":[0.00,26.00,240.00,500.00],\"listings\":0,\"index\":\"none\",\"index_len\":0,\"rows\":[]},\"quick_open\":{\"open\":false,\"query_chars\":0,\"items\":[],\"total\":0,\"selected\":0,\"status\":\"empty\",\"rect\":[0.00,0.00,0.00,0.00],\"item_rects\":[]},\"marks\":{\"tree\":5,\"index\":6,\"cands\":7}}",
+        );
+        let f = parse_full(&j).expect("parse");
+        let t = f.tree.expect("tree");
+        assert_eq!((t.root.clone(), t.selected), (None, None));
+        assert!(t.rows.is_empty() && !t.focus);
+        assert_eq!(t.selected_name(), None);
+        let q = f.quick_open.expect("quick_open");
+        assert!(!q.open && q.items.is_empty() && q.item_rects.is_empty());
+        assert_eq!(q.status, "empty");
+        assert_eq!(f.marks.map(|m| (m.tree, m.index, m.cands)), Some((5, 6, 7)));
+    }
+
+    #[test]
+    fn selected_row_follows_the_scroll_offset() {
+        let t = TreeInfo {
+            selected: Some(12),
+            scroll: 10,
+            row_h: 22.0,
+            rect: [0.0, 26.0, 240.0, 500.0],
+            rows: (0..3)
+                .map(|i| TreeRow {
+                    name: format!("r{}", 10 + i),
+                    y: 26.0 + 22.0 * f64::from(i),
+                    ..TreeRow::default()
+                })
+                .collect(),
+            ..TreeInfo::default()
+        };
+        assert_eq!(t.selected_name(), Some("r12"));
+        let off = TreeInfo {
+            selected: Some(40),
+            ..t.clone()
+        };
+        assert_eq!(off.selected_name(), None);
+    }
+
+    // ----- 単位 #9：tree.op・editing・deleting・tabs[].missing・popup・dialog_*・clipboard_len・marks.treeop
+
+    const OPS_TAIL: &str = concat!(
+        ",\"tabs\":[{\"id\":3,\"name\":\"lib.rs\",\"dirty\":true,\"ro\":false,\"rect\":[240,26,120,30],",
+        "\"missing\":true,\"tooltip_dir\":\"source\"},",
+        "{\"id\":4,\"name\":\"b.txt\",\"dirty\":false,\"ro\":false,\"rect\":[360,26,100,30],",
+        "\"missing\":false,\"tooltip_dir\":null}],\"active\":3,",
+        "\"dialog\":\"C-007\",\"dialog_kind\":\"Locked\",\"dialog_folder\":true,\"dialog_unsaved\":1,",
+        "\"dialog_reason\":\"Reserved\",",
+        "\"popup\":{\"owner\":\"tree\",\"items\":[{\"id\":1,\"enabled\":true},{\"id\":7,\"enabled\":false}]},",
+        "\"clipboard_len\":23,\"find\":null,",
+        "\"tree\":{\"root\":\"ops-12345678\",\"focus\":true,\"selected\":1,\"scroll\":0,\"row_h\":22.00,",
+        "\"rect\":[0.00,26.00,240.00,600.00],\"listings\":3,\"index\":\"none\",\"index_len\":0,",
+        "\"op\":\"editing\",\"editing\":{\"kind\":\"rename\",\"chars\":7,\"sel\":[0,4],\"y\":92.00},",
+        "\"rows\":[{\"name\":\"ops-12345678\",\"depth\":0,\"kind\":\"dir\",\"state\":\"loaded\",\"expanded\":true,\"y\":26.00},",
+        "{\"name\":\"op\\\":\\\"x\",\"depth\":1,\"kind\":\"dir\",\"state\":\"deleting\",\"expanded\":false,\"y\":48.00}]},",
+        "\"quick_open\":null,\"marks\":{\"tree\":10,\"index\":0,\"cands\":0,\"treeop\":123456789}}"
+    );
+
+    #[test]
+    fn parses_unit9_tree_op_editing_and_deleting() {
+        let f = parse_full(&append8(OPS_TAIL)).expect("parse");
+        let t = f.tree.as_ref().expect("tree");
+        assert_eq!(t.op, "editing");
+        assert_eq!(f.tree_op(), "editing");
+        let e = f.editing().expect("editing");
+        assert_eq!(e.kind, "rename");
+        assert_eq!((e.chars, e.sel), (7, (0, 4)));
+        assert_eq!(e.y, 92.0);
+        // 行の名前に `op":"x` が入っていても op・行は壊れない
+        assert_eq!(t.names(), ["ops-12345678", "op\":\"x"]);
+        assert_eq!(t.rows[1].state, "deleting");
+        // 木全体の値は `editing` の `sel`・`y` と混ざらない
+        assert_eq!((t.selected, t.scroll, t.listings), (Some(1), 0, 3));
+        // トップレベルの `sel`・`line` は単位 #2 のまま
+        assert_eq!(f.p.sel, (10, 20));
+        assert_eq!(f.p.line, 7);
+    }
+
+    #[test]
+    fn parses_unit9_tabs_dialog_popup_clipboard_and_marks() {
+        let f = parse_full(&append8(OPS_TAIL)).expect("parse");
+        assert_eq!(f.tab_names(), ["lib.rs", "b.txt"]);
+        assert_eq!(f.tab_missing("lib.rs"), Some(true));
+        assert_eq!(f.tab_missing("b.txt"), Some(false));
+        assert_eq!(f.tab_missing("zzz"), None);
+        assert_eq!(
+            f.tab_ops("lib.rs").and_then(|t| t.tooltip_dir.as_deref()),
+            Some("source")
+        );
+        assert_eq!(
+            f.tab_ops("b.txt").map(|t| t.tooltip_dir.clone()),
+            Some(None)
+        );
+        assert!(f.dialog_is("C-007"));
+        assert_eq!(f.dialog_kind.as_deref(), Some("Locked"));
+        assert_eq!(f.dialog_folder, Some(true));
+        assert_eq!(f.dialog_unsaved, Some(1));
+        assert_eq!(f.dialog_reason.as_deref(), Some("Reserved"));
+        let p = f.popup.as_ref().expect("popup");
+        assert_eq!(p.owner, "tree");
+        assert_eq!(
+            p.items,
+            [
+                PopupItem {
+                    id: 1,
+                    enabled: true
+                },
+                PopupItem {
+                    id: 7,
+                    enabled: false
+                }
+            ]
+        );
+        assert_eq!(
+            (p.enabled(1), p.enabled(7), p.enabled(2)),
+            (Some(true), Some(false), None)
+        );
+        assert_eq!(f.clipboard_len, Some(23));
+        assert_eq!(f.mark_treeop(), 123_456_789);
+        assert_eq!(f.mark_tree(), 10);
+        let s = f.ops_brief();
+        assert!(s.contains("op editing") && s.contains("Reserved"), "{s}");
+        // 名前の文字列は要約に入らない（原則 V）
+        assert!(!s.contains("lib.rs") && !s.contains("source"), "{s}");
+    }
+
+    #[test]
+    fn unit9_fields_null_or_absent() {
+        // 単位 #8 までの応答：どれも無い
+        let old = parse_full(&append8(TREE_TAIL)).expect("parse");
+        assert!(old.popup.is_none() && old.dialog_folder.is_none() && old.dialog_unsaved.is_none());
+        assert!(old.clipboard_len.is_none() && old.tab_ops.is_empty());
+        assert_eq!(old.mark_treeop(), 0);
+        assert!(old.editing().is_none());
+        // null・名前入力なし
+        let j = OPS_TAIL
+            .replace(
+                "\"op\":\"editing\",\"editing\":{\"kind\":\"rename\",\"chars\":7,\"sel\":[0,4],\"y\":92.00},",
+                "\"op\":\"running\",\"editing\":null,",
+            )
+            .replace(
+                "\"popup\":{\"owner\":\"tree\",\"items\":[{\"id\":1,\"enabled\":true},{\"id\":7,\"enabled\":false}]}",
+                "\"popup\":null",
+            )
+            .replace("\"dialog_folder\":true,\"dialog_unsaved\":1,", "\"dialog_folder\":null,\"dialog_unsaved\":null,")
+            .replace("\"clipboard_len\":23", "\"clipboard_len\":null");
+        let f = parse_full(&append8(&j)).expect("parse");
+        assert_eq!(f.tree_op(), "running");
+        assert!(f.editing().is_none() && f.popup.is_none());
+        assert!(
+            f.dialog_folder.is_none() && f.dialog_unsaved.is_none() && f.clipboard_len.is_none()
+        );
+        // 空のメニュー
+        let j = OPS_TAIL.replace(
+            "\"items\":[{\"id\":1,\"enabled\":true},{\"id\":7,\"enabled\":false}]",
+            "\"items\":[]",
+        );
+        let p = parse_full(&append8(&j))
+            .expect("parse")
+            .popup
+            .expect("popup");
+        assert!(p.items.is_empty());
+        // 欠けた名前入力は None（木は読める）
+        let j = OPS_TAIL.replace("\"chars\":7,", "");
+        let f = parse_full(&append8(&j)).expect("parse");
+        assert!(f.tree.is_some() && f.editing().is_none());
+        assert!(Full::default().tree_op() == "none" && Full::default().mark_tree() == 0);
+    }
+}

@@ -1,0 +1,575 @@
+//! キー対応表とメニュー定義（M-034 §4、data-model §6・§7、contracts/keymap.md）。
+//!
+//! すべて静的な表。`lookup` は割り当てを行わない（キー入力の経路）。
+//! Alt 単独・F10・Alt＋英字・Shift+F10 は `lookup` を通らず `Shell` が先に処理する。
+
+use crate::command::Command;
+use crate::messages;
+use crate::shell::Area;
+use ulide_platform::ui::KeyEvent;
+
+/// Win32 の仮想キーコード（windows クレートに依存しないため、使うものだけ持つ）。
+pub mod vk {
+    pub const TAB: u16 = 0x09;
+    pub const RETURN: u16 = 0x0D;
+    pub const SHIFT: u16 = 0x10;
+    pub const CONTROL: u16 = 0x11;
+    /// Alt（`VK_MENU`）。
+    pub const MENU: u16 = 0x12;
+    pub const ESCAPE: u16 = 0x1B;
+    pub const SPACE: u16 = 0x20;
+    pub const LEFT: u16 = 0x25;
+    pub const UP: u16 = 0x26;
+    pub const RIGHT: u16 = 0x27;
+    pub const DOWN: u16 = 0x28;
+    pub const DELETE: u16 = 0x2E;
+    pub const F2: u16 = 0x71;
+    pub const F4: u16 = 0x73;
+    pub const F6: u16 = 0x75;
+    pub const F10: u16 = 0x79;
+    pub const LSHIFT: u16 = 0xA0;
+    pub const RSHIFT: u16 = 0xA1;
+    pub const LCONTROL: u16 = 0xA2;
+    pub const RCONTROL: u16 = 0xA3;
+    pub const LMENU: u16 = 0xA4;
+    pub const RMENU: u16 = 0xA5;
+    /// JIS 配列の `@`（US 配列では `` ` ``）。
+    pub const OEM_3: u16 = 0xC0;
+
+    /// 修飾キー単独（Shift・Ctrl・Alt の左右違いを含む）。
+    pub const fn is_modifier(v: u16) -> bool {
+        matches!(
+            v,
+            SHIFT | CONTROL | MENU | LSHIFT | RSHIFT | LCONTROL | RCONTROL | LMENU | RMENU
+        )
+    }
+
+    /// Alt キー単独（`VK_MENU`・左右）。
+    pub const fn is_alt(v: u16) -> bool {
+        matches!(v, MENU | LMENU | RMENU)
+    }
+}
+
+/// キーの組み合わせ（修飾は完全一致で比較する）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyChord {
+    pub vk: u16,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+impl KeyChord {
+    pub const fn new(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Self {
+        Self {
+            vk,
+            ctrl,
+            shift,
+            alt,
+        }
+    }
+
+    pub const fn from_event(e: &KeyEvent) -> Self {
+        Self::new(e.vk, e.ctrl, e.shift, e.alt)
+    }
+
+    /// ショートカットの表示文字列（「Ctrl+Alt+Shift+N」「Ctrl+@」の順・表記）。
+    /// 名前を持たないキーは `None`。
+    pub fn display(&self) -> Option<String> {
+        let key = key_name(self.vk)?;
+        let mut s = String::new();
+        if self.ctrl {
+            s.push_str("Ctrl+");
+        }
+        if self.alt {
+            s.push_str("Alt+");
+        }
+        if self.shift {
+            s.push_str("Shift+");
+        }
+        s.push_str(&key);
+        Some(s)
+    }
+}
+
+/// キーの表示名（英数字・F1〜F24・主な特殊キー）。
+fn key_name(v: u16) -> Option<String> {
+    Some(match v {
+        0x30..=0x39 | 0x41..=0x5A => char::from(u8::try_from(v).ok()?).to_string(),
+        0x70..=0x87 => format!("F{}", v - 0x6F),
+        vk::TAB => "Tab".into(),
+        vk::RETURN => "Enter".into(),
+        vk::ESCAPE => "Esc".into(),
+        vk::SPACE => "Space".into(),
+        vk::DELETE => "Delete".into(),
+        vk::LEFT => "←".into(),
+        vk::UP => "↑".into(),
+        vk::RIGHT => "→".into(),
+        vk::DOWN => "↓".into(),
+        vk::OEM_3 => "@".into(),
+        _ => return None,
+    })
+}
+
+/// 束縛の対象領域（M-034 §4.2 の「対象」）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Global,
+    Editor,
+    Tree,
+    Terminal,
+    TreeOrTerminal,
+}
+
+impl Scope {
+    /// フォーカス中の `area` がこの対象に含まれるか（`Global` は常に含む）。
+    const fn covers(self, area: Area) -> bool {
+        match self {
+            Scope::Global => true,
+            Scope::Editor => matches!(area, Area::Editor),
+            Scope::Tree => matches!(area, Area::Tree),
+            Scope::Terminal => matches!(area, Area::Terminal),
+            Scope::TreeOrTerminal => matches!(area, Area::Tree | Area::Terminal),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyBinding {
+    pub chord: KeyChord,
+    pub cmd: Command,
+    pub scope: Scope,
+}
+
+/// `lookup` の結果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyAction {
+    /// コマンドを実行する。
+    Run(Command),
+    /// ビュー（エディタ・ツリー）の入力として処理する。
+    PassToView,
+    /// ターミナルのシェルへ送る（送信は単位 #12）。
+    PassToShell,
+}
+
+const fn b(v: u16, ctrl: bool, shift: bool, alt: bool, cmd: Command, scope: Scope) -> KeyBinding {
+    KeyBinding {
+        chord: KeyChord::new(v, ctrl, shift, alt),
+        cmd,
+        scope,
+    }
+}
+
+/// キー対応表（M-034 §4.2、contracts/keymap.md §1）。同じコマンドに複数あるときは先頭を表示に使う。
+pub static BINDINGS: [KeyBinding; 32] = [
+    // 全体
+    b(0x4E, true, false, false, Command::FileNew, Scope::Global),
+    b(0x4F, true, false, false, Command::FileOpen, Scope::Global),
+    b(
+        0x4F,
+        true,
+        true,
+        false,
+        Command::FileOpenFolder,
+        Scope::Global,
+    ),
+    b(
+        0x50,
+        true,
+        false,
+        false,
+        Command::FileQuickOpen,
+        Scope::Global,
+    ),
+    b(0x53, true, false, false, Command::FileSave, Scope::Global),
+    b(0x53, true, true, false, Command::FileSaveAs, Scope::Global),
+    b(0x57, true, false, false, Command::TabClose, Scope::Global),
+    b(vk::TAB, true, false, false, Command::TabNext, Scope::Global),
+    b(vk::TAB, true, true, false, Command::TabPrev, Scope::Global),
+    b(0x46, true, false, false, Command::EditFind, Scope::Global),
+    b(
+        0x48,
+        true,
+        false,
+        false,
+        Command::EditReplace,
+        Scope::Global,
+    ),
+    b(
+        vk::OEM_3,
+        true,
+        false,
+        false,
+        Command::ViewToggleTerminal,
+        Scope::Global,
+    ),
+    // Ctrl+@ の代替（101 配列＋日本語 IME では Ctrl+@ が IME に奪われて届かない：M-034 §4.2、PO 判断 2026-11-28）。
+    // 表示は先頭の Ctrl+@ を使う。
+    b(
+        0x54,
+        true,
+        true,
+        false,
+        Command::ViewToggleTerminal,
+        Scope::Global,
+    ),
+    b(
+        0x42,
+        true,
+        false,
+        false,
+        Command::ViewToggleTree,
+        Scope::Global,
+    ),
+    b(
+        vk::F6,
+        false,
+        false,
+        false,
+        Command::ViewFocusNext,
+        Scope::Global,
+    ),
+    b(
+        vk::F6,
+        false,
+        true,
+        false,
+        Command::ViewFocusPrev,
+        Scope::Global,
+    ),
+    b(vk::F4, false, false, true, Command::AppExit, Scope::Global),
+    // エディタ
+    b(0x5A, true, false, false, Command::EditUndo, Scope::Editor),
+    b(0x59, true, false, false, Command::EditRedo, Scope::Editor),
+    b(0x5A, true, true, false, Command::EditRedo, Scope::Editor),
+    b(0x58, true, false, false, Command::EditCut, Scope::Editor),
+    b(0x43, true, false, false, Command::EditCopy, Scope::Editor),
+    b(0x56, true, false, false, Command::EditPaste, Scope::Editor),
+    b(
+        0x41,
+        true,
+        false,
+        false,
+        Command::EditSelectAll,
+        Scope::Editor,
+    ),
+    // ターミナル
+    b(
+        0x43,
+        true,
+        true,
+        false,
+        Command::TerminalCopy,
+        Scope::Terminal,
+    ),
+    b(
+        0x56,
+        true,
+        true,
+        false,
+        Command::TerminalPaste,
+        Scope::Terminal,
+    ),
+    // ツリー・ターミナル（Ctrl+Shift+←→ はエディタでは単語選択なので束縛しない）
+    b(
+        vk::LEFT,
+        true,
+        true,
+        false,
+        Command::ViewResizePanel(-16),
+        Scope::TreeOrTerminal,
+    ),
+    b(
+        vk::RIGHT,
+        true,
+        true,
+        false,
+        Command::ViewResizePanel(16),
+        Scope::TreeOrTerminal,
+    ),
+    // ツリー
+    b(
+        vk::F2,
+        false,
+        false,
+        false,
+        Command::TreeRename,
+        Scope::Tree,
+    ),
+    b(
+        vk::DELETE,
+        false,
+        false,
+        false,
+        Command::TreeDelete,
+        Scope::Tree,
+    ),
+    b(0x4E, true, false, true, Command::TreeNewFile, Scope::Tree),
+    b(0x4E, true, true, true, Command::TreeNewFolder, Scope::Tree),
+];
+
+/// ターミナルにフォーカスがあっても IDE が処理する「全体」の束縛（M-034 §4.3）。
+/// これ以外の「全体」の束縛はシェルへの入力として渡す（S-07）。
+const fn terminal_keeps(cmd: Command) -> bool {
+    matches!(
+        cmd,
+        Command::ViewToggleTerminal
+            | Command::TabNext
+            | Command::TabPrev
+            | Command::ViewFocusNext
+            | Command::ViewFocusPrev
+            | Command::AppExit
+    )
+}
+
+/// `area` で `chord` に束縛されたコマンド（領域専用 → 全体の順に探す）。
+fn find(area: Area, chord: KeyChord) -> Option<Command> {
+    let in_terminal = area == Area::Terminal;
+    let specific = BINDINGS
+        .iter()
+        .find(|k| k.chord == chord && k.scope != Scope::Global && k.scope.covers(area));
+    if let Some(k) = specific {
+        return Some(k.cmd);
+    }
+    BINDINGS
+        .iter()
+        .find(|k| {
+            k.chord == chord && k.scope == Scope::Global && (!in_terminal || terminal_keeps(k.cmd))
+        })
+        .map(|k| k.cmd)
+}
+
+/// キーからコマンドへ（data-model §6 の判定順）。割り当てなしの表引きのみ。
+///
+/// 1. IME 変換中 → `PassToView`。
+/// 2. 領域専用の束縛 → 全体の束縛。ターミナルでは IDE が処理するキー（§4.3）だけ。
+/// 3. 一致なし → ターミナルなら `PassToShell`、それ以外は `PassToView`。
+pub fn lookup(area: Area, chord: KeyChord, composing: bool) -> KeyAction {
+    if composing {
+        return KeyAction::PassToView;
+    }
+    match find(area, chord) {
+        Some(cmd) => KeyAction::Run(cmd),
+        None if area == Area::Terminal => KeyAction::PassToShell,
+        None => KeyAction::PassToView,
+    }
+}
+
+/// コマンドのショートカット表示（`BINDINGS` の先頭の束縛。無ければ `None`）。
+pub fn shortcut_text(cmd: Command) -> Option<String> {
+    BINDINGS
+        .iter()
+        .find(|k| k.cmd == cmd)
+        .and_then(|k| k.chord.display())
+}
+
+// ---- メニュー定義（00_Screen_Common §3.7、contracts/keymap.md §3） ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuItem {
+    /// `label` はアクセスキー付き（「新規作成(N)」）。`shortcut` は `BINDINGS` と一致する表示文字列。
+    Item {
+        label: &'static str,
+        access: char,
+        shortcut: Option<&'static str>,
+        cmd: Command,
+    },
+    Separator,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MenuDef {
+    pub title: &'static str,
+    pub access: char,
+    pub items: &'static [MenuItem],
+}
+
+impl MenuDef {
+    /// ポップアップの項目 id（コマンド項目の通し番号、1 始まり）からコマンドを引く。
+    pub fn command_for_id(&self, id: u32) -> Option<Command> {
+        let n = usize::try_from(id).ok()?.checked_sub(1)?;
+        self.items
+            .iter()
+            .filter_map(|i| match i {
+                MenuItem::Item { cmd, .. } => Some(*cmd),
+                MenuItem::Separator => None,
+            })
+            .nth(n)
+    }
+}
+
+const fn it(
+    label: &'static str,
+    access: char,
+    shortcut: Option<&'static str>,
+    cmd: Command,
+) -> MenuItem {
+    MenuItem::Item {
+        label,
+        access,
+        shortcut,
+        cmd,
+    }
+}
+
+const SEP: MenuItem = MenuItem::Separator;
+
+static FILE_ITEMS: [MenuItem; 12] = [
+    it("新規作成(N)", 'N', Some("Ctrl+N"), Command::FileNew),
+    it("ファイルを開く(O)…", 'O', Some("Ctrl+O"), Command::FileOpen),
+    it(
+        "フォルダを開く(F)…",
+        'F',
+        Some("Ctrl+Shift+O"),
+        Command::FileOpenFolder,
+    ),
+    it(
+        "ファイル名で開く(P)…",
+        'P',
+        Some("Ctrl+P"),
+        Command::FileQuickOpen,
+    ),
+    SEP,
+    it("保存(S)", 'S', Some("Ctrl+S"), Command::FileSave),
+    it(
+        "名前を付けて保存(A)…",
+        'A',
+        Some("Ctrl+Shift+S"),
+        Command::FileSaveAs,
+    ),
+    it("タブを閉じる(C)", 'C', Some("Ctrl+W"), Command::TabClose),
+    SEP,
+    it("設定(T)…", 'T', None, Command::AppSettings),
+    SEP,
+    it("終了(X)", 'X', Some("Alt+F4"), Command::AppExit),
+];
+
+static EDIT_ITEMS: [MenuItem; 10] = [
+    it("元に戻す(U)", 'U', Some("Ctrl+Z"), Command::EditUndo),
+    it("やり直し(R)", 'R', Some("Ctrl+Y"), Command::EditRedo),
+    SEP,
+    it("切り取り(T)", 'T', Some("Ctrl+X"), Command::EditCut),
+    it("コピー(C)", 'C', Some("Ctrl+C"), Command::EditCopy),
+    it("貼り付け(P)", 'P', Some("Ctrl+V"), Command::EditPaste),
+    it("すべて選択(A)", 'A', Some("Ctrl+A"), Command::EditSelectAll),
+    SEP,
+    it("検索(F)", 'F', Some("Ctrl+F"), Command::EditFind),
+    it("置換(H)", 'H', Some("Ctrl+H"), Command::EditReplace),
+];
+
+static WORKSPACE_ITEMS: [MenuItem; 4] = [
+    it(
+        "新しいファイル(N)…",
+        'N',
+        Some("Ctrl+Alt+N"),
+        Command::TreeNewFile,
+    ),
+    it(
+        "新しいフォルダ(D)…",
+        'D',
+        Some("Ctrl+Alt+Shift+N"),
+        Command::TreeNewFolder,
+    ),
+    it("名前の変更(R)", 'R', Some("F2"), Command::TreeRename),
+    it("削除(L)", 'L', Some("Delete"), Command::TreeDelete),
+];
+
+static VIEW_ITEMS: [MenuItem; 8] = [
+    it(
+        "ファイルツリー(T)",
+        'T',
+        Some("Ctrl+B"),
+        Command::ViewToggleTree,
+    ),
+    it(
+        "ターミナル(M)",
+        'M',
+        Some("Ctrl+@"),
+        Command::ViewToggleTerminal,
+    ),
+    SEP,
+    it("次のタブ(N)", 'N', Some("Ctrl+Tab"), Command::TabNext),
+    it("前のタブ(P)", 'P', Some("Ctrl+Shift+Tab"), Command::TabPrev),
+    SEP,
+    it("次の領域へ(F)", 'F', Some("F6"), Command::ViewFocusNext),
+    it(
+        "前の領域へ(B)",
+        'B',
+        Some("Shift+F6"),
+        Command::ViewFocusPrev,
+    ),
+];
+
+static TERMINAL_ITEMS: [MenuItem; 5] = [
+    // 専用の束縛は無く、表示は ViewToggleTerminal と同じ Ctrl+@。
+    it(
+        "ターミナルを開く(O)",
+        'O',
+        Some("Ctrl+@"),
+        Command::TerminalOpen,
+    ),
+    it("ターミナルを閉じる(C)", 'C', None, Command::TerminalClose),
+    SEP,
+    it(
+        "コピー(Y)",
+        'Y',
+        Some("Ctrl+Shift+C"),
+        Command::TerminalCopy,
+    ),
+    it(
+        "貼り付け(P)",
+        'P',
+        Some("Ctrl+Shift+V"),
+        Command::TerminalPaste,
+    ),
+];
+
+const fn menu(i: usize, items: &'static [MenuItem]) -> MenuDef {
+    MenuDef {
+        title: messages::MENU_TITLES[i],
+        access: messages::MENU_ACCESS[i],
+        items,
+    }
+}
+
+/// 5 つのメニュー（メニューバーの見出しと同じ並び）。
+pub static MENUS: [MenuDef; 5] = [
+    menu(0, &FILE_ITEMS),
+    menu(1, &EDIT_ITEMS),
+    menu(2, &WORKSPACE_ITEMS),
+    menu(3, &VIEW_ITEMS),
+    menu(4, &TERMINAL_ITEMS),
+];
+
+/// `Alt+<英字>` のアクセスキー（英大文字の仮想キー）に対応するメニュー番号。
+pub fn menu_for_access_vk(v: u16) -> Option<usize> {
+    MENUS.iter().position(|m| u16::from(m.access as u8) == v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::CommandContext;
+
+    /// 単位 #7（FK24）：［編集］の検索・置換はタブがあるときだけ有効。
+    #[test]
+    fn fk24_edit_menu_find_and_replace_follow_has_tabs() {
+        let with_tabs = CommandContext::for_this_unit();
+        let no_tabs = CommandContext {
+            has_tabs: false,
+            tab_count: 0,
+            ..with_tabs
+        };
+        let mut seen = 0;
+        for it in MENUS[1].items {
+            if let MenuItem::Item { cmd, .. } = it
+                && matches!(cmd, Command::EditFind | Command::EditReplace)
+            {
+                assert!(cmd.is_enabled(&with_tabs), "{}", cmd.name());
+                assert!(!cmd.is_enabled(&no_tabs), "{}", cmd.name());
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 2);
+    }
+}

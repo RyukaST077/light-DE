@@ -1,0 +1,536 @@
+//! コマンド（M-034 §5、data-model §5）。
+
+/// ツリーの選択状態（M-034 §4.5）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeSel {
+    /// ワークスペース未選択、またはツリーで何も選択していない。
+    None,
+    /// ルートを選択中（名前の変更・削除は無効）。
+    Root,
+    /// ルート以外の項目を選択中。
+    Item,
+}
+
+/// `is_enabled` の入力（A-018：app の AppState を ui から参照しないための写し）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandContext {
+    pub has_tabs: bool,
+    pub active_read_only: bool,
+    pub workspace_open: bool,
+    pub tree_selection: TreeSel,
+    pub terminal_running: bool,
+    /// 開いているタブの数（`TabNext`／`TabPrev` はタブ 2 個以上で有効：単位 #4）。
+    pub tab_count: usize,
+    /// ツリーの操作中（名前入力・確認・実行中）。作成・名前変更・削除を無効にする（単位 #9：A-001、R-11）。
+    pub tree_busy: bool,
+    /// ツリーの選択がファイル（`TreeOpen` 用：単位 #9、data-model §3.2）。
+    pub tree_selection_is_file: bool,
+}
+
+/// 単位 #9 のツリーの操作（作成・名前変更・削除・開く・パスのコピー）が app に配線済みか。
+/// T025 で配線済み（A-032）。`false` に戻すとメニュー・キーから届かず、単位 #8 の動作になる。
+pub const TREE_OPS_WIRED: bool = true;
+
+impl CommandContext {
+    /// この単位の状態：タブ「無題-1」が 1 つ、ワークスペースもターミナルも無い。
+    pub const fn for_this_unit() -> Self {
+        Self {
+            has_tabs: true,
+            active_read_only: false,
+            workspace_open: false,
+            tree_selection: TreeSel::None,
+            terminal_running: false,
+            tab_count: 1,
+            tree_busy: false,
+            tree_selection_is_file: false,
+        }
+    }
+}
+
+impl Default for CommandContext {
+    fn default() -> Self {
+        Self::for_this_unit()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    FileNew,
+    FileOpen,
+    FileOpenFolder,
+    FileQuickOpen,
+    FileSave,
+    FileSaveAs,
+    TabClose,
+    TabNext,
+    TabPrev,
+    /// タブ ID（`TabId` の値）を指定する版（タブのクリック・右クリックメニュー用：単位 #4）。
+    TabActivate(u32),
+    TabCloseId(u32),
+    TabSaveId(u32),
+    TabSaveAsId(u32),
+    /// パスをコピー（中身は単位 #5）。
+    TabCopyPath(u32),
+    AppExit,
+    AppSettings,
+    EditUndo,
+    EditRedo,
+    EditCut,
+    EditCopy,
+    EditPaste,
+    EditSelectAll,
+    EditFind,
+    EditReplace,
+    ViewToggleTree,
+    ViewToggleTerminal,
+    ViewFocusNext,
+    ViewFocusPrev,
+    /// 引数は DIP（→ +16、← −16：A-010）。
+    ViewResizePanel(i16),
+    TreeNewFile,
+    TreeNewFolder,
+    TreeRename,
+    TreeDelete,
+    /// ツリーの選択中のファイルを開く（ツリーのポップアップ：単位 #9、R-10）。
+    TreeOpen,
+    /// ツリーの選択中の項目のフルパスをコピー（単位 #9、R-10）。
+    TreeCopyPath,
+    TerminalOpen,
+    TerminalClose,
+    TerminalCopy,
+    TerminalPaste,
+}
+
+impl Command {
+    /// 全列挙子（`ViewResizePanel`・`Tab*Id` は引数 0 の代表）。表駆動テスト・メニュー定義用。
+    pub const ALL: [Command; 39] = [
+        Command::FileNew,
+        Command::FileOpen,
+        Command::FileOpenFolder,
+        Command::FileQuickOpen,
+        Command::FileSave,
+        Command::FileSaveAs,
+        Command::TabClose,
+        Command::TabNext,
+        Command::TabPrev,
+        Command::TabActivate(0),
+        Command::TabCloseId(0),
+        Command::TabSaveId(0),
+        Command::TabSaveAsId(0),
+        Command::TabCopyPath(0),
+        Command::AppExit,
+        Command::AppSettings,
+        Command::EditUndo,
+        Command::EditRedo,
+        Command::EditCut,
+        Command::EditCopy,
+        Command::EditPaste,
+        Command::EditSelectAll,
+        Command::EditFind,
+        Command::EditReplace,
+        Command::ViewToggleTree,
+        Command::ViewToggleTerminal,
+        Command::ViewFocusNext,
+        Command::ViewFocusPrev,
+        Command::ViewResizePanel(0),
+        Command::TreeNewFile,
+        Command::TreeNewFolder,
+        Command::TreeRename,
+        Command::TreeDelete,
+        Command::TreeOpen,
+        Command::TreeCopyPath,
+        Command::TerminalOpen,
+        Command::TerminalClose,
+        Command::TerminalCopy,
+        Command::TerminalPaste,
+    ];
+
+    /// 内部コマンド名（07 共通 §5。ログ・テスト表示用）。
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Command::FileNew => "file.new",
+            Command::FileOpen => "file.open",
+            Command::FileOpenFolder => "file.open_folder",
+            Command::FileQuickOpen => "file.quick_open",
+            Command::FileSave => "file.save",
+            Command::FileSaveAs => "file.save_as",
+            Command::TabClose => "tab.close",
+            Command::TabNext => "tab.next",
+            Command::TabPrev => "tab.prev",
+            Command::TabActivate(_) => "tab.activate",
+            Command::TabCloseId(_) => "tab.close_id",
+            Command::TabSaveId(_) => "tab.save_id",
+            Command::TabSaveAsId(_) => "tab.save_as_id",
+            Command::TabCopyPath(_) => "tab.copy_path",
+            Command::AppExit => "app.exit",
+            Command::AppSettings => "app.settings",
+            Command::EditUndo => "edit.undo",
+            Command::EditRedo => "edit.redo",
+            Command::EditCut => "edit.cut",
+            Command::EditCopy => "edit.copy",
+            Command::EditPaste => "edit.paste",
+            Command::EditSelectAll => "edit.select_all",
+            Command::EditFind => "edit.find",
+            Command::EditReplace => "edit.replace",
+            Command::ViewToggleTree => "view.toggle_tree",
+            Command::ViewToggleTerminal => "view.toggle_terminal",
+            Command::ViewFocusNext => "view.focus_next",
+            Command::ViewFocusPrev => "view.focus_prev",
+            Command::ViewResizePanel(_) => "view.resize_panel",
+            Command::TreeNewFile => "tree.new_file",
+            Command::TreeNewFolder => "tree.new_folder",
+            Command::TreeRename => "tree.rename",
+            Command::TreeDelete => "tree.delete",
+            Command::TreeOpen => "tree.open",
+            Command::TreeCopyPath => "tree.copy_path",
+            Command::TerminalOpen => "terminal.open",
+            Command::TerminalClose => "terminal.close",
+            Command::TerminalCopy => "terminal.copy",
+            Command::TerminalPaste => "terminal.paste",
+        }
+    }
+
+    /// この単位で中身があるか（A-018）。単位 #2 で `EditUndo`／`EditRedo`／`EditSelectAll` が加わり（FR-018）、
+    /// 単位 #3 で `FileNew`／`FileOpen`／`FileSave`／`FileSaveAs` が、
+    /// 単位 #4 で `TabClose`／`TabNext`／`TabPrev` と `Tab*Id`、
+    /// 単位 #5 で `EditCut`／`EditCopy`／`EditPaste`／`TabCopyPath`、
+    /// 単位 #7 で `EditFind`／`EditReplace`、
+    /// 単位 #9 で `TreeNewFile`／`TreeNewFolder`／`TreeRename`／`TreeDelete`／`TreeOpen`／`TreeCopyPath` が加わった。ない場合のメニュー項目はグレー、実行は何もしない。
+    pub const fn is_available(&self) -> bool {
+        matches!(
+            self,
+            Command::FileNew
+                | Command::FileOpen
+                | Command::FileOpenFolder
+                | Command::FileQuickOpen
+                | Command::FileSave
+                | Command::FileSaveAs
+                | Command::TabClose
+                | Command::TabNext
+                | Command::TabPrev
+                | Command::TabActivate(_)
+                | Command::TabCloseId(_)
+                | Command::TabSaveId(_)
+                | Command::TabSaveAsId(_)
+                | Command::ViewToggleTree
+                | Command::ViewToggleTerminal
+                | Command::ViewFocusNext
+                | Command::ViewFocusPrev
+                | Command::ViewResizePanel(_)
+                | Command::AppExit
+                | Command::EditUndo
+                | Command::EditRedo
+                | Command::EditSelectAll
+                | Command::EditCut
+                | Command::EditCopy
+                | Command::EditPaste
+                | Command::EditFind
+                | Command::EditReplace
+                | Command::TabCopyPath(_)
+        ) || (TREE_OPS_WIRED
+            && matches!(
+                self,
+                Command::TreeNewFile
+                    | Command::TreeNewFolder
+                    | Command::TreeRename
+                    | Command::TreeDelete
+                    | Command::TreeOpen
+                    | Command::TreeCopyPath
+            ))
+    }
+
+    /// `is_available()` かつ M-034 §4.5 の条件（ツリーは data-model §3.2 の表）。
+    pub fn is_enabled(&self, cx: &CommandContext) -> bool {
+        if !self.is_available() {
+            return false;
+        }
+        match self {
+            Command::FileSave => cx.has_tabs && !cx.active_read_only,
+            Command::TabNext | Command::TabPrev => cx.tab_count >= 2,
+            Command::FileSaveAs
+            | Command::TabClose
+            | Command::TabActivate(_)
+            | Command::TabCloseId(_)
+            | Command::TabSaveId(_)
+            | Command::TabSaveAsId(_)
+            | Command::TabCopyPath(_)
+            | Command::EditCopy
+            | Command::EditSelectAll
+            | Command::EditFind
+            | Command::EditReplace => cx.has_tabs,
+            Command::EditUndo | Command::EditRedo | Command::EditCut | Command::EditPaste => {
+                cx.has_tabs && !cx.active_read_only
+            }
+            Command::TreeNewFile | Command::TreeNewFolder => {
+                cx.workspace_open && cx.tree_selection != TreeSel::None && !cx.tree_busy
+            }
+            Command::TreeRename | Command::TreeDelete => {
+                cx.workspace_open && cx.tree_selection == TreeSel::Item && !cx.tree_busy
+            }
+            Command::TreeOpen => cx.tree_selection == TreeSel::Item && cx.tree_selection_is_file,
+            Command::TreeCopyPath => cx.tree_selection != TreeSel::None,
+            Command::TerminalClose | Command::TerminalCopy | Command::TerminalPaste => {
+                cx.terminal_running
+            }
+            _ => true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_unique() {
+        let mut names: Vec<&str> = Command::ALL.iter().map(Command::name).collect();
+        names.sort_unstable();
+        let n = names.len();
+        names.dedup();
+        assert_eq!(names.len(), n);
+        assert_eq!(Command::ViewToggleTree.name(), "view.toggle_tree");
+        assert_eq!(Command::FileNew.name(), "file.new");
+        assert_eq!(Command::ViewResizePanel(16).name(), "view.resize_panel");
+    }
+
+    #[test]
+    fn enabled_set_for_this_unit() {
+        let cx = CommandContext::for_this_unit();
+        assert_eq!(cx, CommandContext::default());
+        let enabled: Vec<Command> = Command::ALL
+            .iter()
+            .copied()
+            .filter(|c| c.is_enabled(&cx))
+            .collect();
+        assert_eq!(
+            enabled,
+            vec![
+                Command::FileNew,
+                Command::FileOpen,
+                Command::FileOpenFolder,
+                Command::FileQuickOpen,
+                Command::FileSave,
+                Command::FileSaveAs,
+                Command::TabClose,
+                Command::TabActivate(0),
+                Command::TabCloseId(0),
+                Command::TabSaveId(0),
+                Command::TabSaveAsId(0),
+                Command::TabCopyPath(0),
+                Command::AppExit,
+                Command::EditUndo,
+                Command::EditRedo,
+                Command::EditCut,
+                Command::EditCopy,
+                Command::EditPaste,
+                Command::EditSelectAll,
+                Command::EditFind,
+                Command::EditReplace,
+                Command::ViewToggleTree,
+                Command::ViewToggleTerminal,
+                Command::ViewFocusNext,
+                Command::ViewFocusPrev,
+                Command::ViewResizePanel(0),
+            ]
+        );
+        assert!(enabled.iter().all(Command::is_available));
+    }
+
+    #[test]
+    fn tab_next_prev_need_two_tabs() {
+        // 単位 #4：次のタブ・前のタブはタブ 2 個以上で有効、タブを閉じるは 1 個以上
+        let one = CommandContext::for_this_unit();
+        assert!(Command::TabClose.is_enabled(&one));
+        assert!(!Command::TabNext.is_enabled(&one) && !Command::TabPrev.is_enabled(&one));
+        let two = CommandContext {
+            tab_count: 2,
+            ..one
+        };
+        assert!(Command::TabNext.is_enabled(&two) && Command::TabPrev.is_enabled(&two));
+        let none = CommandContext {
+            has_tabs: false,
+            tab_count: 0,
+            ..one
+        };
+        for c in [
+            Command::TabClose,
+            Command::TabNext,
+            Command::TabPrev,
+            Command::TabActivate(1),
+            Command::TabCloseId(1),
+            Command::TabSaveId(1),
+            Command::TabSaveAsId(1),
+        ] {
+            assert!(!c.is_enabled(&none), "{}", c.name());
+        }
+        assert!(Command::TabCopyPath(1).is_enabled(&two));
+    }
+
+    #[test]
+    fn save_is_greyed_in_the_menu_for_read_only_but_save_as_stays() {
+        // M-034 §4.5：メニューの［保存］は読み取り専用でグレー。Ctrl+S（キー）は `is_enabled` を見ずに
+        // `Command::FileSave` を返し、app が読み取り専用なら名前を付けて保存へ回す（FR-015）。
+        let cx = CommandContext {
+            active_read_only: true,
+            ..CommandContext::for_this_unit()
+        };
+        assert!(!Command::FileSave.is_enabled(&cx));
+        assert!(Command::FileSave.is_available());
+        assert!(Command::FileSaveAs.is_enabled(&cx));
+    }
+
+    #[test]
+    fn k01_clipboard_commands_available() {
+        // 単位 #5：切り取り・コピー・貼り付け・パスをコピーは中身がある。
+        let cmds = [Command::EditCut, Command::EditCopy, Command::EditPaste];
+        assert!(cmds.iter().all(Command::is_available));
+        assert!(Command::TabCopyPath(1).is_available());
+        let one = CommandContext::for_this_unit();
+        for c in cmds {
+            assert!(c.is_enabled(&one), "{}", c.name());
+        }
+        // 読み取り専用：切り取り・貼り付けはグレー、コピーは有効
+        let ro = CommandContext {
+            active_read_only: true,
+            ..one
+        };
+        assert!(!Command::EditCut.is_enabled(&ro));
+        assert!(!Command::EditPaste.is_enabled(&ro));
+        assert!(Command::EditCopy.is_enabled(&ro));
+        // タブ 0 個：3 つとも無効
+        let none = CommandContext {
+            has_tabs: false,
+            tab_count: 0,
+            ..one
+        };
+        for c in cmds {
+            assert!(!c.is_enabled(&none), "{}", c.name());
+        }
+        assert!(!Command::TabCopyPath(1).is_enabled(&none));
+    }
+
+    #[test]
+    fn fk24_find_and_replace_follow_has_tabs() {
+        // 単位 #7（FK24）：検索・置換は中身があり、タブがあるときだけ有効（読み取り専用でも有効）。
+        let one = CommandContext::for_this_unit();
+        let ro = CommandContext {
+            active_read_only: true,
+            ..one
+        };
+        let none = CommandContext {
+            has_tabs: false,
+            tab_count: 0,
+            ..one
+        };
+        for c in [Command::EditFind, Command::EditReplace] {
+            assert!(c.is_available(), "{}", c.name());
+            assert!(c.is_enabled(&one), "{}", c.name());
+            assert!(c.is_enabled(&ro), "{}", c.name());
+            assert!(!c.is_enabled(&none), "{}", c.name());
+        }
+    }
+
+    /// 単位 #9：ツリーの 4 つ（作成 2・名前変更・削除）。
+    const TREE4: [Command; 4] = [
+        Command::TreeNewFile,
+        Command::TreeNewFolder,
+        Command::TreeRename,
+        Command::TreeDelete,
+    ];
+
+    /// ワークスペースあり・項目を選択・操作なし。
+    fn ws_item() -> CommandContext {
+        CommandContext {
+            workspace_open: true,
+            tree_selection: TreeSel::Item,
+            ..CommandContext::for_this_unit()
+        }
+    }
+
+    #[test]
+    fn cm01_item_selected_enables_create_rename_delete() {
+        let cx = ws_item();
+        for c in TREE4 {
+            assert!(c.is_available(), "{}", c.name());
+            assert!(c.is_enabled(&cx), "{}", c.name());
+        }
+        assert!(Command::TreeCopyPath.is_enabled(&cx));
+        // 開くはファイルのときだけ
+        assert!(!Command::TreeOpen.is_enabled(&cx));
+        let file = CommandContext {
+            tree_selection_is_file: true,
+            ..cx
+        };
+        assert!(Command::TreeOpen.is_enabled(&file));
+    }
+
+    #[test]
+    fn cm02_root_selected_enables_only_create() {
+        let cx = CommandContext {
+            tree_selection: TreeSel::Root,
+            ..ws_item()
+        };
+        assert!(Command::TreeNewFile.is_enabled(&cx));
+        assert!(Command::TreeNewFolder.is_enabled(&cx));
+        assert!(!Command::TreeRename.is_enabled(&cx));
+        assert!(!Command::TreeDelete.is_enabled(&cx));
+        assert!(!Command::TreeOpen.is_enabled(&cx));
+        assert!(Command::TreeCopyPath.is_enabled(&cx));
+    }
+
+    #[test]
+    fn cm03_tree_busy_disables_create_rename_delete() {
+        // A-001：操作中は作成・名前変更・削除を無効。開く・パスのコピーは影響しない。
+        let cx = CommandContext {
+            tree_busy: true,
+            tree_selection_is_file: true,
+            ..ws_item()
+        };
+        for c in TREE4 {
+            assert!(!c.is_enabled(&cx), "{}", c.name());
+        }
+        assert!(Command::TreeOpen.is_enabled(&cx));
+        assert!(Command::TreeCopyPath.is_enabled(&cx));
+    }
+
+    #[test]
+    fn cm04_no_workspace_disables_all_tree_commands() {
+        let cx = CommandContext::for_this_unit();
+        assert!(!cx.workspace_open && cx.tree_selection == TreeSel::None);
+        for c in TREE4 {
+            assert!(!c.is_enabled(&cx), "{}", c.name());
+        }
+        assert!(!Command::TreeCopyPath.is_enabled(&cx));
+        assert!(!Command::TreeOpen.is_enabled(&cx));
+    }
+
+    #[test]
+    fn cm09_all_has_39_unique_names() {
+        assert_eq!(Command::ALL.len(), 39);
+        let mut names: Vec<&str> = Command::ALL.iter().map(Command::name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), 39);
+        assert_eq!(Command::TreeOpen.name(), "tree.open");
+        assert_eq!(Command::TreeCopyPath.name(), "tree.copy_path");
+        assert!(Command::ALL.contains(&Command::TreeOpen));
+        assert!(Command::ALL.contains(&Command::TreeCopyPath));
+    }
+
+    #[test]
+    fn unavailable_is_never_enabled() {
+        let cx = CommandContext {
+            has_tabs: true,
+            active_read_only: false,
+            workspace_open: true,
+            tree_selection: TreeSel::Item,
+            terminal_running: true,
+            tab_count: 2,
+            tree_busy: false,
+            tree_selection_is_file: true,
+        };
+        for c in Command::ALL {
+            assert_eq!(c.is_enabled(&cx), c.is_available(), "{}", c.name());
+        }
+    }
+}

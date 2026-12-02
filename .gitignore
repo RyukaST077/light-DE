@@ -7,3 +7,7 @@
 
 # Git Bash (Cygwin/MSYS) のクラッシュダンプ
 *.stackdump
+
+# Cargo のビルド成果物（製品ワークスペース）
+/target/
+/crates/*/target/

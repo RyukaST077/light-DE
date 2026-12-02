@@ -1,0 +1,1971 @@
+//! テスト用の偽実装（feature "fake"）。
+
+use crate::fs::{
+    Baseline, DirEntry, FileRead, FileStat, FsOps, LIST_CHUNK, Paths, Recycle, RecycleOutcome,
+    SaveOutcome,
+};
+use crate::ui::{
+    Clipboard, Color, ColorRun, CursorShape, DialogRequest, FontMetrics, FontRole, ImeControl,
+    LayoutHandle, LayoutKey, MenuStyle, PerfMark, PointDip, PopupMenu, RectDip, Renderer,
+    ShapedLine, SizeDip, TextShaper, TimerId, UiWaker, Window,
+};
+use crate::{ErrorKind, PlatformError};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// `UiWaker` の偽実装：`wake` の回数を数える（contracts/platform-fs-dialogs.md §2）。
+#[derive(Debug, Default)]
+pub struct FakeWaker {
+    count: AtomicUsize,
+}
+
+impl FakeWaker {
+    /// `wake` が呼ばれた回数。
+    pub fn wake_count(&self) -> usize {
+        self.count.load(Ordering::SeqCst)
+    }
+}
+
+impl UiWaker for FakeWaker {
+    fn wake(&self) {
+        self.count.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// 呼び出しを記録するだけの `Window`。
+pub struct FakeWindow {
+    pub invalidations: RefCell<Vec<Option<RectDip>>>,
+    pub client_size: Cell<SizeDip>,
+    pub dpi: Cell<u32>,
+    pub title: RefCell<Option<String>>,
+    pub cursor: Cell<Option<CursorShape>>,
+    pub captured: Cell<bool>,
+    pub dark_titlebar: Cell<Option<bool>>,
+    /// 後回しのポップアップ要求。
+    pub popup_requests: RefCell<Vec<(PopupMenu, MenuStyle)>>,
+    /// 後回しの close 要求の回数。
+    pub close_requests: Cell<u32>,
+    /// 動いているタイマー（id, ms）。`set_timer` で追加（同じ id は置き換え）、`kill_timer` で削除。
+    pub timers: RefCell<Vec<(TimerId, u32)>>,
+    /// `set_timer`／`kill_timer` の呼び出しの記録（true＝set）。
+    pub timer_log: RefCell<Vec<(TimerId, bool)>>,
+    /// `track_mouse` の呼び出しの記録（引数 `hover`。単位 #4）。
+    pub track_mouse_log: RefCell<Vec<bool>>,
+    pub shaper: FakeShaper,
+    /// `wheel_scroll_lines` の値（既定 3）。
+    pub wheel_lines: Cell<u32>,
+    /// `request_dialog` の呼び出しの記録（単位 #3）。
+    pub dialogs: RefCell<Vec<DialogRequest>>,
+    /// `waker()` が返す偽の `UiWaker`（`wake_count()` で回数を読む）。
+    pub waker: Arc<FakeWaker>,
+    /// `signal_opened` の呼び出し回数。
+    pub signal_opened_count: Cell<u32>,
+    /// `mark_load_done` の呼び出し回数。
+    pub mark_load_done_count: Cell<u32>,
+    /// `clipboard()` が返す偽のクリップボード（単位 #5）。
+    pub clipboard: FakeClipboard,
+    /// `ime()` が返す偽の IME 制御（単位 #5）。
+    pub ime: FakeIme,
+    /// `input_pending()` の値（単位 #6：V18）。
+    pub input_pending: Cell<bool>,
+    /// `mark_perf` の呼び出しの記録（単位 #8）。
+    pub marks: RefCell<Vec<PerfMark>>,
+}
+
+impl FakeWindow {
+    /// `track_mouse` の呼び出しの記録のコピー（引数 `hover`）。
+    pub fn track_mouse_calls(&self) -> Vec<bool> {
+        self.track_mouse_log.borrow().clone()
+    }
+
+    pub fn new(client_size: SizeDip, dpi: u32) -> Self {
+        Self {
+            invalidations: RefCell::new(Vec::new()),
+            client_size: Cell::new(client_size),
+            dpi: Cell::new(dpi),
+            title: RefCell::new(None),
+            cursor: Cell::new(None),
+            captured: Cell::new(false),
+            dark_titlebar: Cell::new(None),
+            popup_requests: RefCell::new(Vec::new()),
+            close_requests: Cell::new(0),
+            timers: RefCell::new(Vec::new()),
+            timer_log: RefCell::new(Vec::new()),
+            track_mouse_log: RefCell::new(Vec::new()),
+            shaper: FakeShaper,
+            wheel_lines: Cell::new(3),
+            dialogs: RefCell::new(Vec::new()),
+            waker: Arc::new(FakeWaker::default()),
+            signal_opened_count: Cell::new(0),
+            mark_load_done_count: Cell::new(0),
+            clipboard: FakeClipboard::default(),
+            ime: FakeIme::default(),
+            input_pending: Cell::new(false),
+            marks: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl Default for FakeWindow {
+    fn default() -> Self {
+        Self::new(SizeDip { w: 800.0, h: 600.0 }, 96)
+    }
+}
+
+impl Window for FakeWindow {
+    fn invalidate(&self, rect: Option<RectDip>) {
+        self.invalidations.borrow_mut().push(rect);
+    }
+    fn client_size(&self) -> SizeDip {
+        self.client_size.get()
+    }
+    fn dpi(&self) -> u32 {
+        self.dpi.get()
+    }
+    fn set_title(&self, s: &str) {
+        *self.title.borrow_mut() = Some(s.to_owned());
+    }
+    fn set_cursor(&self, c: CursorShape) {
+        self.cursor.set(Some(c));
+    }
+    fn capture(&self, on: bool) {
+        self.captured.set(on);
+    }
+    fn set_dark_titlebar(&self, dark: bool) {
+        self.dark_titlebar.set(Some(dark));
+    }
+    fn popup_menu(&self, m: PopupMenu, style: MenuStyle) {
+        self.popup_requests.borrow_mut().push((m, style));
+    }
+    fn close(&self) {
+        self.close_requests.set(self.close_requests.get() + 1);
+    }
+    fn shaper(&self) -> &dyn TextShaper {
+        &self.shaper
+    }
+    fn set_timer(&self, id: TimerId, ms: u32) {
+        let mut t = self.timers.borrow_mut();
+        t.retain(|(i, _)| *i != id);
+        t.push((id, ms));
+        self.timer_log.borrow_mut().push((id, true));
+    }
+    fn kill_timer(&self, id: TimerId) {
+        self.timers.borrow_mut().retain(|(i, _)| *i != id);
+        self.timer_log.borrow_mut().push((id, false));
+    }
+    fn track_mouse(&self, hover: bool) {
+        self.track_mouse_log.borrow_mut().push(hover);
+    }
+    fn double_click_ms(&self) -> u32 {
+        500
+    }
+    fn double_click_size(&self) -> SizeDip {
+        SizeDip { w: 4.0, h: 4.0 }
+    }
+    fn wheel_scroll_lines(&self) -> u32 {
+        self.wheel_lines.get()
+    }
+    fn request_dialog(&self, req: DialogRequest) {
+        self.dialogs.borrow_mut().push(req);
+    }
+    fn waker(&self) -> Arc<dyn UiWaker> {
+        self.waker.clone()
+    }
+    fn signal_opened(&self) {
+        self.signal_opened_count
+            .set(self.signal_opened_count.get() + 1);
+    }
+    fn mark_load_done(&self) {
+        self.mark_load_done_count
+            .set(self.mark_load_done_count.get() + 1);
+    }
+    fn clipboard(&self) -> &dyn Clipboard {
+        &self.clipboard
+    }
+    fn ime(&self) -> &dyn ImeControl {
+        &self.ime
+    }
+    fn input_pending(&self) -> bool {
+        self.input_pending.get()
+    }
+    fn mark_perf(&self, m: PerfMark) {
+        self.marks.borrow_mut().push(m);
+    }
+}
+
+/// クリップボードの偽実装（単位 #5：contracts/platform-ime-clipboard.md §5）。`set_text` は M-44 の
+/// 改行の変換を **しない**（受け取った文字列をそのまま保持・記録する）。
+#[derive(Debug, Default)]
+pub struct FakeClipboard {
+    pub text: RefCell<Option<String>>,
+    /// `get_text` を指定の種類で失敗させる。
+    pub get_err: Cell<Option<ErrorKind>>,
+    /// `set_text` を指定の種類で失敗させる（呼び出しは `set_calls` に残る）。
+    pub set_err: Cell<Option<ErrorKind>>,
+    /// `set_text` に渡された文字列（古い順、失敗した呼び出しを含む）。
+    pub set_calls: RefCell<Vec<String>>,
+}
+
+impl Clipboard for FakeClipboard {
+    fn get_text(&self) -> Result<Option<String>, PlatformError> {
+        match self.get_err.get() {
+            Some(k) => Err(PlatformError::new(k, code_of(k), None)),
+            None => Ok(self.text.borrow().clone()),
+        }
+    }
+    fn set_text(&self, s: &str) -> Result<(), PlatformError> {
+        self.set_calls.borrow_mut().push(s.to_owned());
+        if let Some(k) = self.set_err.get() {
+            return Err(PlatformError::new(k, code_of(k), None));
+        }
+        *self.text.borrow_mut() = Some(s.to_owned());
+        Ok(())
+    }
+}
+
+/// IME 制御の偽実装：呼び出しを記録するだけ。
+#[derive(Debug, Default)]
+pub struct FakeIme {
+    pub set_caret_calls: RefCell<Vec<(RectDip, RectDip)>>,
+    pub complete_calls: Cell<usize>,
+    pub enable_calls: RefCell<Vec<bool>>,
+}
+
+impl ImeControl for FakeIme {
+    fn set_caret(&self, caret: RectDip, line: RectDip) {
+        self.set_caret_calls.borrow_mut().push((caret, line));
+    }
+    fn complete(&self) {
+        self.complete_calls.set(self.complete_calls.get() + 1);
+    }
+    fn enable(&self, on: bool) {
+        self.enable_calls.borrow_mut().push(on);
+    }
+}
+
+/// `read_file` が `progress` を呼ぶ間隔（バイト）と、呼び始める大きさ（IF-009 §3.2、I-002）。
+const PROGRESS_STEP: u64 = 1_048_576;
+const PROGRESS_MIN_TOTAL: u64 = 1_000_000;
+
+/// `FakeFs` の 1 ファイル（またはフォルダ）。
+#[derive(Clone, Debug, Default)]
+pub struct FakeFile {
+    pub bytes: Vec<u8>,
+    pub readonly_attr: bool,
+    /// 読み取りを拒否する（`PermissionDenied`）。
+    pub deny_read: bool,
+    /// 書き込みで開けない（ACL）。読み込みは `read_only=true` になり、`write_atomic` は拒否する。
+    pub deny_write: bool,
+    /// 共有違反（`Locked`）。
+    pub locked: bool,
+    pub is_dir: bool,
+    pub mtime: u64,
+    /// `FileRead::final_path`（None なら要求したパス）。
+    pub final_path: Option<PathBuf>,
+}
+
+/// `write_atomic` で保存された 1 回の記録。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FakeWrite {
+    pub path: PathBuf,
+    pub bytes: Vec<u8>,
+    pub expected: Option<Baseline>,
+}
+
+#[derive(Default)]
+struct FsState {
+    files: HashMap<PathBuf, FakeFile>,
+    read_err: HashMap<PathBuf, ErrorKind>,
+    stat_err: HashMap<PathBuf, ErrorKind>,
+    write_err: HashMap<PathBuf, ErrorKind>,
+    writes: Vec<FakeWrite>,
+    clock: u64,
+    /// 列挙で `PermissionDenied` を返すフォルダ（単位 #8：`deny_dir`）
+    deny_dirs: HashMap<PathBuf, ()>,
+    /// 再解析ポイントのフォルダ → 列挙する中身のフォルダ（`put_link_dir`）
+    link_dirs: HashMap<PathBuf, PathBuf>,
+    /// 列挙を指定の種類で失敗させるフォルダ（`fail_dir`）
+    fail_dirs: HashMap<PathBuf, ErrorKind>,
+    /// `list_dir` の呼び出し回数
+    list_calls: usize,
+    /// 単位 #9：`fail_op` で失敗させる（パス、操作）→ 種類
+    fail_ops: HashMap<(PathBuf, FakeOp), ErrorKind>,
+    /// 単位 #9：作成・名前変更・完全削除の呼び出しの記録（古い順）
+    op_calls: Vec<FakeOpCall>,
+}
+
+impl FsState {
+    fn tick(&mut self) -> u64 {
+        self.clock += 10;
+        self.clock
+    }
+
+    /// 置いたファイル・フォルダ・リンク・拒否・失敗のフォルダのキーすべて。
+    fn keys(&self) -> impl Iterator<Item = &PathBuf> {
+        self.files
+            .keys()
+            .chain(self.link_dirs.keys())
+            .chain(self.deny_dirs.keys())
+            .chain(self.fail_dirs.keys())
+    }
+
+    /// `p` そのもの、または配下のキーがある（親は暗黙に存在する：`list_dir` と同じ）。
+    fn exists(&self, p: &Path) -> bool {
+        self.keys().any(|k| k.starts_with(p))
+    }
+
+    /// 大小文字を区別せずに `p` が存在するか。`except`（名前変更の元）の配下のキーは数えない。
+    fn exists_ci(&self, p: &Path, except: Option<&Path>) -> bool {
+        self.keys()
+            .any(|k| starts_with_ci(k, p) && !except.is_some_and(|e| k.starts_with(e)))
+    }
+
+    /// フォルダとして存在するか（フォルダの項目・リンク・拒否・失敗のフォルダ、または配下のキーがある）。
+    fn is_dir(&self, p: &Path) -> bool {
+        self.files.get(p).is_some_and(|f| f.is_dir)
+            || self.link_dirs.contains_key(p)
+            || self.deny_dirs.contains_key(p)
+            || self.fail_dirs.contains_key(p)
+            || self.keys().any(|k| k != p && k.starts_with(p))
+    }
+
+    /// 作成・名前変更の先の親フォルダが無ければ `NotFound`（ERROR_PATH_NOT_FOUND）。
+    fn check_parent(&self, p: &Path) -> Result<(), PlatformError> {
+        match p.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() && !self.is_dir(parent) => Err(
+                PlatformError::new(ErrorKind::NotFound, 3, Some(p.to_path_buf())),
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    /// `fail_op` の台本。
+    fn scripted(&self, p: &Path, op: FakeOp) -> Result<(), PlatformError> {
+        match self.fail_ops.get(&(p.to_path_buf(), op)) {
+            Some(&k) => Err(err(k, p)),
+            None => Ok(()),
+        }
+    }
+
+    /// `p` の直下の名前（バイト順）→ (フォルダか, 再解析ポイントか)。
+    fn children(&self, p: &Path) -> BTreeMap<std::ffi::OsString, (bool, bool)> {
+        let mut kids: BTreeMap<std::ffi::OsString, (bool, bool)> = BTreeMap::new();
+        for k in self.keys() {
+            let Ok(rest) = k.strip_prefix(p) else {
+                continue;
+            };
+            let mut comps = rest.components();
+            let Some(first) = comps.next() else {
+                continue;
+            };
+            let name = first.as_os_str().to_os_string();
+            let child = p.join(&name);
+            let reparse = self.link_dirs.contains_key(&child);
+            let dir = comps.next().is_some() || self.is_dir(&child);
+            let e = kids.entry(name).or_insert((false, false));
+            e.0 |= dir || reparse;
+            e.1 |= reparse;
+        }
+        kids
+    }
+
+    /// 1 項目（ファイル・リンク・空になったフォルダ）を消す。読み取り専用は `PermissionDenied`、
+    /// 共有違反は `Locked`（属性は外さない）。
+    fn delete_one(&mut self, p: &Path) -> Result<(), PlatformError> {
+        self.scripted(p, FakeOp::DeletePermanent)?;
+        if let Some(f) = self.files.get(p) {
+            if f.locked {
+                return Err(err(ErrorKind::Locked, p));
+            }
+            if f.readonly_attr {
+                return Err(err(ErrorKind::PermissionDenied, p));
+            }
+        }
+        self.files.remove(p);
+        self.link_dirs.remove(p);
+        self.deny_dirs.remove(p);
+        self.fail_dirs.remove(p);
+        Ok(())
+    }
+
+    /// フォルダ `p` を深さ優先で消す（子はバイト順。最初の失敗で止める）。
+    fn delete_tree(&mut self, p: &Path) -> Result<(), PlatformError> {
+        if let Some(&k) = self.fail_dirs.get(p) {
+            return Err(err(k, p));
+        }
+        if self.deny_dirs.contains_key(p) {
+            return Err(err(ErrorKind::PermissionDenied, p));
+        }
+        for (name, (is_dir, is_reparse)) in self.children(p) {
+            let child = p.join(name);
+            if is_dir && !is_reparse {
+                self.delete_tree(&child)?;
+            } else {
+                self.delete_one(&child)?;
+            }
+        }
+        self.delete_one(p)
+    }
+
+    /// `p` とその配下を（台本・属性に関係なく）取り除く。
+    fn remove_tree(&mut self, p: &Path) {
+        self.files.retain(|k, _| !k.starts_with(p));
+        self.link_dirs.retain(|k, _| !k.starts_with(p));
+        self.deny_dirs.retain(|k, _| !k.starts_with(p));
+        self.fail_dirs.retain(|k, _| !k.starts_with(p));
+    }
+}
+
+/// `k` が `p` そのもの、または配下か（各要素を ASCII の大小文字を無視して比べる：Windows の近似）。
+fn starts_with_ci(k: &Path, p: &Path) -> bool {
+    let mut kc = k.components();
+    p.components().all(|c| {
+        kc.next()
+            .is_some_and(|x| x.as_os_str().eq_ignore_ascii_case(c.as_os_str()))
+    })
+}
+
+/// `k`（`from` の配下）を `to` の配下へ付け替えたパス。
+fn rebase(k: &Path, from: &Path, to: &Path) -> PathBuf {
+    match k.strip_prefix(from) {
+        Ok(rest) if !rest.as_os_str().is_empty() => to.join(rest),
+        _ => to.to_path_buf(),
+    }
+}
+
+/// `FakeFs` の作成・名前変更・完全削除の種類（`fail_op`・`op_calls` 用：単位 #9）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FakeOp {
+    CreateFile,
+    CreateDir,
+    Rename,
+    DeletePermanent,
+}
+
+/// `FakeFs` の作成・名前変更・完全削除の 1 回の呼び出し（失敗したものも含む）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FakeOpCall {
+    pub op: FakeOp,
+    /// 対象（`rename` は元）
+    pub path: PathBuf,
+    /// `rename` の先
+    pub to: Option<PathBuf>,
+}
+
+/// 種類に対応する代表的な OS エラーコード（Win32）。
+fn code_of(kind: ErrorKind) -> u32 {
+    match kind {
+        ErrorKind::NotFound => 2,
+        ErrorKind::PermissionDenied => 5,
+        ErrorKind::Locked => 32,
+        ErrorKind::DiskFull => 112,
+        ErrorKind::InvalidName => 123,
+        ErrorKind::AlreadyExists => 183,
+        _ => 0,
+    }
+}
+
+fn err(kind: ErrorKind, p: &Path) -> PlatformError {
+    PlatformError::new(kind, code_of(kind), Some(p.to_path_buf()))
+}
+
+fn set_err(m: &mut HashMap<PathBuf, ErrorKind>, p: PathBuf, kind: Option<ErrorKind>) {
+    match kind {
+        Some(k) => {
+            m.insert(p, k);
+        }
+        None => {
+            m.remove(&p);
+        }
+    }
+}
+
+/// メモリ上のファイルシステム（`FsOps` の偽実装：contracts/platform-fs-dialogs.md §1）。
+/// ファイルはキーのパスの完全一致で引く（大小文字は区別する）。
+#[derive(Default)]
+pub struct FakeFs {
+    state: Mutex<FsState>,
+}
+
+impl FakeFs {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn st(&self) -> MutexGuard<'_, FsState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 通常のファイルを置く（mtime は単調に増える）。
+    pub fn put(&self, p: impl Into<PathBuf>, bytes: impl Into<Vec<u8>>) {
+        let mut st = self.st();
+        let mtime = st.tick();
+        st.files.insert(
+            p.into(),
+            FakeFile {
+                bytes: bytes.into(),
+                mtime,
+                ..FakeFile::default()
+            },
+        );
+    }
+
+    /// 属性つきでファイルを置く（`mtime` が 0 なら自動で振る）。
+    pub fn put_file(&self, p: impl Into<PathBuf>, mut f: FakeFile) {
+        let mut st = self.st();
+        if f.mtime == 0 {
+            f.mtime = st.tick();
+        }
+        st.files.insert(p.into(), f);
+    }
+
+    /// フォルダを置く。
+    pub fn put_dir(&self, p: impl Into<PathBuf>) {
+        self.put_file(
+            p,
+            FakeFile {
+                is_dir: true,
+                ..FakeFile::default()
+            },
+        );
+    }
+
+    /// ファイルを消す。
+    pub fn remove(&self, p: &Path) {
+        self.st().files.remove(p);
+    }
+
+    /// ファイルの内容。
+    pub fn get(&self, p: &Path) -> Option<Vec<u8>> {
+        self.st().files.get(p).map(|f| f.bytes.clone())
+    }
+
+    /// ファイルの写し（属性を含む）。
+    pub fn file(&self, p: &Path) -> Option<FakeFile> {
+        self.st().files.get(p).cloned()
+    }
+
+    /// 存在するファイルの属性を書き換える（無ければ何もしない）。mtime は変えない。
+    pub fn with_file(&self, p: &Path, f: impl FnOnce(&mut FakeFile)) {
+        if let Some(file) = self.st().files.get_mut(p) {
+            f(file);
+        }
+    }
+
+    /// 外部で変更されたことにする（mtime を進める）。
+    pub fn touch(&self, p: &Path) {
+        let mut st = self.st();
+        let t = st.tick();
+        if let Some(f) = st.files.get_mut(p) {
+            f.mtime = t;
+        }
+    }
+
+    pub fn set_readonly(&self, p: &Path, on: bool) {
+        self.with_file(p, |f| f.readonly_attr = on);
+    }
+    pub fn set_deny_read(&self, p: &Path, on: bool) {
+        self.with_file(p, |f| f.deny_read = on);
+    }
+    pub fn set_deny_write(&self, p: &Path, on: bool) {
+        self.with_file(p, |f| f.deny_write = on);
+    }
+    pub fn set_locked(&self, p: &Path, on: bool) {
+        self.with_file(p, |f| f.locked = on);
+    }
+
+    /// `read_file` を指定の種類で失敗させる（None で解除）。
+    pub fn inject_read_error(&self, p: impl Into<PathBuf>, kind: Option<ErrorKind>) {
+        set_err(&mut self.st().read_err, p.into(), kind);
+    }
+    /// `stat` を指定の種類で失敗させる（None で解除）。
+    pub fn inject_stat_error(&self, p: impl Into<PathBuf>, kind: Option<ErrorKind>) {
+        set_err(&mut self.st().stat_err, p.into(), kind);
+    }
+    /// `write_atomic` を指定の種類で失敗させる（None で解除）。
+    pub fn inject_write_error(&self, p: impl Into<PathBuf>, kind: Option<ErrorKind>) {
+        set_err(&mut self.st().write_err, p.into(), kind);
+    }
+
+    /// 列挙で `PermissionDenied` を返すフォルダを置く（単位 #8、contracts/platform-fs-listdir.md §1）。
+    /// 親フォルダの列挙にはフォルダとして現れる。
+    pub fn deny_dir(&self, p: impl Into<PathBuf>) {
+        self.st().deny_dirs.insert(p.into(), ());
+    }
+
+    /// 再解析ポイント（ジャンクション）のフォルダ `p` を置く。親の列挙では `is_dir`・`is_reparse` が真、
+    /// `p` の列挙は `target` の中身を返す。
+    pub fn put_link_dir(&self, p: impl Into<PathBuf>, target: impl Into<PathBuf>) {
+        self.st().link_dirs.insert(p.into(), target.into());
+    }
+
+    /// フォルダ `p` の列挙を `kind` で失敗させる（None で解除）。親の列挙にはフォルダとして現れる。
+    pub fn fail_dir(&self, p: impl Into<PathBuf>, kind: Option<ErrorKind>) {
+        set_err(&mut self.st().fail_dirs, p.into(), kind);
+    }
+
+    /// `list_dir` の呼び出し回数。
+    pub fn list_calls(&self) -> usize {
+        self.st().list_calls
+    }
+
+    /// 成功した `write_atomic` の記録（古い順）。
+    pub fn writes(&self) -> Vec<FakeWrite> {
+        self.st().writes.clone()
+    }
+
+    // ---- 単位 #9 の追加（contracts/platform-fileops-recycle.md §1、data-model §1.3） ----
+
+    /// 共有なしで開かれていることにする（`rename`・`delete_permanent` が `Locked`）。`set_locked(p, true)` と同じ。
+    pub fn lock(&self, p: &Path) {
+        self.set_locked(p, true);
+    }
+
+    /// `p` に対する `op` を `kind` で失敗させる（None で解除）。`rename` は元・先のどちらでも効く。
+    /// `delete_permanent` はフォルダの配下の各項目でも効く（そこで止まる）。
+    pub fn fail_op(&self, p: impl Into<PathBuf>, op: FakeOp, kind: Option<ErrorKind>) {
+        let key = (p.into(), op);
+        let mut st = self.st();
+        match kind {
+            Some(k) => {
+                st.fail_ops.insert(key, k);
+            }
+            None => {
+                st.fail_ops.remove(&key);
+            }
+        }
+    }
+
+    /// 作成・名前変更・完全削除の呼び出しの記録（古い順。失敗したものも含む）。
+    pub fn op_calls(&self) -> Vec<FakeOpCall> {
+        self.st().op_calls.clone()
+    }
+
+    /// `op` が呼ばれた回数。
+    pub fn op_count(&self, op: FakeOp) -> usize {
+        self.st().op_calls.iter().filter(|c| c.op == op).count()
+    }
+
+    /// `p` そのもの、または配下に何かがある（親は暗黙に存在する）。大小文字は区別する。
+    pub fn exists(&self, p: &Path) -> bool {
+        self.st().exists(p)
+    }
+
+    /// `p` とその配下を取り除く（外部での削除の模擬。台本・属性に関係なく消す）。
+    pub fn remove_tree(&self, p: &Path) {
+        self.st().remove_tree(p);
+    }
+
+    fn record(st: &mut FsState, op: FakeOp, path: &Path, to: Option<&Path>) {
+        st.op_calls.push(FakeOpCall {
+            op,
+            path: path.to_path_buf(),
+            to: to.map(Path::to_path_buf),
+        });
+    }
+
+    fn create(&self, p: &Path, op: FakeOp) -> Result<(), PlatformError> {
+        let mut st = self.st();
+        Self::record(&mut st, op, p, None);
+        st.scripted(p, op)?;
+        if st.exists_ci(p, None) {
+            return Err(err(ErrorKind::AlreadyExists, p));
+        }
+        st.check_parent(p)?;
+        let mtime = st.tick();
+        st.files.insert(
+            p.to_path_buf(),
+            FakeFile {
+                is_dir: op == FakeOp::CreateDir,
+                mtime,
+                ..FakeFile::default()
+            },
+        );
+        Ok(())
+    }
+
+    fn stat_of(f: &FakeFile) -> FileStat {
+        FileStat {
+            exists: true,
+            is_dir: f.is_dir,
+            readonly_attr: f.readonly_attr,
+            mtime: f.mtime,
+            size: f.bytes.len() as u64,
+        }
+    }
+}
+
+impl FsOps for FakeFs {
+    fn read_file(
+        &self,
+        p: &Path,
+        limit: u64,
+        progress: &dyn Fn(u64, u64),
+    ) -> Result<FileRead, PlatformError> {
+        let read = {
+            let st = self.st();
+            if let Some(&k) = st.read_err.get(p) {
+                return Err(err(k, p));
+            }
+            let Some(f) = st.files.get(p) else {
+                return Err(err(ErrorKind::NotFound, p));
+            };
+            if f.is_dir {
+                return Err(err(ErrorKind::InvalidName, p));
+            }
+            if f.deny_read {
+                return Err(err(ErrorKind::PermissionDenied, p));
+            }
+            if f.locked {
+                return Err(err(ErrorKind::Locked, p));
+            }
+            let total = f.bytes.len() as u64;
+            if total > limit {
+                return Err(PlatformError::new(
+                    ErrorKind::TooLarge,
+                    0,
+                    Some(p.to_path_buf()),
+                ));
+            }
+            FileRead {
+                bytes: f.bytes.clone(),
+                read_only: f.readonly_attr || f.deny_write,
+                baseline: Baseline {
+                    mtime: f.mtime,
+                    size: total,
+                },
+                final_path: f.final_path.clone().unwrap_or_else(|| p.to_path_buf()),
+            }
+        };
+        let total = read.bytes.len() as u64;
+        if total > PROGRESS_MIN_TOTAL {
+            let mut done = PROGRESS_STEP;
+            while done <= total {
+                progress(done, total);
+                done += PROGRESS_STEP;
+            }
+        }
+        Ok(read)
+    }
+
+    fn stat(&self, p: &Path) -> Result<FileStat, PlatformError> {
+        let st = self.st();
+        if let Some(&k) = st.stat_err.get(p) {
+            return Err(err(k, p));
+        }
+        Ok(st.files.get(p).map(Self::stat_of).unwrap_or_default())
+    }
+
+    fn write_atomic(
+        &self,
+        p: &Path,
+        bytes: &[u8],
+        expected: Option<Baseline>,
+    ) -> Result<SaveOutcome, PlatformError> {
+        let mut st = self.st();
+        if let Some(&k) = st.write_err.get(p) {
+            return Err(err(k, p));
+        }
+        if let Some(f) = st.files.get(p) {
+            if f.is_dir {
+                return Err(err(ErrorKind::InvalidName, p));
+            }
+            if f.deny_write || f.readonly_attr {
+                return Err(err(ErrorKind::PermissionDenied, p));
+            }
+            if f.locked {
+                return Err(err(ErrorKind::Locked, p));
+            }
+            if let Some(exp) = expected {
+                let cur = Self::stat_of(f);
+                if cur.baseline() != exp {
+                    return Ok(SaveOutcome::ExternallyModified(cur));
+                }
+            }
+        }
+        let mtime = st.tick();
+        let entry = st.files.entry(p.to_path_buf()).or_default();
+        entry.bytes = bytes.to_vec();
+        entry.mtime = mtime;
+        st.writes.push(FakeWrite {
+            path: p.to_path_buf(),
+            bytes: bytes.to_vec(),
+            expected,
+        });
+        Ok(SaveOutcome::Saved(Baseline {
+            mtime,
+            size: bytes.len() as u64,
+        }))
+    }
+
+    /// 置いたファイル・フォルダ・リンク・拒否・失敗のフォルダのパスから直下を作る（親は暗黙に存在する）。
+    /// 順序は名前のバイト順（自然順ではない：並べ替えは呼び出し側）。
+    fn list_dir(
+        &self,
+        p: &Path,
+        chunk: &mut dyn FnMut(Vec<DirEntry>),
+    ) -> Result<(), PlatformError> {
+        let entries = {
+            let mut st = self.st();
+            st.list_calls += 1;
+            if let Some(&k) = st.fail_dirs.get(p) {
+                return Err(err(k, p));
+            }
+            if st.deny_dirs.contains_key(p) {
+                return Err(err(ErrorKind::PermissionDenied, p));
+            }
+            let dir = st
+                .link_dirs
+                .get(p)
+                .cloned()
+                .unwrap_or_else(|| p.to_path_buf());
+            if st.files.get(&dir).is_some_and(|f| !f.is_dir) {
+                // ERROR_DIRECTORY（267）：ファイルを渡した
+                return Err(PlatformError::new(
+                    ErrorKind::NotFound,
+                    267,
+                    Some(p.to_path_buf()),
+                ));
+            }
+            let mut exists =
+                st.files.get(&dir).is_some_and(|f| f.is_dir) || st.link_dirs.contains_key(&dir);
+            // 名前 → (is_dir, is_reparse)
+            let mut kids: BTreeMap<std::ffi::OsString, (bool, bool)> = BTreeMap::new();
+            let keys = st
+                .files
+                .iter()
+                .map(|(k, f)| (k, f.is_dir))
+                .chain(st.link_dirs.keys().map(|k| (k, true)))
+                .chain(st.deny_dirs.keys().map(|k| (k, true)))
+                .chain(st.fail_dirs.keys().map(|k| (k, true)));
+            for (k, is_dir) in keys {
+                let Ok(rest) = k.strip_prefix(&dir) else {
+                    continue;
+                };
+                let mut comps = rest.components();
+                let Some(first) = comps.next() else {
+                    continue; // `dir` そのもの
+                };
+                exists = true;
+                let name = first.as_os_str().to_os_string();
+                let deeper = comps.next().is_some();
+                let reparse = st.link_dirs.contains_key(&dir.join(&name));
+                let e = kids.entry(name).or_insert((false, false));
+                e.0 |= deeper || is_dir || reparse;
+                e.1 |= reparse;
+            }
+            if !exists {
+                return Err(err(ErrorKind::NotFound, p));
+            }
+            kids.into_iter()
+                .map(|(name, (is_dir, is_reparse))| DirEntry {
+                    name,
+                    is_dir,
+                    is_reparse,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut it = entries.into_iter().peekable();
+        while it.peek().is_some() {
+            chunk(it.by_ref().take(LIST_CHUNK).collect());
+        }
+        Ok(())
+    }
+
+    /// 既存（大小文字を区別しない）なら `AlreadyExists`（中身は変えない）、親が無ければ `NotFound`。
+    fn create_file(&self, p: &Path) -> Result<(), PlatformError> {
+        self.create(p, FakeOp::CreateFile)
+    }
+
+    fn create_dir(&self, p: &Path) -> Result<(), PlatformError> {
+        self.create(p, FakeOp::CreateDir)
+    }
+
+    /// 置き換えない。大小文字だけの変更は成功。元・その配下が共有違反なら `Locked`（読み取り専用は名前変更を
+    /// 妨げない）。フォルダは配下ごと付け替える（属性・内容はそのまま）。
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), PlatformError> {
+        fn move_keys<V>(m: &mut HashMap<PathBuf, V>, from: &Path, to: &Path) {
+            let keys: Vec<PathBuf> = m.keys().filter(|k| k.starts_with(from)).cloned().collect();
+            for k in keys {
+                if let Some(v) = m.remove(&k) {
+                    m.insert(rebase(&k, from, to), v);
+                }
+            }
+        }
+        let mut st = self.st();
+        Self::record(&mut st, FakeOp::Rename, from, Some(to));
+        st.scripted(from, FakeOp::Rename)?;
+        st.scripted(to, FakeOp::Rename)?;
+        if !st.exists(from) {
+            return Err(err(ErrorKind::NotFound, from));
+        }
+        if st.exists_ci(to, Some(from)) {
+            return Err(err(ErrorKind::AlreadyExists, to));
+        }
+        st.check_parent(to)?;
+        if st
+            .files
+            .iter()
+            .any(|(k, f)| f.locked && k.starts_with(from))
+        {
+            return Err(err(ErrorKind::Locked, from));
+        }
+        move_keys(&mut st.files, from, to);
+        move_keys(&mut st.link_dirs, from, to);
+        move_keys(&mut st.deny_dirs, from, to);
+        move_keys(&mut st.fail_dirs, from, to);
+        Ok(())
+    }
+
+    /// ファイル・リンクはそれだけ、フォルダは子をバイト順に深さ優先で消してから自身を消す。最初の失敗
+    /// （読み取り専用 → `PermissionDenied`、共有違反 → `Locked`、`fail_op`、列挙の拒否・失敗）で止め、
+    /// それまでに消した項目は消えたまま。
+    fn delete_permanent(&self, p: &Path) -> Result<(), PlatformError> {
+        let mut st = self.st();
+        Self::record(&mut st, FakeOp::DeletePermanent, p, None);
+        if !st.exists(p) {
+            return Err(err(ErrorKind::NotFound, p));
+        }
+        if st.link_dirs.contains_key(p) || !st.is_dir(p) {
+            st.delete_one(p)
+        } else {
+            st.delete_tree(p)
+        }
+    }
+}
+
+/// `Recycle` の偽実装（contracts/platform-fileops-recycle.md §2 の RB01〜RB03、data-model §1.2）。
+///
+/// パスごとの台本（`script`）で結果を決める。台本の無いパスは `script_all` の値、それも無ければ
+/// 実物に近い既定：無ければ `NotFound`、配下に共有違反があれば `Locked`、他は `Recycled`。
+/// `Recycled` のときは共有の `FakeFs` から項目を配下ごと消し、`recycled()` に記録する。
+pub struct FakeRecycle {
+    fs: Arc<FakeFs>,
+    state: Mutex<RecycleState>,
+}
+
+/// `FakeRecycle` の台本の 1 つ。
+pub type RecycleScript = Result<RecycleOutcome, ErrorKind>;
+
+#[derive(Default)]
+struct RecycleState {
+    script: HashMap<PathBuf, RecycleScript>,
+    all: Option<RecycleScript>,
+    calls: Vec<PathBuf>,
+    recycled: Vec<PathBuf>,
+}
+
+impl FakeRecycle {
+    pub fn new(fs: Arc<FakeFs>) -> Self {
+        Self {
+            fs,
+            state: Mutex::new(RecycleState::default()),
+        }
+    }
+
+    fn st(&self) -> MutexGuard<'_, RecycleState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `p` の結果を決める（`Ok(Recycled)`／`Ok(CannotRecycle)`／`Err(kind)`）。何度でも同じ結果を返す。
+    pub fn script(&self, p: impl Into<PathBuf>, r: RecycleScript) {
+        self.st().script.insert(p.into(), r);
+    }
+
+    /// 台本の無いすべてのパスの結果を決める（None で実物に近い既定へ戻す）。
+    pub fn script_all(&self, r: Option<RecycleScript>) {
+        self.st().all = r;
+    }
+
+    /// `move_to_recycle` に渡されたパス（古い順）。
+    pub fn calls(&self) -> Vec<PathBuf> {
+        self.st().calls.clone()
+    }
+
+    /// ごみ箱へ移したパス（古い順）。
+    pub fn recycled(&self) -> Vec<PathBuf> {
+        self.st().recycled.clone()
+    }
+}
+
+impl Recycle for FakeRecycle {
+    fn move_to_recycle(&self, p: &Path) -> Result<RecycleOutcome, PlatformError> {
+        let mut st = self.st();
+        st.calls.push(p.to_path_buf());
+        let r = match st.script.get(p).copied().or(st.all) {
+            Some(r) => r,
+            None => {
+                let fs = self.fs.st();
+                if !fs.exists(p) {
+                    Err(ErrorKind::NotFound)
+                } else if fs.files.iter().any(|(k, f)| f.locked && k.starts_with(p)) {
+                    Err(ErrorKind::Locked)
+                } else {
+                    Ok(RecycleOutcome::Recycled)
+                }
+            }
+        };
+        match r {
+            Ok(RecycleOutcome::Recycled) => {
+                self.fs.st().remove_tree(p);
+                st.recycled.push(p.to_path_buf());
+                Ok(RecycleOutcome::Recycled)
+            }
+            Ok(RecycleOutcome::CannotRecycle) => Ok(RecycleOutcome::CannotRecycle),
+            Err(k) => Err(err(k, p)),
+        }
+    }
+}
+
+/// `Paths` の偽実装：`normalize` は恒等（注入したエラーを除く）、`same_path` は ASCII の大小文字を無視した比較。
+#[derive(Default)]
+pub struct FakePaths {
+    fail: Mutex<HashMap<PathBuf, ErrorKind>>,
+}
+
+impl FakePaths {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `normalize` を指定の種類で失敗させる（None で解除）。
+    pub fn inject_normalize_error(&self, p: impl Into<PathBuf>, kind: Option<ErrorKind>) {
+        set_err(
+            &mut self.fail.lock().unwrap_or_else(|e| e.into_inner()),
+            p.into(),
+            kind,
+        );
+    }
+}
+
+impl Paths for FakePaths {
+    fn normalize(&self, p: &Path) -> Result<PathBuf, PlatformError> {
+        let m = self.fail.lock().unwrap_or_else(|e| e.into_inner());
+        match m.get(p) {
+            Some(&k) => Err(err(k, p)),
+            None => Ok(p.to_path_buf()),
+        }
+    }
+
+    fn same_path(&self, a: &Path, b: &Path) -> bool {
+        a.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+    }
+}
+
+/// テスト用の整形器（platform-ui-ext.md §7）：半角 8 DIP、全角（U+1100 以上）と絵文字の書記素 16 DIP、
+/// `line_h` 20、`ascent` 15、`digit_w`／`space_w` 8、タブは次の 32 DIP の倍数。`stops` は書記素境界ごと。
+/// 書記素の判定は簡易表（結合文字・濁点・異体字セレクター・肌の色・ZWJ とその次の文字を前に付ける）。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FakeShaper;
+
+impl FakeShaper {
+    /// 前の文字に付く（書記素を切らない）文字か。
+    fn extends(c: char) -> bool {
+        matches!(c as u32,
+            0x0300..=0x036F | 0x3099..=0x309A | 0x200D | 0xFE00..=0xFE0F | 0x1F3FB..=0x1F3FF
+            | 0xE0020..=0xE007F)
+    }
+
+    /// 書記素の先頭の文字の幅。
+    fn width(c: char) -> f32 {
+        if (c as u32) >= 0x1100 { 16.0 } else { 8.0 }
+    }
+
+    /// 書記素の先頭（バイト位置と文字）。最後に `(text.len(), None)` を付ける。
+    pub fn graphemes(text: &str) -> Vec<(usize, Option<char>)> {
+        let mut out = Vec::new();
+        let mut prev_zwj = false;
+        for (i, c) in text.char_indices() {
+            if i == 0 || !(Self::extends(c) || prev_zwj) {
+                out.push((i, Some(c)));
+            }
+            prev_zwj = c == '\u{200D}';
+        }
+        out.push((text.len(), None));
+        out
+    }
+}
+
+impl TextShaper for FakeShaper {
+    fn font_metrics(&self, _font: FontRole) -> FontMetrics {
+        FontMetrics {
+            line_h: 20.0,
+            ascent: 15.0,
+            digit_w: 8.0,
+            space_w: 8.0,
+        }
+    }
+    fn shape_line(&self, key: LayoutKey, text: &str, font: FontRole) -> ShapedLine {
+        let g = Self::graphemes(text);
+        let mut stops = Vec::with_capacity(g.len());
+        let mut x = 0.0f32;
+        for (pos, first) in g {
+            stops.push((pos as u32, x));
+            match first {
+                Some('\t') => x = ((x / 32.0).floor() + 1.0) * 32.0,
+                Some(c) => x += Self::width(c),
+                None => {}
+            }
+        }
+        ShapedLine {
+            handle: LayoutHandle {
+                key,
+                font,
+                text: text.to_owned(),
+            },
+            width: x,
+            stops,
+        }
+    }
+    fn measure(&self, text: &str, font: FontRole) -> SizeDip {
+        let key = LayoutKey {
+            owner: 0,
+            line: 0,
+            revision: 0,
+        };
+        SizeDip {
+            w: self.shape_line(key, text, font).width,
+            h: 20.0,
+        }
+    }
+}
+
+/// `RecordingRenderer` が記録する描画命令。
+#[derive(Clone, Debug, PartialEq)]
+pub enum DrawOp {
+    FillRect {
+        r: RectDip,
+        c: Color,
+    },
+    DrawText {
+        s: String,
+        font: FontRole,
+        origin: PointDip,
+        c: Color,
+    },
+    DrawLine {
+        a: PointDip,
+        b: PointDip,
+        c: Color,
+        width: f32,
+    },
+    StrokeRect {
+        r: RectDip,
+        c: Color,
+        width: f32,
+    },
+    /// `draw_shaped`（テキスト、そのバイト数、左上、既定の色、色の範囲：単位 #6）。
+    DrawShaped {
+        text: String,
+        len: usize,
+        origin: PointDip,
+        c: Color,
+        runs: Vec<ColorRun>,
+    },
+}
+
+/// 描画命令を `ops` に記録する `Renderer`。
+#[derive(Default)]
+pub struct RecordingRenderer {
+    pub ops: Vec<DrawOp>,
+}
+
+impl RecordingRenderer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Renderer for RecordingRenderer {
+    fn fill_rect(&mut self, r: RectDip, c: Color) {
+        self.ops.push(DrawOp::FillRect { r, c });
+    }
+    fn draw_text(&mut self, s: &str, font: FontRole, origin: PointDip, c: Color) {
+        self.ops.push(DrawOp::DrawText {
+            s: s.to_owned(),
+            font,
+            origin,
+            c,
+        });
+    }
+    /// 文字数 × 7 DIP、高さ 16 DIP。
+    fn measure_text(&mut self, s: &str, _font: FontRole) -> SizeDip {
+        SizeDip {
+            w: s.chars().count() as f32 * 7.0,
+            h: 16.0,
+        }
+    }
+    fn draw_line(&mut self, a: PointDip, b: PointDip, c: Color, width: f32) {
+        self.ops.push(DrawOp::DrawLine { a, b, c, width });
+    }
+    fn stroke_rect(&mut self, r: RectDip, c: Color, width: f32) {
+        self.ops.push(DrawOp::StrokeRect { r, c, width });
+    }
+    fn draw_shaped(
+        &mut self,
+        line: &ShapedLine,
+        origin: PointDip,
+        default: Color,
+        runs: &[ColorRun],
+    ) {
+        self.ops.push(DrawOp::DrawShaped {
+            text: line.handle.text.clone(),
+            len: line.handle.text.len(),
+            origin,
+            c: default,
+            runs: runs.to_vec(),
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::PopupEntry;
+
+    #[test]
+    fn fake_window_records() {
+        let w = FakeWindow::default();
+        let win: &dyn Window = &w;
+        let r = RectDip {
+            x: 1.0,
+            y: 2.0,
+            w: 3.0,
+            h: 4.0,
+        };
+        win.invalidate(None);
+        win.invalidate(Some(r));
+        assert_eq!(*w.invalidations.borrow(), vec![None, Some(r)]);
+
+        w.client_size.set(SizeDip { w: 1.0, h: 2.0 });
+        w.dpi.set(144);
+        assert_eq!(win.client_size(), SizeDip { w: 1.0, h: 2.0 });
+        assert_eq!(win.dpi(), 144);
+
+        win.set_title("a");
+        win.set_title("b");
+        assert_eq!(w.title.borrow().as_deref(), Some("b"));
+        win.set_cursor(CursorShape::SizeWE);
+        assert_eq!(w.cursor.get(), Some(CursorShape::SizeWE));
+        win.capture(true);
+        assert!(w.captured.get());
+
+        let style = MenuStyle {
+            bg: Color(1),
+            fg: Color(2),
+            hover: Color(3),
+            disabled: Color(4),
+        };
+        let menu = PopupMenu {
+            items: vec![PopupEntry::Separator],
+            anchor: PointDip { x: 0.0, y: 0.0 },
+        };
+        win.popup_menu(menu.clone(), style);
+        win.close();
+        assert_eq!(*w.popup_requests.borrow(), vec![(menu, style)]);
+        assert_eq!(w.close_requests.get(), 1);
+    }
+
+    #[test]
+    fn fake_window_timers_and_settings() {
+        let w = FakeWindow::default();
+        let win: &dyn Window = &w;
+        win.set_timer(1, 50);
+        win.set_timer(1, 50);
+        assert_eq!(*w.timers.borrow(), vec![(1, 50)]);
+        win.kill_timer(1);
+        assert!(w.timers.borrow().is_empty());
+        assert_eq!(
+            *w.timer_log.borrow(),
+            vec![(1, true), (1, true), (1, false)]
+        );
+        assert_eq!(win.wheel_scroll_lines(), 3);
+        assert_eq!(win.double_click_ms(), 500);
+        assert_eq!(win.shaper().font_metrics(FontRole::Editor).line_h, 20.0);
+    }
+
+    #[test]
+    fn fake_shaper_stops_follow_graphemes() {
+        let sh = FakeShaper;
+        let k = LayoutKey {
+            owner: 1,
+            line: 0,
+            revision: 0,
+        };
+        let l = sh.shape_line(k, "a漢\t", FontRole::Editor);
+        assert_eq!(l.stops, vec![(0, 0.0), (1, 8.0), (4, 24.0), (5, 32.0)]);
+        assert_eq!(l.width, 32.0);
+        // か＋濁点（6 バイト）、肌の色付きの絵文字（8）、ZWJ の家族（18）はそれぞれ 1 書記素
+        let s = "\u{304B}\u{3099}\u{1F44D}\u{1F3FD}\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let l = sh.shape_line(k, s, FontRole::Editor);
+        assert_eq!(l.stops, vec![(0, 0.0), (6, 16.0), (14, 32.0), (32, 48.0)]);
+        assert_eq!(sh.shape_line(k, "", FontRole::Editor).stops, vec![(0, 0.0)]);
+        assert_eq!(sh.measure("ab", FontRole::Editor).w, 16.0);
+    }
+
+    #[test]
+    fn recording_renderer_records_and_measures() {
+        let mut rr = RecordingRenderer::new();
+        let r: &mut dyn Renderer = &mut rr;
+        let rect = RectDip {
+            x: 0.0,
+            y: 0.0,
+            w: 5.0,
+            h: 5.0,
+        };
+        let o = PointDip { x: 1.0, y: 2.0 };
+        r.fill_rect(rect, Color(0xff0000));
+        r.draw_text("ab", FontRole::Ui, o, Color(0));
+        r.draw_line(o, o, Color(1), 1.0);
+        r.stroke_rect(rect, Color(2), 1.0);
+        let line = FakeShaper.shape_line(
+            LayoutKey {
+                owner: 1,
+                line: 0,
+                revision: 0,
+            },
+            "xyz",
+            FontRole::Editor,
+        );
+        r.draw_shaped(&line, o, Color(3), &[]);
+        assert_eq!(
+            r.measure_text("日本a", FontRole::Ui),
+            SizeDip { w: 21.0, h: 16.0 }
+        );
+        assert_eq!(rr.ops.len(), 5);
+        assert_eq!(
+            rr.ops[0],
+            DrawOp::FillRect {
+                r: rect,
+                c: Color(0xff0000)
+            }
+        );
+        assert_eq!(
+            rr.ops[1],
+            DrawOp::DrawText {
+                s: "ab".into(),
+                font: FontRole::Ui,
+                origin: o,
+                c: Color(0)
+            }
+        );
+        assert_eq!(
+            rr.ops[4],
+            DrawOp::DrawShaped {
+                text: "xyz".into(),
+                len: 3,
+                origin: o,
+                c: Color(3),
+                runs: vec![],
+            }
+        );
+    }
+}
+
+#[cfg(test)]
+mod fs_tests {
+    use super::*;
+    use crate::ui::{PickKind, PickSpec};
+    use std::cell::RefCell;
+
+    fn nop(_: u64, _: u64) {}
+
+    #[test]
+    fn read_file_error_order_precedes_size_check() {
+        let fs = FakeFs::new();
+        let p = Path::new("a.txt");
+        assert_eq!(
+            fs.read_file(p, 10, &nop).unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+        fs.put(p, vec![b'x'; 20]);
+        assert_eq!(
+            fs.read_file(p, 10, &nop).unwrap_err().kind,
+            ErrorKind::TooLarge
+        );
+        fs.set_deny_read(p, true);
+        assert_eq!(
+            fs.read_file(p, 10, &nop).unwrap_err().kind,
+            ErrorKind::PermissionDenied
+        );
+        fs.set_deny_read(p, false);
+        fs.set_locked(p, true);
+        assert_eq!(
+            fs.read_file(p, 10, &nop).unwrap_err().kind,
+            ErrorKind::Locked
+        );
+        fs.put_dir("d");
+        assert_eq!(
+            fs.read_file(Path::new("d"), 10, &nop).unwrap_err().kind,
+            ErrorKind::InvalidName
+        );
+        fs.inject_read_error(p, Some(ErrorKind::Io));
+        assert_eq!(fs.read_file(p, 10, &nop).unwrap_err().kind, ErrorKind::Io);
+        assert_eq!(
+            fs.read_file(p, 10, &nop).unwrap_err().path.as_deref(),
+            Some(p)
+        );
+    }
+
+    #[test]
+    fn read_only_flags_and_progress() {
+        let fs = FakeFs::new();
+        let p = Path::new("a.txt");
+        fs.put(p, b"hi".to_vec());
+        let r = fs.read_file(p, 100, &nop).unwrap();
+        assert!(!r.read_only);
+        assert_eq!(r.final_path, p);
+        assert_eq!(r.baseline.size, 2);
+        fs.set_deny_write(p, true);
+        assert!(fs.read_file(p, 100, &nop).unwrap().read_only);
+        fs.set_deny_write(p, false);
+        fs.set_readonly(p, true);
+        assert!(fs.read_file(p, 100, &nop).unwrap().read_only);
+
+        let calls = RefCell::new(Vec::new());
+        let rec = |d: u64, t: u64| calls.borrow_mut().push((d, t));
+        fs.put("big", vec![b'a'; 1_500_000]);
+        fs.read_file(Path::new("big"), u64::MAX, &rec).unwrap();
+        assert_eq!(*calls.borrow(), vec![(1_048_576, 1_500_000)]);
+        calls.borrow_mut().clear();
+        fs.put("mid", vec![b'a'; 1_000_000]);
+        fs.read_file(Path::new("mid"), u64::MAX, &rec).unwrap();
+        assert!(calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn stat_reports_missing_without_error() {
+        let fs = FakeFs::new();
+        assert_eq!(fs.stat(Path::new("x")).unwrap(), FileStat::default());
+        fs.put("x", b"abc".to_vec());
+        let s = fs.stat(Path::new("x")).unwrap();
+        assert!(s.exists && !s.is_dir && s.size == 3);
+        fs.inject_stat_error("x", Some(ErrorKind::Io));
+        assert!(fs.stat(Path::new("x")).is_err());
+    }
+
+    #[test]
+    fn write_atomic_compares_baseline_and_logs() {
+        let fs = FakeFs::new();
+        let p = Path::new("a.txt");
+        // 新規は expected があっても比べない
+        let b0 = Baseline { mtime: 1, size: 1 };
+        let SaveOutcome::Saved(b1) = fs.write_atomic(p, b"one", Some(b0)).unwrap() else {
+            panic!("saved expected");
+        };
+        assert_eq!(fs.get(p).unwrap(), b"one");
+        assert_eq!(b1.size, 3);
+        // 一致
+        let SaveOutcome::Saved(b2) = fs.write_atomic(p, b"two!", Some(b1)).unwrap() else {
+            panic!("saved expected");
+        };
+        assert_ne!(b1.mtime, b2.mtime);
+        // 不一致：何も書かない
+        let out = fs.write_atomic(p, b"three", Some(b1)).unwrap();
+        assert!(matches!(out, SaveOutcome::ExternallyModified(s) if s.baseline() == b2));
+        assert_eq!(fs.get(p).unwrap(), b"two!");
+        // expected なしは上書き
+        fs.write_atomic(p, b"x", None).unwrap();
+        assert_eq!(fs.writes().len(), 3);
+        // 外部の touch で不一致になる
+        let cur = fs.stat(p).unwrap().baseline();
+        fs.touch(p);
+        assert!(matches!(
+            fs.write_atomic(p, b"y", Some(cur)).unwrap(),
+            SaveOutcome::ExternallyModified(_)
+        ));
+        // 拒否・注入
+        fs.set_deny_write(p, true);
+        assert_eq!(
+            fs.write_atomic(p, b"y", None).unwrap_err().kind,
+            ErrorKind::PermissionDenied
+        );
+        fs.set_deny_write(p, false);
+        fs.inject_write_error(p, Some(ErrorKind::DiskFull));
+        assert_eq!(
+            fs.write_atomic(p, b"y", None).unwrap_err().kind,
+            ErrorKind::DiskFull
+        );
+        assert_eq!(fs.get(p).unwrap(), b"x");
+    }
+
+    #[test]
+    fn fake_paths_same_path_ignores_ascii_case() {
+        let ps = FakePaths::new();
+        assert!(ps.same_path(Path::new("C:/A/b.TXT"), Path::new("c:/a/B.txt")));
+        assert!(!ps.same_path(Path::new("a"), Path::new("b")));
+        assert_eq!(ps.normalize(Path::new("a")).unwrap(), Path::new("a"));
+        ps.inject_normalize_error("CON", Some(ErrorKind::InvalidName));
+        assert_eq!(
+            ps.normalize(Path::new("CON")).unwrap_err().kind,
+            ErrorKind::InvalidName
+        );
+    }
+
+    #[test]
+    fn fake_window_dialog_waker_and_counters() {
+        let w = FakeWindow::default();
+        let win: &dyn Window = &w;
+        let spec = PickSpec {
+            kind: PickKind::OpenFile,
+            title: String::new(),
+            initial_folder: None,
+            file_name: None,
+            types: Vec::new(),
+        };
+        win.request_dialog(DialogRequest::Pick {
+            spec: spec.clone(),
+            tag: 7,
+        });
+        assert_eq!(w.dialogs.borrow().len(), 1);
+        assert_eq!(w.dialogs.borrow()[0].tag(), 7);
+        win.waker().wake();
+        win.waker().wake();
+        assert_eq!(w.waker.wake_count(), 2);
+        win.signal_opened();
+        win.mark_load_done();
+        win.mark_load_done();
+        assert_eq!(w.signal_opened_count.get(), 1);
+        assert_eq!(w.mark_load_done_count.get(), 2);
+    }
+
+    #[test]
+    fn fake_clipboard_injects_errors_and_keeps_text_as_is() {
+        let w = FakeWindow::default();
+        let cb = Window::clipboard(&w);
+        assert_eq!(cb.get_text().unwrap(), None);
+        cb.set_text(
+            "a
+b
+c",
+        )
+        .unwrap();
+        assert_eq!(
+            cb.get_text().unwrap().as_deref(),
+            Some(
+                "a
+b
+c"
+            )
+        );
+        w.clipboard.set_err.set(Some(ErrorKind::Locked));
+        assert_eq!(cb.set_text("x").unwrap_err().kind, ErrorKind::Locked);
+        assert_eq!(
+            w.clipboard.text.borrow().as_deref(),
+            Some(
+                "a
+b
+c"
+            )
+        );
+        assert_eq!(w.clipboard.set_calls.borrow().len(), 2);
+        w.clipboard.get_err.set(Some(ErrorKind::Io));
+        assert_eq!(cb.get_text().unwrap_err().kind, ErrorKind::Io);
+    }
+
+    #[test]
+    fn fake_ime_records_calls() {
+        let w = FakeWindow::default();
+        let ime = Window::ime(&w);
+        let r = RectDip {
+            x: 1.0,
+            y: 2.0,
+            w: 3.0,
+            h: 4.0,
+        };
+        ime.set_caret(r, r);
+        ime.complete();
+        ime.enable(true);
+        ime.enable(false);
+        assert_eq!(*w.ime.set_caret_calls.borrow(), vec![(r, r)]);
+        assert_eq!(w.ime.complete_calls.get(), 1);
+        assert_eq!(*w.ime.enable_calls.borrow(), vec![true, false]);
+    }
+
+    // ---- D01〜D06（単位 #8、contracts/platform-fs-listdir.md §1） ----
+
+    fn list(fs: &FakeFs, p: &str) -> (Result<(), PlatformError>, Vec<Vec<DirEntry>>) {
+        let mut chunks = Vec::new();
+        let r = fs.list_dir(Path::new(p), &mut |c| chunks.push(c));
+        (r, chunks)
+    }
+
+    fn entry(name: &str, is_dir: bool, is_reparse: bool) -> DirEntry {
+        DirEntry {
+            name: name.into(),
+            is_dir,
+            is_reparse,
+        }
+    }
+
+    #[test]
+    fn d01_lists_files_and_implicit_folders_in_one_chunk() {
+        let fs = FakeFs::new();
+        fs.put(r"C:\w\a\x.txt", "x");
+        fs.put_dir(r"C:\w\a\b");
+        fs.put(r"C:\w\a\c\deep\y.txt", "y");
+        let (r, chunks) = list(&fs, r"C:\w\a");
+        assert!(r.is_ok());
+        assert_eq!(
+            chunks,
+            vec![vec![
+                entry("b", true, false),
+                entry("c", true, false),
+                entry("x.txt", false, false)
+            ]]
+        );
+        assert_eq!(fs.list_calls(), 1);
+    }
+
+    #[test]
+    fn d02_chunks_of_five_thousand() {
+        let fs = FakeFs::new();
+        for i in 0..12_001 {
+            fs.put(format!(r"C:\w\many\f{i:05}.txt"), "");
+        }
+        let (r, chunks) = list(&fs, r"C:\w\many");
+        assert!(r.is_ok());
+        let sizes: Vec<usize> = chunks.iter().map(Vec::len).collect();
+        assert_eq!(sizes, vec![5_000, 5_000, 2_001]);
+    }
+
+    #[test]
+    fn d03_empty_folder_calls_no_chunk() {
+        let fs = FakeFs::new();
+        fs.put_dir(r"C:\w\empty");
+        let (r, chunks) = list(&fs, r"C:\w\empty");
+        assert!(r.is_ok());
+        assert!(chunks.is_empty());
+    }
+
+    #[test]
+    fn d04_denied_folder_is_permission_denied_and_listed_by_its_parent() {
+        let fs = FakeFs::new();
+        fs.put(r"C:\w\locked\secret.rs", "s");
+        fs.deny_dir(r"C:\w\locked");
+        let (r, chunks) = list(&fs, r"C:\w\locked");
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::PermissionDenied);
+        assert_eq!(e.code, 5);
+        assert!(chunks.is_empty());
+        let (_, parent) = list(&fs, r"C:\w");
+        assert_eq!(parent, vec![vec![entry("locked", true, false)]]);
+    }
+
+    #[test]
+    fn d05_missing_path_and_a_file_are_not_found_and_fail_dir_injects() {
+        let fs = FakeFs::new();
+        fs.put(r"C:\w\f.txt", "f");
+        assert_eq!(
+            list(&fs, r"C:\nowhere").0.unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            list(&fs, r"C:\w\f.txt").0.unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+        fs.put_dir(r"C:\w\io");
+        fs.fail_dir(r"C:\w\io", Some(ErrorKind::Io));
+        assert_eq!(list(&fs, r"C:\w\io").0.unwrap_err().kind, ErrorKind::Io);
+        fs.fail_dir(r"C:\w\io", None);
+        assert!(list(&fs, r"C:\w\io").0.is_ok());
+    }
+
+    #[test]
+    fn d06_link_folder_is_a_reparse_directory_listing_its_target() {
+        let fs = FakeFs::new();
+        fs.put(r"C:\w\a.txt", "a");
+        fs.put_link_dir(r"C:\w\loop", r"C:\w");
+        let (_, root) = list(&fs, r"C:\w");
+        assert_eq!(
+            root,
+            vec![vec![
+                entry("a.txt", false, false),
+                entry("loop", true, true)
+            ]]
+        );
+        let (r, inner) = list(&fs, r"C:\w\loop");
+        assert!(r.is_ok());
+        assert_eq!(inner, root);
+    }
+}
+
+/// 単位 #9：作成・名前変更・完全削除とごみ箱の偽実装（contracts/platform-fileops-recycle.md §1・§2）。
+#[cfg(test)]
+mod ops_tests {
+    use super::*;
+
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    fn ws() -> FakeFs {
+        let fs = FakeFs::new();
+        fs.put_dir(r"C:\w\a");
+        fs.put(r"C:\w\a\x", b"x".to_vec());
+        fs
+    }
+
+    #[test]
+    fn fx01_create_file_is_empty_and_existing_is_already_exists() {
+        let fs = ws();
+        fs.create_file(&p(r"C:\w\a\new.rs")).unwrap();
+        let f = fs.file(&p(r"C:\w\a\new.rs")).unwrap();
+        assert!(f.bytes.is_empty() && !f.is_dir);
+        // 既存（大小文字の違いも同じ名前）：AlreadyExists、内容は変わらない
+        for name in [r"C:\w\a\x", r"C:\w\a\X", r"C:\w\a\new.rs"] {
+            let e = fs.create_file(&p(name)).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::AlreadyExists, "{name}");
+        }
+        assert_eq!(fs.get(&p(r"C:\w\a\x")).unwrap(), b"x");
+        assert!(fs.file(&p(r"C:\w\a\X")).is_none());
+        // 親が無い：NotFound
+        let e = fs.create_file(&p(r"C:\w\none\n.rs")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::NotFound);
+        assert_eq!(fs.op_count(FakeOp::CreateFile), 5);
+    }
+
+    #[test]
+    fn fx02_create_dir_and_existing_is_already_exists() {
+        let fs = ws();
+        fs.create_dir(&p(r"C:\w\a\d")).unwrap();
+        assert!(fs.file(&p(r"C:\w\a\d")).unwrap().is_dir);
+        let mut names = Vec::new();
+        fs.list_dir(&p(r"C:\w\a"), &mut |c| {
+            names.extend(c.into_iter().map(|e| (e.name, e.is_dir)))
+        })
+        .unwrap();
+        assert!(names.contains(&("d".into(), true)));
+        let e = fs.create_dir(&p(r"C:\w\a\d")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::AlreadyExists);
+        // 暗黙のフォルダ（配下だけがある）も既存
+        fs.put(r"C:\w\b\c.txt", b"".to_vec());
+        let e = fs.create_dir(&p(r"C:\w\b")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn fx03_rename_never_replaces() {
+        let fs = ws();
+        fs.put(r"C:\w\a\y", b"y".to_vec());
+        let e = fs.rename(&p(r"C:\w\a\x"), &p(r"C:\w\a\y")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::AlreadyExists);
+        assert_eq!(fs.get(&p(r"C:\w\a\x")).unwrap(), b"x");
+        assert_eq!(fs.get(&p(r"C:\w\a\y")).unwrap(), b"y");
+        // 大小文字だけ違う別の項目も既存
+        let e = fs.rename(&p(r"C:\w\a\x"), &p(r"C:\w\a\Y")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::AlreadyExists);
+        // 無い元：NotFound
+        let e = fs.rename(&p(r"C:\w\a\nope"), &p(r"C:\w\a\z")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::NotFound);
+        let calls = fs.op_calls();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].to.as_deref(), Some(p(r"C:\w\a\y").as_path()));
+    }
+
+    #[test]
+    fn fx04_case_only_rename_succeeds_and_folders_move_with_children() {
+        let fs = ws();
+        fs.rename(&p(r"C:\w\a\x"), &p(r"C:\w\a\X")).unwrap();
+        assert!(fs.get(&p(r"C:\w\a\x")).is_none());
+        assert_eq!(fs.get(&p(r"C:\w\a\X")).unwrap(), b"x");
+        // フォルダは配下ごと（属性もそのまま）
+        fs.set_readonly(&p(r"C:\w\a\X"), true);
+        fs.rename(&p(r"C:\w\a"), &p(r"C:\w\src")).unwrap();
+        assert!(!fs.exists(&p(r"C:\w\a")));
+        assert!(fs.file(&p(r"C:\w\src")).unwrap().is_dir);
+        assert!(fs.file(&p(r"C:\w\src\X")).unwrap().readonly_attr);
+        // `src2` は `src` の配下ではない
+        fs.put(r"C:\w\src2\k", b"k".to_vec());
+        fs.rename(&p(r"C:\w\src"), &p(r"C:\w\s")).unwrap();
+        assert_eq!(fs.get(&p(r"C:\w\src2\k")).unwrap(), b"k");
+        assert!(fs.exists(&p(r"C:\w\s\X")));
+    }
+
+    #[test]
+    fn fx05_delete_permanent_stops_at_readonly_and_keeps_earlier_deletions() {
+        let fs = FakeFs::new();
+        fs.put_dir(r"C:\w\a");
+        fs.put(r"C:\w\a\b.txt", b"b".to_vec());
+        fs.put(r"C:\w\a\m\deep.txt", b"d".to_vec());
+        fs.put(r"C:\w\a\r.txt", b"r".to_vec());
+        fs.put(r"C:\w\a\z.txt", b"z".to_vec());
+        fs.set_readonly(&p(r"C:\w\a\r.txt"), true);
+        let e = fs.delete_permanent(&p(r"C:\w\a")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::PermissionDenied);
+        assert_eq!(e.path.as_deref(), Some(p(r"C:\w\a\r.txt").as_path()));
+        // 先に処理した項目（バイト順で r.txt より前）は消え、r.txt・a・後の項目は残る
+        assert!(!fs.exists(&p(r"C:\w\a\b.txt")));
+        assert!(!fs.exists(&p(r"C:\w\a\m")));
+        let r = fs.file(&p(r"C:\w\a\r.txt")).unwrap();
+        assert!(r.readonly_attr, "attribute is never cleared");
+        assert!(fs.file(&p(r"C:\w\a")).unwrap().is_dir);
+        assert!(fs.exists(&p(r"C:\w\a\z.txt")));
+        // 解除すれば最後まで消える
+        fs.set_readonly(&p(r"C:\w\a\r.txt"), false);
+        fs.delete_permanent(&p(r"C:\w\a")).unwrap();
+        assert!(!fs.exists(&p(r"C:\w\a")));
+        // 無い：NotFound
+        let e = fs.delete_permanent(&p(r"C:\w\a")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::NotFound);
+        assert_eq!(fs.op_count(FakeOp::DeletePermanent), 3);
+    }
+
+    #[test]
+    fn fx05b_links_are_not_descended_and_fail_op_stops() {
+        let fs = FakeFs::new();
+        fs.put(r"C:\keep\k.txt", b"k".to_vec());
+        fs.put_dir(r"C:\w\d");
+        fs.put_link_dir(r"C:\w\d\j", r"C:\keep");
+        fs.put(r"C:\w\d\f.txt", b"f".to_vec());
+        fs.delete_permanent(&p(r"C:\w\d")).unwrap();
+        assert!(!fs.exists(&p(r"C:\w\d")));
+        assert_eq!(fs.get(&p(r"C:\keep\k.txt")).unwrap(), b"k");
+
+        fs.put(r"C:\w\e\1.txt", b"".to_vec());
+        fs.put(r"C:\w\e\2.txt", b"".to_vec());
+        fs.fail_op(
+            r"C:\w\e\2.txt",
+            FakeOp::DeletePermanent,
+            Some(ErrorKind::Io),
+        );
+        let e = fs.delete_permanent(&p(r"C:\w\e")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Io);
+        assert!(!fs.exists(&p(r"C:\w\e\1.txt")));
+        assert!(fs.exists(&p(r"C:\w\e\2.txt")));
+        // 列挙の拒否も最初の失敗
+        fs.deny_dir(r"C:\w\e\sub");
+        fs.fail_op(r"C:\w\e\2.txt", FakeOp::DeletePermanent, None);
+        let e = fs.delete_permanent(&p(r"C:\w\e")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::PermissionDenied);
+        // 作成の台本
+        fs.fail_op(r"C:\w\n.rs", FakeOp::CreateFile, Some(ErrorKind::DiskFull));
+        let e = fs.create_file(&p(r"C:\w\n.rs")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::DiskFull);
+        assert!(!fs.exists(&p(r"C:\w\n.rs")));
+    }
+
+    #[test]
+    fn fx06_locked_rename_and_delete_are_locked() {
+        let fs = ws();
+        fs.lock(&p(r"C:\w\a\x"));
+        let e = fs.rename(&p(r"C:\w\a\x"), &p(r"C:\w\a\y")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Locked);
+        let e = fs.delete_permanent(&p(r"C:\w\a\x")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Locked);
+        // 配下に共有違反があるフォルダも
+        let e = fs.rename(&p(r"C:\w\a"), &p(r"C:\w\b")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Locked);
+        let e = fs.delete_permanent(&p(r"C:\w\a")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Locked);
+        assert_eq!(fs.get(&p(r"C:\w\a\x")).unwrap(), b"x");
+    }
+
+    fn recycle() -> (Arc<FakeFs>, FakeRecycle) {
+        let fs = Arc::new(ws());
+        fs.put(r"C:\w\a\sub\s.txt", b"s".to_vec());
+        let r = FakeRecycle::new(Arc::clone(&fs));
+        (fs, r)
+    }
+
+    #[test]
+    fn rb01_recycled_removes_from_fake_fs_and_records() {
+        let (fs, r) = recycle();
+        assert_eq!(
+            r.move_to_recycle(&p(r"C:\w\a\sub")).unwrap(),
+            RecycleOutcome::Recycled
+        );
+        assert!(!fs.exists(&p(r"C:\w\a\sub")));
+        assert!(fs.exists(&p(r"C:\w\a\x")));
+        r.script(r"C:\w\a\x", Ok(RecycleOutcome::Recycled));
+        r.move_to_recycle(&p(r"C:\w\a\x")).unwrap();
+        assert_eq!(r.recycled(), vec![p(r"C:\w\a\sub"), p(r"C:\w\a\x")]);
+        assert_eq!(r.calls(), r.recycled());
+        // 既定：無ければ NotFound（記録は calls だけ）
+        let e = r.move_to_recycle(&p(r"C:\w\a\nope")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::NotFound);
+        assert_eq!(r.calls().len(), 3);
+        assert_eq!(r.recycled().len(), 2);
+        assert_eq!(fs.op_count(FakeOp::DeletePermanent), 0);
+    }
+
+    #[test]
+    fn rb02_cannot_recycle_leaves_fake_fs_unchanged() {
+        let (fs, r) = recycle();
+        r.script_all(Some(Ok(RecycleOutcome::CannotRecycle)));
+        assert_eq!(
+            r.move_to_recycle(&p(r"C:\w\a")).unwrap(),
+            RecycleOutcome::CannotRecycle
+        );
+        assert!(fs.exists(&p(r"C:\w\a\x")) && fs.exists(&p(r"C:\w\a\sub\s.txt")));
+        assert!(r.recycled().is_empty());
+        assert_eq!(r.calls(), vec![p(r"C:\w\a")]);
+    }
+
+    #[test]
+    fn rb03_scripted_error_is_returned_as_is() {
+        let (fs, r) = recycle();
+        r.script(r"C:\w\a\x", Err(ErrorKind::Locked));
+        let e = r.move_to_recycle(&p(r"C:\w\a\x")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Locked);
+        assert_eq!(e.path.as_deref(), Some(p(r"C:\w\a\x").as_path()));
+        assert!(fs.exists(&p(r"C:\w\a\x")));
+        assert!(r.recycled().is_empty());
+        // 既定でも共有違反は Locked
+        fs.lock(&p(r"C:\w\a\sub\s.txt"));
+        let e = r.move_to_recycle(&p(r"C:\w\a\sub")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Locked);
+        assert!(fs.exists(&p(r"C:\w\a\sub\s.txt")));
+    }
+
+    #[test]
+    fn default_trait_methods_are_unsupported() {
+        struct Bare;
+        impl FsOps for Bare {
+            fn read_file(
+                &self,
+                p: &Path,
+                _: u64,
+                _: &dyn Fn(u64, u64),
+            ) -> Result<FileRead, PlatformError> {
+                Err(err(ErrorKind::NotFound, p))
+            }
+            fn stat(&self, _: &Path) -> Result<FileStat, PlatformError> {
+                Ok(FileStat::default())
+            }
+            fn write_atomic(
+                &self,
+                p: &Path,
+                _: &[u8],
+                _: Option<Baseline>,
+            ) -> Result<SaveOutcome, PlatformError> {
+                Err(err(ErrorKind::Io, p))
+            }
+            fn list_dir(
+                &self,
+                _: &Path,
+                _: &mut dyn FnMut(Vec<DirEntry>),
+            ) -> Result<(), PlatformError> {
+                Ok(())
+            }
+        }
+        let x = p("x");
+        for e in [
+            Bare.create_file(&x),
+            Bare.create_dir(&x),
+            Bare.rename(&x, &x),
+            Bare.delete_permanent(&x),
+        ] {
+            let e = e.unwrap_err();
+            assert_eq!((e.kind, e.code), (ErrorKind::Io, 50));
+        }
+        fn assert_ss<T: Send + Sync>() {}
+        assert_ss::<FakeRecycle>();
+        let _: &dyn Recycle = &FakeRecycle::new(Arc::new(FakeFs::new()));
+    }
+}

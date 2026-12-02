@@ -1,0 +1,1644 @@
+//! M-003 `Workers`（単位 #3 の部分集合：research R-06）。重い処理（読み込み・保存・保存先の存在確認）を
+//! UI スレッドの外で実行する。
+//!
+//! - レーン（`Lane::Io`／`Lane::Scan`）ごとに **最初の `submit` でスレッドを作る**（M-03：起動予算を使わない）。
+//!   `Scan` のスレッドは最初の検索（`Job::Find`、単位 #7）まで作られない。スタック 256 KiB、
+//!   名前 `ulide-worker-io`／`ulide-worker-scan`。待機中はチャネルの受信で止まっているだけ（CPU 0）。
+//! - ジョブは `catch_unwind` で囲み、パニックは `CoreError::Internal`（E-901）にして結果を返す。
+//! - 結果は `mpsc` に送って `UiWaker::wake()`。UI 側は `try_recv`／`drain` で空になるまで処理する（M-16）。
+//! - 取り消しは `Arc<AtomicBool>`。`load` が区切りで確認する（R-04）。取り消した読み込みは `Cancelled` を返す。
+//! - ツリーのファイル操作（単位 #9：作成・名前変更・ごみ箱・完全削除）も `Io` レーン（読み込み・保存と同じ FIFO：R-03、
+//!   A-023）。操作の後に `check` のパスを `stat` して実在を `affected` に入れる（A-011）。
+//! - 進み具合（I-002、FR-013）：1 MB を超えるファイルだけ、1 MiB ごとに `Notify::Progress`。
+
+use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{Builder, JoinHandle};
+use std::time::{Duration, Instant};
+
+use ulide_core::CoreError;
+use ulide_core::buffer::{BufferSnapshot, Eol};
+use ulide_core::fileio::{self, Loaded, SaveJob};
+use ulide_core::search::{Matches, Query, find_all};
+use ulide_core::workspace::index::{self, IndexChunk, IndexCursor, QueryResult};
+use ulide_core::workspace::{ExcludeRules, NodeId, natural};
+use ulide_platform::PlatformError;
+use ulide_platform::fs::{DirEntry, FileStat, FsOps, Recycle, RecycleOutcome, SaveOutcome};
+use ulide_platform::ui::UiWaker;
+
+/// ワーカーのスタック（M-003：256 KiB）。
+const WORKER_STACK: usize = 256 * 1024;
+/// 進み具合を出す最小のファイルの大きさ（1 MB：I-002）。
+const PROGRESS_MIN_TOTAL: u64 = 1_000_000;
+/// 進み具合の間隔（1 MiB）。
+const PROGRESS_STEP: u64 = 1024 * 1024;
+/// `shutdown` が待つ最大の時間（M-003：1 秒）。
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
+
+/// ジョブを実行するレーン（M-003 §4.1）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lane {
+    /// 読み込み・保存・保存先の存在確認
+    Io,
+    /// 列挙・名前一覧・検索（単位 #7 の `Find` が最初の利用者。スレッドは最初の `Find` で作る）
+    Scan,
+}
+
+impl Lane {
+    fn index(self) -> usize {
+        match self {
+            Lane::Io => 0,
+            Lane::Scan => 1,
+        }
+    }
+
+    fn thread_name(self) -> &'static str {
+        match self {
+            Lane::Io => "ulide-worker-io",
+            Lane::Scan => "ulide-worker-scan",
+        }
+    }
+}
+
+/// `Job::CreateEntry` が作るものの種類（単位 #9）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Dir,
+}
+
+/// ワーカーへ渡すジョブ（data-model §7）。所有権を移した値だけを持つ。`req` は controller が振る通し番号。
+#[derive(Debug)]
+pub enum Job {
+    Load {
+        req: u64,
+        path: PathBuf,
+        new_file_eol: Eol,
+    },
+    Save {
+        req: u64,
+        job: SaveJob,
+    },
+    /// 別名保存の保存先の存在確認（C-005／AlreadyExists の判定用）
+    Stat {
+        req: u64,
+        path: PathBuf,
+    },
+    /// 検索（`Lane::Scan`）。`snapshot` の内容から `query` の一致を最大 `limit` 件探す（単位 #7、R-03）。
+    Find {
+        req: u64,
+        tab: u32,
+        snapshot: BufferSnapshot,
+        query: Query,
+        limit: usize,
+    },
+    /// フォルダの直下の列挙（`Lane::Scan`、単位 #8 の R-01・R-04）。塊ごとに除外 → 並べ替えて
+    /// `DirListed { last: false }` を送り、最後に `last: true` と結果を送る。`rel_dir` は `path` のルートからの
+    /// 相対パス（`/` 区切り）。
+    ListDir {
+        req: u64,
+        rev: u64,
+        node: NodeId,
+        path: PathBuf,
+        rel_dir: String,
+        rules: Arc<ExcludeRules>,
+    },
+    /// 名前一覧の作成の 1 区切り（最長 `SLICE_BUDGET`：R-01）。続きは UI が結果を受けてから出し直す。
+    IndexSlice {
+        req: u64,
+        rev: u64,
+        rules: Arc<ExcludeRules>,
+        cursor: IndexCursor,
+        /// 残りの件数（`INDEX_CAP - len`）
+        cap: usize,
+    },
+    /// 10 万件を超える名前一覧の検索（S-32、FR-029a）。塊は `Arc` の複製だけで共有する。
+    QueryIndex {
+        req: u64,
+        chunks: Vec<Arc<IndexChunk>>,
+        term: String,
+    },
+    /// 空のファイル・フォルダを作る（`Lane::Io`、単位 #9：R-03）。結果は `Notify::OpDone`（`affected` は空）。
+    CreateEntry {
+        req: u64,
+        path: PathBuf,
+        kind: EntryKind,
+    },
+    /// 名前変更（`Lane::Io`）。`check` は配下のタブ（操作の後に実在を確かめる：A-011）。結果は `Notify::OpDone`。
+    RenameEntry {
+        req: u64,
+        from: PathBuf,
+        to: PathBuf,
+        check: Vec<PathBuf>,
+    },
+    /// ごみ箱へ移す（`Lane::Io`）。結果は `Notify::RecycleDone`。
+    RecycleEntry {
+        req: u64,
+        path: PathBuf,
+        check: Vec<PathBuf>,
+    },
+    /// ごみ箱を通さず削除する（`Lane::Io`）。結果は `Notify::OpDone`。
+    DeletePermanent {
+        req: u64,
+        path: PathBuf,
+        check: Vec<PathBuf>,
+    },
+    /// 削除を待つ間に先行の読み込みで判明した実パスを確かめる（A-011、A-020）。
+    VerifyRemoved {
+        req: u64,
+        check: Vec<PathBuf>,
+    },
+    Shutdown,
+}
+
+/// ワーカーから UI スレッドへの結果（data-model §7）。
+#[derive(Debug)]
+pub enum Notify {
+    Progress {
+        req: u64,
+        done: u64,
+        total: u64,
+    },
+    Loaded {
+        req: u64,
+        result: Result<Loaded, CoreError>,
+    },
+    Saved {
+        req: u64,
+        result: Result<SaveOutcome, CoreError>,
+        state_id: u64,
+    },
+    Stat {
+        req: u64,
+        result: Result<FileStat, CoreError>,
+    },
+    /// 検索の結果。`revision` は検索した `snapshot` の版。`None` は取り消し（またはジョブの失敗）。
+    Found {
+        req: u64,
+        tab: u32,
+        revision: u64,
+        result: Option<Matches>,
+    },
+    /// 列挙の塊（並べ済み：`(項目, 名前の UTF-8 表現)`）。`last` の通知は塊が空で `result` を持つ
+    /// （`last: false` の `result` は常に `Ok`）。
+    DirListed {
+        req: u64,
+        rev: u64,
+        node: NodeId,
+        chunk: Vec<(DirEntry, String)>,
+        last: bool,
+        result: Result<(), PlatformError>,
+    },
+    /// 名前一覧の 1 区切りの結果。`cursor` が None なら完了（または打ち切り・取り消し）。
+    IndexChunk {
+        req: u64,
+        rev: u64,
+        chunk: IndexChunk,
+        cursor: Option<IndexCursor>,
+        truncated: bool,
+    },
+    /// `QueryIndex` の結果。
+    QueryDone {
+        req: u64,
+        result: QueryResult,
+    },
+    /// 作成・名前変更・完全削除の結果（単位 #9）。`affected` は `check` の各タブのパスが操作の後も実在するか。
+    OpDone {
+        req: u64,
+        result: Result<(), CoreError>,
+        affected: Vec<(PathBuf, bool)>,
+    },
+    /// ごみ箱への移動の結果（単位 #9）。`CannotRecycle` は何も削除していない（IF-004 §5）。
+    RecycleDone {
+        req: u64,
+        result: Result<RecycleOutcome, CoreError>,
+        affected: Vec<(PathBuf, bool)>,
+    },
+    /// 削除の後に、先行の読み込みで判明した実パスが残っているかの確認結果（単位 #9、A-011・A-020）。
+    RemovedVerified {
+        req: u64,
+        result: Result<Vec<(PathBuf, bool)>, CoreError>,
+    },
+}
+
+/// ワーカーのスレッド 1 本（レーン 1 つ）。
+struct LaneThread {
+    tx: Sender<(Job, Arc<AtomicBool>)>,
+    handle: JoinHandle<()>,
+}
+
+/// ワーカー群（M-003 の部分集合）。UI スレッドだけが持つ。
+pub struct Workers {
+    fs: Arc<dyn FsOps>,
+    recycle: Arc<dyn Recycle>,
+    waker: Arc<dyn UiWaker>,
+    tx: Sender<Notify>,
+    rx: Receiver<Notify>,
+    lanes: [Option<LaneThread>; 2],
+    /// 読み込み・検索中の依頼の取り消しフラグ（`req` → フラグ）。結果を受け取ったら外す。
+    cancels: HashMap<u64, Arc<AtomicBool>>,
+}
+
+impl Workers {
+    /// スレッドは作らない（最初の `submit` まで）。
+    pub fn new(fs: Arc<dyn FsOps>, recycle: Arc<dyn Recycle>, waker: Arc<dyn UiWaker>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            fs,
+            recycle,
+            waker,
+            tx,
+            rx,
+            lanes: [None, None],
+            cancels: HashMap::new(),
+        }
+    }
+
+    /// そのレーンのスレッドが作られているか（テスト・probe 用）。
+    pub fn is_started(&self, lane: Lane) -> bool {
+        self.lanes[lane.index()].is_some()
+    }
+
+    /// `Io` レーンへ依頼する（単位 #3 の呼び出しはこれだけ）。
+    pub fn submit_io(&mut self, job: Job) {
+        self.submit(Lane::Io, job);
+    }
+
+    /// ジョブを待ち行列に入れる。UI スレッドは待たない。レーンのスレッドが無ければここで作る（M-003 §4.1）。
+    /// スレッドを作れない・送れないときは、そのジョブの結果を `CoreError::Internal` で返す。
+    pub fn submit(&mut self, lane: Lane, job: Job) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Job::Load { req, .. }
+        | Job::Find { req, .. }
+        | Job::ListDir { req, .. }
+        | Job::IndexSlice { req, .. } = &job
+        {
+            self.cancels.insert(*req, cancel.clone());
+        }
+        if self.lanes[lane.index()].is_none() {
+            self.lanes[lane.index()] = self.spawn_lane(lane);
+        }
+        let failed = match &self.lanes[lane.index()] {
+            Some(t) => t.tx.send((job, cancel)).err().map(|e| e.0.0),
+            None => Some(job),
+        };
+        if let Some(job) = failed {
+            fail_job(&job, &self.tx, self.waker.as_ref());
+        }
+    }
+
+    fn spawn_lane(&self, lane: Lane) -> Option<LaneThread> {
+        let (jtx, jrx) = mpsc::channel::<(Job, Arc<AtomicBool>)>();
+        let fs = self.fs.clone();
+        let recycle = self.recycle.clone();
+        let waker = self.waker.clone();
+        let tx = self.tx.clone();
+        let handle = Builder::new()
+            .name(lane.thread_name().to_string())
+            .stack_size(WORKER_STACK)
+            .spawn(move || worker_loop(&jrx, fs.as_ref(), recycle.as_ref(), &tx, waker.as_ref()))
+            .ok()?;
+        Some(LaneThread { tx: jtx, handle })
+    }
+
+    /// 読み込み・検索を取り消す（M-003 §4.2）。実行中なら `load` が区切りで気づき `Cancelled` を返す
+    /// （検索は `result: None`）。未着手でも開始時に気づく。無い `req` は無視。
+    pub fn cancel(&mut self, req: u64) {
+        if let Some(flag) = self.cancels.get(&req) {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// 結果を 1 件取り出す（無ければ `None`）。UI スレッドの `notified` で空になるまで呼ぶ。
+    pub fn try_recv(&mut self) -> Option<Notify> {
+        let n = self.rx.try_recv().ok()?;
+        if let Notify::Loaded { req, .. }
+        | Notify::Found { req, .. }
+        | Notify::DirListed {
+            req, last: true, ..
+        }
+        | Notify::IndexChunk { req, .. } = &n
+        {
+            self.cancels.remove(req);
+        }
+        Some(n)
+    }
+
+    /// 溜まっている結果をすべて取り出す。
+    pub fn drain(&mut self) -> Vec<Notify> {
+        std::iter::from_fn(|| self.try_recv()).collect()
+    }
+
+    /// 全レーンへ `Shutdown` を送り、最大 1 秒だけ終了を待つ。間に合わなければ切り離す（待たない）。
+    pub fn shutdown(&mut self) {
+        let mut threads: Vec<LaneThread> = self.lanes.iter_mut().filter_map(Option::take).collect();
+        for t in &threads {
+            let _ = t.tx.send((Job::Shutdown, Arc::new(AtomicBool::new(false))));
+        }
+        let deadline = Instant::now() + SHUTDOWN_WAIT;
+        while !threads.is_empty() && Instant::now() < deadline {
+            let (done, rest): (Vec<_>, Vec<_>) =
+                threads.into_iter().partition(|t| t.handle.is_finished());
+            for t in done {
+                let _ = t.handle.join();
+            }
+            threads = rest;
+            if !threads.is_empty() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        // 残りは切り離す（`JoinHandle` を捨てる）。
+    }
+}
+
+impl Drop for Workers {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// スレッドを作れない・送れなかったジョブに `Internal` の結果を返す。
+fn fail_job(job: &Job, tx: &Sender<Notify>, waker: &dyn UiWaker) {
+    if let Some(n) = internal_result(job) {
+        let _ = tx.send(n);
+        waker.wake();
+    }
+}
+
+/// M-003 §4.3 `worker_loop`：ジョブを 1 つずつ実行して結果を送る。`Shutdown`・チャネルの切断で終わる。
+fn worker_loop(
+    jobs: &Receiver<(Job, Arc<AtomicBool>)>,
+    fs: &dyn FsOps,
+    recycle: &dyn Recycle,
+    tx: &Sender<Notify>,
+    waker: &dyn UiWaker,
+) {
+    while let Ok((job, cancel)) = jobs.recv() {
+        if matches!(job, Job::Shutdown) {
+            break;
+        }
+        // `catch_unwind` の後は結果（または Internal）だけを使い、パニックしたジョブの状態は捨てる。
+        let note = catch_unwind(AssertUnwindSafe(|| {
+            run_entry_job(&job, fs, recycle).or_else(|| run_job(&job, fs, &cancel, tx, waker))
+        }))
+        .unwrap_or_else(|_| internal_result(&job));
+        if let Some(n) = note {
+            let _ = tx.send(n);
+            waker.wake();
+        }
+    }
+}
+
+/// ジョブ失敗（パニック・送信失敗）のときの結果。
+fn internal_result(job: &Job) -> Option<Notify> {
+    match job {
+        Job::Load { req, .. } => Some(Notify::Loaded {
+            req: *req,
+            result: Err(CoreError::Internal),
+        }),
+        Job::Save { req, job } => Some(Notify::Saved {
+            req: *req,
+            result: Err(CoreError::Internal),
+            state_id: job.state_id,
+        }),
+        Job::Stat { req, .. } => Some(Notify::Stat {
+            req: *req,
+            result: Err(CoreError::Internal),
+        }),
+        Job::Find {
+            req, tab, snapshot, ..
+        } => Some(Notify::Found {
+            req: *req,
+            tab: *tab,
+            revision: snapshot.revision(),
+            result: None,
+        }),
+        Job::ListDir {
+            req,
+            rev,
+            node,
+            path,
+            ..
+        } => Some(Notify::DirListed {
+            req: *req,
+            rev: *rev,
+            node: *node,
+            chunk: Vec::new(),
+            last: true,
+            result: Err(PlatformError::new(
+                ulide_platform::ErrorKind::Internal,
+                0,
+                Some(path.clone()),
+            )),
+        }),
+        Job::IndexSlice { req, rev, .. } => Some(Notify::IndexChunk {
+            req: *req,
+            rev: *rev,
+            chunk: IndexChunk::default(),
+            cursor: None,
+            truncated: false,
+        }),
+        Job::QueryIndex { req, .. } => Some(Notify::QueryDone {
+            req: *req,
+            result: QueryResult::default(),
+        }),
+        Job::CreateEntry { req, .. }
+        | Job::RenameEntry { req, .. }
+        | Job::DeletePermanent { req, .. } => Some(Notify::OpDone {
+            req: *req,
+            result: Err(CoreError::Internal),
+            affected: Vec::new(),
+        }),
+        Job::RecycleEntry { req, .. } => Some(Notify::RecycleDone {
+            req: *req,
+            result: Err(CoreError::Internal),
+            affected: Vec::new(),
+        }),
+        Job::VerifyRemoved { req, .. } => Some(Notify::RemovedVerified {
+            req: *req,
+            result: Err(CoreError::Internal),
+        }),
+        Job::Shutdown => None,
+    }
+}
+
+fn run_job(
+    job: &Job,
+    fs: &dyn FsOps,
+    cancel: &AtomicBool,
+    tx: &Sender<Notify>,
+    waker: &dyn UiWaker,
+) -> Option<Notify> {
+    match job {
+        Job::Load {
+            req,
+            path,
+            new_file_eol,
+        } => {
+            let req = *req;
+            let result = if cancel.load(Ordering::Relaxed) {
+                Err(CoreError::Cancelled)
+            } else {
+                let last = std::cell::Cell::new(0u64);
+                let progress = |done: u64, total: u64| {
+                    if total > PROGRESS_MIN_TOTAL
+                        && (done >= total || done >= last.get().saturating_add(PROGRESS_STEP))
+                    {
+                        last.set(done);
+                        let _ = tx.send(Notify::Progress { req, done, total });
+                        waker.wake();
+                    }
+                };
+                fileio::load(fs, path, *new_file_eol, &progress, cancel)
+            };
+            Some(Notify::Loaded { req, result })
+        }
+        Job::Save { req, job } => Some(Notify::Saved {
+            req: *req,
+            result: fileio::save(fs, job),
+            state_id: job.state_id,
+        }),
+        Job::Stat { req, path } => Some(Notify::Stat {
+            req: *req,
+            result: fs.stat(path).map_err(CoreError::from),
+        }),
+        Job::Find {
+            req,
+            tab,
+            snapshot,
+            query,
+            limit,
+        } => Some(Notify::Found {
+            req: *req,
+            tab: *tab,
+            revision: snapshot.revision(),
+            result: find_all(snapshot.chunks(), query, Some(*limit), Some(cancel)),
+        }),
+        Job::ListDir {
+            req,
+            rev,
+            node,
+            path,
+            rel_dir,
+            rules,
+        } => Some(list_dir_job(
+            fs,
+            (*req, *rev, *node),
+            path,
+            rel_dir,
+            rules,
+            cancel,
+            tx,
+            waker,
+        )),
+        Job::IndexSlice {
+            req,
+            rev,
+            rules,
+            cursor,
+            cap,
+        } => {
+            let (chunk, cursor, truncated) =
+                index::scan_slice(fs, rules, cursor.clone(), index::SLICE_BUDGET, *cap, cancel);
+            Some(Notify::IndexChunk {
+                req: *req,
+                rev: *rev,
+                chunk,
+                cursor,
+                truncated,
+            })
+        }
+        Job::QueryIndex { req, chunks, term } => Some(Notify::QueryDone {
+            req: *req,
+            result: index::query_chunks(chunks, term, index::CANDIDATE_LIMIT),
+        }),
+        // ファイル操作のジョブは `run_entry_job`（`worker_loop` が先に呼ぶ）。
+        Job::CreateEntry { .. }
+        | Job::RenameEntry { .. }
+        | Job::RecycleEntry { .. }
+        | Job::DeletePermanent { .. }
+        | Job::VerifyRemoved { .. }
+        | Job::Shutdown => None,
+    }
+}
+
+/// ツリーのファイル操作のジョブ（単位 #9）。操作の後に `check` を `stat` して `affected` を作る（A-011）。
+/// 他のジョブなら `None`。
+fn run_entry_job(job: &Job, fs: &dyn FsOps, recycle: &dyn Recycle) -> Option<Notify> {
+    match job {
+        Job::CreateEntry { req, path, kind } => {
+            let result = match kind {
+                EntryKind::File => fs.create_file(path),
+                EntryKind::Dir => fs.create_dir(path),
+            };
+            Some(Notify::OpDone {
+                req: *req,
+                result: result.map_err(CoreError::from),
+                affected: Vec::new(),
+            })
+        }
+        Job::RenameEntry {
+            req,
+            from,
+            to,
+            check,
+        } => {
+            let result = fs.rename(from, to).map_err(CoreError::from);
+            Some(Notify::OpDone {
+                req: *req,
+                result,
+                affected: affected(fs, check),
+            })
+        }
+        Job::RecycleEntry { req, path, check } => {
+            let result = recycle.move_to_recycle(path).map_err(CoreError::from);
+            Some(Notify::RecycleDone {
+                req: *req,
+                result,
+                affected: affected(fs, check),
+            })
+        }
+        Job::DeletePermanent { req, path, check } => {
+            let result = fs.delete_permanent(path).map_err(CoreError::from);
+            Some(Notify::OpDone {
+                req: *req,
+                result,
+                affected: affected(fs, check),
+            })
+        }
+        Job::VerifyRemoved { req, check } => Some(Notify::RemovedVerified {
+            req: *req,
+            result: Ok(affected(fs, check)),
+        }),
+        _ => None,
+    }
+}
+
+/// `check` の各パスが今も実在するか。`stat` が失敗したときは「在る」とする（実際に無くなったと確かめられた
+/// タブだけを「無し」にする：A-011）。
+fn affected(fs: &dyn FsOps, check: &[PathBuf]) -> Vec<(PathBuf, bool)> {
+    check
+        .iter()
+        .map(|p| (p.clone(), fs.stat(p).ok().is_none_or(|st| st.exists)))
+        .collect()
+}
+
+/// `Job::ListDir` の本体（R-01・R-04）：塊ごとに除外 → 名前の UTF-8 表現 → 自然順に並べて送る。
+/// 取り消されたら以降の塊を送らない（`list_dir` は最後まで回るが結果は捨てる）。最後の通知を返す。
+#[allow(clippy::too_many_arguments)]
+fn list_dir_job(
+    fs: &dyn FsOps,
+    (req, rev, node): (u64, u64, NodeId),
+    path: &std::path::Path,
+    rel_dir: &str,
+    rules: &ExcludeRules,
+    cancel: &AtomicBool,
+    tx: &Sender<Notify>,
+    waker: &dyn UiWaker,
+) -> Notify {
+    let result = if cancel.load(Ordering::Relaxed) {
+        Ok(())
+    } else {
+        fs.list_dir(path, &mut |entries| {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let mut chunk: Vec<(DirEntry, String)> = entries
+                .into_iter()
+                .filter_map(|e| {
+                    let name = e.name.to_string_lossy().into_owned();
+                    (!rules.is_excluded(rel_dir, &name)).then_some((e, name))
+                })
+                .collect();
+            if chunk.is_empty() {
+                return;
+            }
+            natural::sort_entries(&mut chunk);
+            let _ = tx.send(Notify::DirListed {
+                req,
+                rev,
+                node,
+                chunk,
+                last: false,
+                result: Ok(()),
+            });
+            waker.wake();
+        })
+    };
+    Notify::DirListed {
+        req,
+        rev,
+        node,
+        chunk: Vec::new(),
+        last: true,
+        result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::sync::Mutex;
+    use ulide_core::buffer::Buffer;
+    use ulide_platform::ErrorKind;
+    use ulide_platform::PlatformError;
+    use ulide_platform::fake::{FakeFs, FakeOp, FakeRecycle, FakeWaker};
+    use ulide_platform::fs::{Baseline, FileRead};
+
+    fn p() -> PathBuf {
+        PathBuf::from("C:/t/a.txt")
+    }
+
+    fn setup() -> (Arc<FakeFs>, Arc<FakeWaker>, Workers) {
+        let fs = Arc::new(FakeFs::new());
+        let waker = Arc::new(FakeWaker::default());
+        let w = Workers::new(
+            fs.clone(),
+            Arc::new(FakeRecycle::new(fs.clone())),
+            waker.clone(),
+        );
+        (fs, waker, w)
+    }
+
+    /// 結果が来るまで最大 5 秒待つ。
+    fn wait_one(w: &mut Workers) -> Notify {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(n) = w.try_recv() {
+                return n;
+            }
+            assert!(Instant::now() < end, "timed out waiting for a notify");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn no_thread_before_first_submit_and_lazy_per_lane() {
+        let (fs, _wk, mut w) = setup();
+        assert!(!w.is_started(Lane::Io));
+        assert!(!w.is_started(Lane::Scan));
+        fs.put(p(), b"x".to_vec());
+        w.submit_io(Job::Stat { req: 1, path: p() });
+        assert!(w.is_started(Lane::Io));
+        assert!(!w.is_started(Lane::Scan), "Scan は作らない");
+        let _ = wait_one(&mut w);
+    }
+
+    #[test]
+    fn load_round_trip_wakes_ui() {
+        let (fs, waker, mut w) = setup();
+        fs.put(p(), b"hello\n".to_vec());
+        w.submit_io(Job::Load {
+            req: 7,
+            path: p(),
+            new_file_eol: Eol::Lf,
+        });
+        match wait_one(&mut w) {
+            Notify::Loaded { req, result } => {
+                assert_eq!(req, 7);
+                let l = result.expect("loaded");
+                assert_eq!(l.buffer.len(), 6);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(waker.wake_count() >= 1);
+    }
+
+    #[test]
+    fn load_error_is_returned_not_panicked() {
+        let (_fs, _wk, mut w) = setup();
+        w.submit_io(Job::Load {
+            req: 1,
+            path: p(),
+            new_file_eol: Eol::Lf,
+        });
+        match wait_one(&mut w) {
+            Notify::Loaded { result, .. } => {
+                assert!(matches!(result, Err(CoreError::Platform(_))));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stat_round_trip() {
+        let (fs, _wk, mut w) = setup();
+        fs.put(p(), b"abc".to_vec());
+        w.submit_io(Job::Stat { req: 3, path: p() });
+        match wait_one(&mut w) {
+            Notify::Stat { req, result } => {
+                assert_eq!(req, 3);
+                let st = result.expect("stat");
+                assert!(st.exists && !st.is_dir && st.size == 3);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        w.submit_io(Job::Stat {
+            req: 4,
+            path: PathBuf::from("C:/t/none.txt"),
+        });
+        match wait_one(&mut w) {
+            Notify::Stat { result, .. } => assert!(!result.expect("stat").exists),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn save_round_trip_writes_and_reports_state_id() {
+        let (fs, _wk, mut w) = setup();
+        let buf = Buffer::from_text("abc", Eol::Lf);
+        let job = SaveJob {
+            path: p(),
+            snapshot: buf.snapshot(),
+            state_id: 42,
+            expected: None,
+        };
+        w.submit_io(Job::Save { req: 9, job });
+        match wait_one(&mut w) {
+            Notify::Saved {
+                req,
+                result,
+                state_id,
+            } => {
+                assert_eq!((req, state_id), (9, 42));
+                assert!(matches!(result, Ok(SaveOutcome::Saved(_))));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(fs.get(&p()).as_deref(), Some(&b"abc"[..]));
+    }
+
+    /// `read_file` の入り口で止まり、合図があるまで進まない FsOps（取り消しの決定的なテスト用）。
+    struct Gate {
+        inner: FakeFs,
+        entered: Arc<AtomicBool>,
+        release: Mutex<Receiver<()>>,
+    }
+    impl FsOps for Gate {
+        fn read_file(
+            &self,
+            q: &Path,
+            limit: u64,
+            progress: &dyn Fn(u64, u64),
+        ) -> Result<FileRead, PlatformError> {
+            self.entered.store(true, Ordering::SeqCst);
+            let _ = self.release.lock().unwrap().recv();
+            self.inner.read_file(q, limit, progress)
+        }
+        fn stat(&self, q: &Path) -> Result<FileStat, PlatformError> {
+            self.inner.stat(q)
+        }
+        fn write_atomic(
+            &self,
+            q: &Path,
+            b: &[u8],
+            e: Option<Baseline>,
+        ) -> Result<SaveOutcome, PlatformError> {
+            self.inner.write_atomic(q, b, e)
+        }
+        fn list_dir(
+            &self,
+            q: &Path,
+            c: &mut dyn FnMut(Vec<ulide_platform::fs::DirEntry>),
+        ) -> Result<(), PlatformError> {
+            self.inner.list_dir(q, c)
+        }
+    }
+
+    #[test]
+    fn cancel_during_load_returns_cancelled() {
+        let inner = FakeFs::new();
+        inner.put(p(), b"x".to_vec());
+        let entered = Arc::new(AtomicBool::new(false));
+        let (rel_tx, rel_rx) = mpsc::channel();
+        let gate = Arc::new(Gate {
+            inner,
+            entered: entered.clone(),
+            release: Mutex::new(rel_rx),
+        });
+        let mut w = Workers::new(
+            gate,
+            Arc::new(FakeRecycle::new(Arc::new(FakeFs::new()))),
+            Arc::new(FakeWaker::default()),
+        );
+        w.submit_io(Job::Load {
+            req: 5,
+            path: p(),
+            new_file_eol: Eol::Lf,
+        });
+        while !entered.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        w.cancel(5);
+        rel_tx.send(()).unwrap();
+        match wait_one(&mut w) {
+            Notify::Loaded { req: 5, result } => {
+                assert_eq!(result.err(), Some(CoreError::Cancelled));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(w.cancels.is_empty(), "結果を受け取ったらフラグを外す");
+        w.cancel(999); // 未知の req は無害
+    }
+
+    #[test]
+    fn load_cancelled_before_start_is_cancelled() {
+        let fs = FakeFs::new();
+        fs.put(p(), b"x".to_vec());
+        let flag = AtomicBool::new(true);
+        let (tx, _rx) = mpsc::channel();
+        let n = run_job(
+            &Job::Load {
+                req: 1,
+                path: p(),
+                new_file_eol: Eol::Lf,
+            },
+            &fs,
+            &flag,
+            &tx,
+            &ulide_platform::ui::NoopWaker,
+        );
+        assert!(matches!(
+            n,
+            Some(Notify::Loaded {
+                result: Err(CoreError::Cancelled),
+                ..
+            })
+        ));
+    }
+
+    /// パニックする FsOps。
+    struct Panicky;
+    impl FsOps for Panicky {
+        fn read_file(
+            &self,
+            _: &Path,
+            _: u64,
+            _: &dyn Fn(u64, u64),
+        ) -> Result<FileRead, PlatformError> {
+            panic!("boom (expected in test)");
+        }
+        fn stat(&self, _: &Path) -> Result<FileStat, PlatformError> {
+            panic!("boom (expected in test)");
+        }
+        fn write_atomic(
+            &self,
+            _: &Path,
+            _: &[u8],
+            _: Option<Baseline>,
+        ) -> Result<SaveOutcome, PlatformError> {
+            panic!("boom (expected in test)");
+        }
+        fn list_dir(
+            &self,
+            _: &Path,
+            _: &mut dyn FnMut(Vec<ulide_platform::fs::DirEntry>),
+        ) -> Result<(), PlatformError> {
+            panic!("boom (expected in test)");
+        }
+        fn create_file(&self, _: &Path) -> Result<(), PlatformError> {
+            panic!("boom (expected in test)");
+        }
+        fn create_dir(&self, _: &Path) -> Result<(), PlatformError> {
+            panic!("boom (expected in test)");
+        }
+        fn rename(&self, _: &Path, _: &Path) -> Result<(), PlatformError> {
+            panic!("boom (expected in test)");
+        }
+        fn delete_permanent(&self, _: &Path) -> Result<(), PlatformError> {
+            panic!("boom (expected in test)");
+        }
+    }
+
+    /// パニックする Recycle。
+    struct PanickyRecycle;
+    impl Recycle for PanickyRecycle {
+        fn move_to_recycle(&self, _: &Path) -> Result<RecycleOutcome, PlatformError> {
+            panic!("boom (expected in test)");
+        }
+    }
+
+    #[test]
+    fn panic_becomes_internal_and_worker_survives() {
+        let waker = Arc::new(FakeWaker::default());
+        let mut w = Workers::new(Arc::new(Panicky), Arc::new(PanickyRecycle), waker.clone());
+        w.submit_io(Job::Load {
+            req: 1,
+            path: p(),
+            new_file_eol: Eol::Lf,
+        });
+        match wait_one(&mut w) {
+            Notify::Loaded { req: 1, result } => {
+                assert_eq!(result.err(), Some(CoreError::Internal))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // 同じワーカーが次のジョブも処理できる。
+        w.submit_io(Job::Stat { req: 2, path: p() });
+        match wait_one(&mut w) {
+            Notify::Stat { req: 2, result } => assert_eq!(result.err(), Some(CoreError::Internal)),
+            other => panic!("unexpected {other:?}"),
+        }
+        let buf = Buffer::from_text("a", Eol::Lf);
+        w.submit_io(Job::Save {
+            req: 3,
+            job: SaveJob {
+                path: p(),
+                snapshot: buf.snapshot(),
+                state_id: 8,
+                expected: None,
+            },
+        });
+        match wait_one(&mut w) {
+            Notify::Saved {
+                req: 3,
+                result,
+                state_id: 8,
+            } => assert_eq!(result.err(), Some(CoreError::Internal)),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(waker.wake_count() >= 3);
+    }
+
+    #[test]
+    fn progress_only_for_files_over_1mb_and_in_steps() {
+        let (fs, _wk, mut w) = setup();
+        let big = PathBuf::from("C:/t/big.txt");
+        fs.put(big.clone(), vec![b'a'; 1_500_000]);
+        w.submit_io(Job::Load {
+            req: 1,
+            path: big,
+            new_file_eol: Eol::Lf,
+        });
+        let mut progress = Vec::new();
+        loop {
+            match wait_one(&mut w) {
+                Notify::Progress { req, done, total } => {
+                    assert_eq!((req, total), (1, 1_500_000));
+                    progress.push(done);
+                }
+                Notify::Loaded { result, .. } => {
+                    assert!(result.is_ok());
+                    break;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(progress, vec![1_048_576]);
+        // 小さいファイルでは送らない。
+        fs.put(p(), vec![b'a'; 900_000]);
+        w.submit_io(Job::Load {
+            req: 2,
+            path: p(),
+            new_file_eol: Eol::Lf,
+        });
+        assert!(matches!(wait_one(&mut w), Notify::Loaded { req: 2, .. }));
+        assert!(w.try_recv().is_none());
+    }
+
+    fn find_job(req: u64, tab: u32, text: &str, query: &str, limit: usize) -> (Job, u64) {
+        let snapshot = Buffer::from_text(text, Eol::Lf).snapshot();
+        let revision = snapshot.revision();
+        let job = Job::Find {
+            req,
+            tab,
+            snapshot,
+            query: Query::new(query, true),
+            limit,
+        };
+        (job, revision)
+    }
+
+    #[test]
+    fn find_round_trip_on_scan_lane() {
+        let (_fs, waker, mut w) = setup();
+        let (job, revision) = find_job(11, 3, "ab ab ab", "ab", 2);
+        w.submit(Lane::Scan, job);
+        assert!(w.is_started(Lane::Scan));
+        assert!(
+            !w.is_started(Lane::Io),
+            "Find は Scan だけ（Io は作らない）"
+        );
+        match wait_one(&mut w) {
+            Notify::Found {
+                req,
+                tab,
+                revision: rev,
+                result,
+            } => {
+                assert_eq!((req, tab, rev), (11, 3, revision));
+                let m = result.expect("matches");
+                let got: Vec<_> = m.ranges.iter().map(|r| (r.start, r.end)).collect();
+                assert_eq!(got, vec![(0, 2), (3, 5)]);
+                assert!(m.truncated, "limit 2 を超える一致がある");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(waker.wake_count() >= 1);
+        assert!(w.cancels.is_empty(), "結果を受け取ったらフラグを外す");
+    }
+
+    #[test]
+    fn find_cancel_before_run_returns_none() {
+        let (job, revision) = find_job(5, 1, "abc", "b", 10);
+        let flag = AtomicBool::new(true);
+        let (tx, _rx) = mpsc::channel();
+        let n = run_job(
+            &job,
+            &FakeFs::new(),
+            &flag,
+            &tx,
+            &ulide_platform::ui::NoopWaker,
+        );
+        match n {
+            Some(Notify::Found {
+                req: 5,
+                tab: 1,
+                revision: rev,
+                result: None,
+            }) => assert_eq!(rev, revision),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn find_cancel_via_workers_registers_and_cleans_flag() {
+        let (_fs, _wk, mut w) = setup();
+        let (job, _) = find_job(8, 0, "abc", "b", 10);
+        w.submit(Lane::Scan, job);
+        assert!(w.cancels.contains_key(&8), "Find も取り消し対象");
+        w.cancel(8); // 実行が先でも後でも、結果は Found（Some か None）で 1 件返る
+        assert!(matches!(wait_one(&mut w), Notify::Found { req: 8, .. }));
+        assert!(w.cancels.is_empty());
+    }
+
+    #[test]
+    fn panicked_find_becomes_found_none() {
+        let (job, revision) = find_job(2, 4, "abc", "b", 10);
+        match internal_result(&job) {
+            Some(Notify::Found {
+                req: 2,
+                tab: 4,
+                revision: rev,
+                result: None,
+            }) => assert_eq!(rev, revision),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shutdown_joins_and_drop_is_safe() {
+        let (fs, _wk, mut w) = setup();
+        fs.put(p(), b"x".to_vec());
+        w.submit_io(Job::Stat { req: 1, path: p() });
+        let _ = wait_one(&mut w);
+        let t = Instant::now();
+        w.shutdown();
+        assert!(t.elapsed() < Duration::from_millis(900));
+        assert!(!w.is_started(Lane::Io));
+        w.shutdown(); // 二重呼び出しも安全
+    }
+
+    // ---- 単位 #8（T013・T034）：列挙・名前一覧の区切り・名前一覧の検索 ----
+
+    /// `last: true` まで集める（塊の数、全項目の名前、結果）。
+    fn collect_listing(
+        w: &mut Workers,
+        req: u64,
+    ) -> (usize, Vec<String>, Result<(), PlatformError>) {
+        let mut chunks = 0;
+        let mut names = Vec::new();
+        loop {
+            match wait_one(w) {
+                Notify::DirListed {
+                    req: r,
+                    chunk,
+                    last,
+                    result,
+                    ..
+                } => {
+                    assert_eq!(r, req);
+                    if last {
+                        assert!(chunk.is_empty());
+                        return (chunks, names, result);
+                    }
+                    assert!(result.is_ok());
+                    chunks += 1;
+                    names.extend(chunk.into_iter().map(|(_, n)| n));
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    fn list_job(req: u64, path: &str, rel_dir: &str) -> Job {
+        Job::ListDir {
+            req,
+            rev: 1,
+            node: 0,
+            path: PathBuf::from(path),
+            rel_dir: rel_dir.to_string(),
+            rules: Arc::new(ExcludeRules::default()),
+        }
+    }
+
+    #[test]
+    fn list_dir_empty_folder_sends_only_the_last_notify() {
+        let (fs, _wk, mut w) = setup();
+        fs.put_dir(r"C:\w\empty");
+        w.submit(Lane::Scan, list_job(1, r"C:\w\empty", "empty"));
+        assert!(w.is_started(Lane::Scan) && !w.is_started(Lane::Io));
+        let (chunks, names, result) = collect_listing(&mut w, 1);
+        assert_eq!((chunks, names.len()), (0, 0));
+        assert!(result.is_ok());
+        assert!(w.cancels.is_empty(), "最後の通知でフラグを外す");
+    }
+
+    #[test]
+    fn list_dir_12000_items_come_in_three_sorted_chunks_then_last() {
+        let (fs, _wk, mut w) = setup();
+        for i in 0..12_000 {
+            fs.put(format!(r"C:\w\many\f{i}.txt"), "");
+        }
+        w.submit(Lane::Scan, list_job(2, r"C:\w\many", "many"));
+        let (chunks, names, result) = collect_listing(&mut w, 2);
+        assert_eq!(chunks, 3);
+        assert_eq!(names.len(), 12_000);
+        assert!(result.is_ok());
+        // 各塊は自然順（f2 < f10）
+        let first = &names[..5_000];
+        assert!(first.windows(2).all(|p| natural::cmp(&p[0], &p[1]).is_lt()));
+    }
+
+    #[test]
+    fn list_dir_excludes_dot_git_and_puts_folders_first() {
+        let (fs, _wk, mut w) = setup();
+        fs.put(r"C:\w\.git\HEAD", "x");
+        fs.put(r"C:\w\b10.txt", "");
+        fs.put(r"C:\w\b2.txt", "");
+        fs.put(r"C:\w\src\main.rs", "");
+        w.submit(Lane::Scan, list_job(3, r"C:\w", ""));
+        let (_, names, _) = collect_listing(&mut w, 3);
+        assert_eq!(names, ["src", "b2.txt", "b10.txt"]);
+    }
+
+    #[test]
+    fn list_dir_error_is_the_last_result() {
+        let (fs, _wk, mut w) = setup();
+        fs.deny_dir(r"C:\w\locked");
+        w.submit(Lane::Scan, list_job(4, r"C:\w\locked", "locked"));
+        let (chunks, _, result) = collect_listing(&mut w, 4);
+        assert_eq!(chunks, 0);
+        assert_eq!(
+            result.unwrap_err().kind,
+            ulide_platform::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn list_dir_cancelled_before_start_sends_no_chunk() {
+        let fs = FakeFs::new();
+        fs.put(r"C:\w\a.txt", "");
+        let flag = AtomicBool::new(true);
+        let (tx, rx) = mpsc::channel();
+        let n = run_job(
+            &list_job(5, r"C:\w", ""),
+            &fs,
+            &flag,
+            &tx,
+            &ulide_platform::ui::NoopWaker,
+        );
+        assert!(matches!(n, Some(Notify::DirListed { last: true, .. })));
+        assert!(rx.try_recv().is_err(), "取り消したら塊を送らない");
+        assert_eq!(fs.list_calls(), 0);
+    }
+
+    fn index_ws(fs: &FakeFs) {
+        fs.put(r"C:\w\src\main.rs", "");
+        fs.put(r"C:\w\src\lib.rs", "");
+        fs.put(r"C:\w\docs\MAIN_notes.txt", "");
+        fs.put(r"C:\w\.git\HEAD", "");
+        fs.put(r"C:\w\README.md", "");
+    }
+
+    #[test]
+    fn index_slice_returns_a_chunk_and_completes() {
+        let (fs, _wk, mut w) = setup();
+        index_ws(&fs);
+        w.submit(
+            Lane::Scan,
+            Job::IndexSlice {
+                req: 7,
+                rev: 3,
+                rules: Arc::new(ExcludeRules::default()),
+                cursor: IndexCursor::new(PathBuf::from(r"C:\w")),
+                cap: index::INDEX_CAP,
+            },
+        );
+        match wait_one(&mut w) {
+            Notify::IndexChunk {
+                req: 7,
+                rev: 3,
+                chunk,
+                cursor,
+                truncated,
+            } => {
+                assert_eq!(chunk.len(), 4, "ファイルだけ・.git を除く");
+                assert!(cursor.is_none() && !truncated);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(w.cancels.is_empty());
+    }
+
+    #[test]
+    fn index_slice_cancelled_stops_with_no_cursor() {
+        let fs = FakeFs::new();
+        index_ws(&fs);
+        let flag = AtomicBool::new(true);
+        let (tx, _rx) = mpsc::channel();
+        let n = run_job(
+            &Job::IndexSlice {
+                req: 8,
+                rev: 1,
+                rules: Arc::new(ExcludeRules::default()),
+                cursor: IndexCursor::new(PathBuf::from(r"C:\w")),
+                cap: index::INDEX_CAP,
+            },
+            &fs,
+            &flag,
+            &tx,
+            &ulide_platform::ui::NoopWaker,
+        );
+        match n {
+            Some(Notify::IndexChunk { cursor, .. }) => assert!(cursor.is_none()),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn query_index_matches_the_ui_thread_query() {
+        let (fs, _wk, mut w) = setup();
+        index_ws(&fs);
+        let flag = AtomicBool::new(false);
+        let (chunk, _, _) = index::scan_slice(
+            fs.as_ref(),
+            &ExcludeRules::default(),
+            IndexCursor::new(PathBuf::from(r"C:\w")),
+            index::SLICE_BUDGET,
+            index::INDEX_CAP,
+            &flag,
+        );
+        let mut idx = ulide_core::workspace::NameIndex::new();
+        idx.push(chunk);
+        idx.finish(false);
+        let expected = idx.query("main", index::CANDIDATE_LIMIT);
+        w.submit(
+            Lane::Scan,
+            Job::QueryIndex {
+                req: 9,
+                chunks: idx.chunks().to_vec(),
+                term: "main".into(),
+            },
+        );
+        match wait_one(&mut w) {
+            Notify::QueryDone { req: 9, result } => {
+                assert_eq!(result, expected);
+                assert_eq!(result.total, 2);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    // ---- 単位 #9（T015）：作成・名前変更・ごみ箱・完全削除 ----
+
+    fn setup_ops() -> (Arc<FakeFs>, Arc<FakeRecycle>, Workers) {
+        let fs = Arc::new(FakeFs::new());
+        let recycle = Arc::new(FakeRecycle::new(fs.clone()));
+        let w = Workers::new(fs.clone(), recycle.clone(), Arc::new(FakeWaker::default()));
+        (fs, recycle, w)
+    }
+
+    fn op_result(n: Notify, want_req: u64) -> (Result<(), CoreError>, Vec<(PathBuf, bool)>) {
+        match n {
+            Notify::OpDone {
+                req,
+                result,
+                affected,
+            } => {
+                assert_eq!(req, want_req);
+                (result, affected)
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn platform_kind(r: Result<(), CoreError>) -> ErrorKind {
+        match r {
+            Err(CoreError::Platform(e)) => e.kind,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn create_file_and_dir_report_ok_then_already_exists() {
+        let (fs, _r, mut w) = setup_ops();
+        fs.put_dir(r"C:\w");
+        for (req, kind, path) in [
+            (1, EntryKind::File, r"C:\w\a.txt"),
+            (2, EntryKind::Dir, r"C:\w\sub"),
+        ] {
+            w.submit_io(Job::CreateEntry {
+                req,
+                path: PathBuf::from(path),
+                kind,
+            });
+            let (result, affected) = op_result(wait_one(&mut w), req);
+            assert!(result.is_ok() && affected.is_empty());
+            assert!(fs.exists(Path::new(path)));
+        }
+        assert_eq!(fs.get(Path::new(r"C:\w\a.txt")).as_deref(), Some(&b""[..]));
+        // 既にあれば AlreadyExists（中身は変えない）。
+        w.submit_io(Job::CreateEntry {
+            req: 3,
+            path: PathBuf::from(r"C:\w\a.txt"),
+            kind: EntryKind::File,
+        });
+        let (result, _) = op_result(wait_one(&mut w), 3);
+        assert_eq!(platform_kind(result), ErrorKind::AlreadyExists);
+        // 台本の失敗（PermissionDenied）がそのまま返る。
+        fs.fail_op(
+            r"C:\w\b",
+            FakeOp::CreateDir,
+            Some(ErrorKind::PermissionDenied),
+        );
+        w.submit_io(Job::CreateEntry {
+            req: 4,
+            path: PathBuf::from(r"C:\w\b"),
+            kind: EntryKind::Dir,
+        });
+        let (result, _) = op_result(wait_one(&mut w), 4);
+        assert_eq!(platform_kind(result), ErrorKind::PermissionDenied);
+        assert!(!fs.exists(Path::new(r"C:\w\b")));
+    }
+
+    #[test]
+    fn rename_reports_result_and_whether_tab_paths_still_exist() {
+        let (fs, _r, mut w) = setup_ops();
+        fs.put(r"C:\w\old\x.txt", "x");
+        let check = vec![
+            PathBuf::from(r"C:\w\old\x.txt"),
+            PathBuf::from(r"C:\w\old\gone.txt"),
+        ];
+        w.submit_io(Job::RenameEntry {
+            req: 1,
+            from: PathBuf::from(r"C:\w\old"),
+            to: PathBuf::from(r"C:\w\new"),
+            check,
+        });
+        let (result, affected) = op_result(wait_one(&mut w), 1);
+        assert!(result.is_ok());
+        // 古いパスはどちらも無い。
+        assert_eq!(
+            affected,
+            vec![
+                (PathBuf::from(r"C:\w\old\x.txt"), false),
+                (PathBuf::from(r"C:\w\old\gone.txt"), false)
+            ]
+        );
+        assert!(fs.exists(Path::new(r"C:\w\new\x.txt")));
+
+        // 失敗（共有違反）のとき、古いパスのタブは実在のまま。
+        fs.lock(Path::new(r"C:\w\new\x.txt"));
+        w.submit_io(Job::RenameEntry {
+            req: 2,
+            from: PathBuf::from(r"C:\w\new"),
+            to: PathBuf::from(r"C:\w\again"),
+            check: vec![PathBuf::from(r"C:\w\new\x.txt")],
+        });
+        let (result, affected) = op_result(wait_one(&mut w), 2);
+        assert_eq!(platform_kind(result), ErrorKind::Locked);
+        assert_eq!(affected, vec![(PathBuf::from(r"C:\w\new\x.txt"), true)]);
+    }
+
+    #[test]
+    fn delete_permanent_reports_only_the_really_missing_tabs() {
+        let (fs, _r, mut w) = setup_ops();
+        fs.put(r"C:\w\d\a.txt", "a");
+        fs.put(r"C:\w\d\b.txt", "b");
+        fs.put(r"C:\w\keep.txt", "k");
+        let check = vec![
+            PathBuf::from(r"C:\w\d\a.txt"),
+            PathBuf::from(r"C:\w\keep.txt"),
+        ];
+        w.submit_io(Job::DeletePermanent {
+            req: 1,
+            path: PathBuf::from(r"C:\w\d"),
+            check,
+        });
+        let (result, affected) = op_result(wait_one(&mut w), 1);
+        assert!(result.is_ok());
+        assert_eq!(
+            affected,
+            vec![
+                (PathBuf::from(r"C:\w\d\a.txt"), false),
+                (PathBuf::from(r"C:\w\keep.txt"), true)
+            ]
+        );
+
+        // 読み取り専用で止まる：配下は残り、実在のまま。
+        fs.put(r"C:\w\ro\f.txt", "f");
+        fs.set_readonly(Path::new(r"C:\w\ro\f.txt"), true);
+        w.submit_io(Job::DeletePermanent {
+            req: 2,
+            path: PathBuf::from(r"C:\w\ro"),
+            check: vec![PathBuf::from(r"C:\w\ro\f.txt")],
+        });
+        let (result, affected) = op_result(wait_one(&mut w), 2);
+        assert_eq!(platform_kind(result), ErrorKind::PermissionDenied);
+        assert_eq!(affected, vec![(PathBuf::from(r"C:\w\ro\f.txt"), true)]);
+        assert_eq!(fs.op_count(FakeOp::DeletePermanent), 2);
+    }
+
+    #[test]
+    fn recycle_entry_reports_outcome_and_affected() {
+        let (fs, recycle, mut w) = setup_ops();
+        fs.put(r"C:\w\a.txt", "a");
+        fs.put(r"C:\w\b.txt", "b");
+        let job = |req: u64, p: &str| Job::RecycleEntry {
+            req,
+            path: PathBuf::from(p),
+            check: vec![PathBuf::from(p)],
+        };
+        w.submit_io(job(1, r"C:\w\a.txt"));
+        match wait_one(&mut w) {
+            Notify::RecycleDone {
+                req: 1,
+                result,
+                affected,
+            } => {
+                assert_eq!(result.ok(), Some(RecycleOutcome::Recycled));
+                assert_eq!(affected, vec![(PathBuf::from(r"C:\w\a.txt"), false)]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // CannotRecycle：何も消えず、実在のまま。
+        recycle.script(r"C:\w\b.txt", Ok(RecycleOutcome::CannotRecycle));
+        w.submit_io(job(2, r"C:\w\b.txt"));
+        match wait_one(&mut w) {
+            Notify::RecycleDone {
+                req: 2,
+                result,
+                affected,
+            } => {
+                assert_eq!(result.ok(), Some(RecycleOutcome::CannotRecycle));
+                assert_eq!(affected, vec![(PathBuf::from(r"C:\w\b.txt"), true)]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // エラー（Locked）はそのまま返る。
+        recycle.script(r"C:\w\b.txt", Err(ErrorKind::Locked));
+        w.submit_io(job(3, r"C:\w\b.txt"));
+        match wait_one(&mut w) {
+            Notify::RecycleDone {
+                req: 3,
+                result: Err(CoreError::Platform(e)),
+                affected,
+            } => {
+                assert_eq!(e.kind, ErrorKind::Locked);
+                assert_eq!(affected, vec![(PathBuf::from(r"C:\w\b.txt"), true)]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(recycle.calls().len(), 3);
+        assert_eq!(recycle.recycled(), vec![PathBuf::from(r"C:\w\a.txt")]);
+    }
+
+    #[test]
+    fn io_lane_keeps_load_then_rename_order() {
+        let (fs, _r, mut w) = setup_ops();
+        fs.put(r"C:\w\a.txt", "hello");
+        w.submit_io(Job::Load {
+            req: 1,
+            path: PathBuf::from(r"C:\w\a.txt"),
+            new_file_eol: Eol::Lf,
+        });
+        w.submit_io(Job::RenameEntry {
+            req: 2,
+            from: PathBuf::from(r"C:\w\a.txt"),
+            to: PathBuf::from(r"C:\w\b.txt"),
+            check: Vec::new(),
+        });
+        w.submit_io(Job::Stat {
+            req: 3,
+            path: PathBuf::from(r"C:\w\b.txt"),
+        });
+        match wait_one(&mut w) {
+            Notify::Loaded { req: 1, result } => assert!(result.is_ok(), "改名の前に読み込めた"),
+            other => panic!("unexpected {other:?}"),
+        }
+        let (result, _) = op_result(wait_one(&mut w), 2);
+        assert!(result.is_ok());
+        match wait_one(&mut w) {
+            Notify::Stat { req: 3, result } => assert!(result.unwrap().exists),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(!w.is_started(Lane::Scan), "Scan のスレッドは作らない");
+    }
+
+    #[test]
+    fn panic_in_entry_jobs_becomes_internal_and_worker_survives() {
+        let mut w = Workers::new(
+            Arc::new(Panicky),
+            Arc::new(PanickyRecycle),
+            Arc::new(FakeWaker::default()),
+        );
+        let jobs = [
+            Job::CreateEntry {
+                req: 1,
+                path: p(),
+                kind: EntryKind::File,
+            },
+            Job::CreateEntry {
+                req: 2,
+                path: p(),
+                kind: EntryKind::Dir,
+            },
+            Job::RenameEntry {
+                req: 3,
+                from: p(),
+                to: p(),
+                check: vec![p()],
+            },
+            Job::DeletePermanent {
+                req: 4,
+                path: p(),
+                check: Vec::new(),
+            },
+        ];
+        for job in jobs {
+            w.submit_io(job);
+        }
+        for want in 1..=4 {
+            let (result, affected) = op_result(wait_one(&mut w), want);
+            assert_eq!(result.err(), Some(CoreError::Internal));
+            assert!(affected.is_empty());
+        }
+        w.submit_io(Job::RecycleEntry {
+            req: 5,
+            path: p(),
+            check: Vec::new(),
+        });
+        match wait_one(&mut w) {
+            Notify::RecycleDone { req: 5, result, .. } => {
+                assert_eq!(result.err(), Some(CoreError::Internal));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}

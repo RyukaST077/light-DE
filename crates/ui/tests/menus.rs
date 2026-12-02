@@ -1,0 +1,430 @@
+//! メニュー定義（T034）：contracts/keymap.md §3 と 00_Screen_Common §3.7。
+
+use ulide_platform::ui::{PopupEntry, PopupMenu};
+use ulide_ui::command::{Command, CommandContext};
+use ulide_ui::keymap::{BINDINGS, MENUS, MenuItem, shortcut_text};
+use ulide_ui::messages;
+
+/// 項目の並びを「ラベル」または区切り線（None）で表す。
+fn labels(menu: usize) -> Vec<Option<&'static str>> {
+    MENUS[menu]
+        .items
+        .iter()
+        .map(|i| match i {
+            MenuItem::Item { label, .. } => Some(*label),
+            MenuItem::Separator => None,
+        })
+        .collect()
+}
+
+fn sep_positions(menu: usize) -> Vec<usize> {
+    MENUS[menu]
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| matches!(i, MenuItem::Separator))
+        .map(|(n, _)| n)
+        .collect()
+}
+
+#[test]
+fn five_menus_with_titles_and_access_keys() {
+    assert_eq!(MENUS.len(), 5);
+    let want = [
+        ("ファイル", 'F'),
+        ("編集", 'E'),
+        ("ワークスペース", 'W'),
+        ("表示", 'V'),
+        ("ターミナル", 'T'),
+    ];
+    for (m, (title, access)) in MENUS.iter().zip(want) {
+        assert_eq!(m.title, title);
+        assert_eq!(m.access, access);
+    }
+    // メニューバーの表示文言と一致する。
+    for (i, m) in MENUS.iter().enumerate() {
+        assert_eq!(
+            messages::MENU_BAR_LABELS[i],
+            format!("{}({})", m.title, m.access)
+        );
+    }
+}
+
+#[test]
+fn item_counts_and_separator_positions() {
+    // 項目数（区切り線を含む）と区切り線の位置（0 始まり）。
+    let want: [(usize, &[usize]); 5] = [
+        (12, &[4, 8, 10]),
+        (10, &[2, 7]),
+        (4, &[]),
+        (8, &[2, 5]),
+        (5, &[2]),
+    ];
+    for (i, (n, seps)) in want.iter().enumerate() {
+        assert_eq!(MENUS[i].items.len(), *n, "{}", MENUS[i].title);
+        assert_eq!(sep_positions(i), *seps, "{}", MENUS[i].title);
+    }
+}
+
+#[test]
+fn item_labels_match_design() {
+    let l = |v: &[&'static str]| v.iter().map(|s| Some(*s)).collect::<Vec<_>>();
+    // ファイル
+    let f = labels(0);
+    assert_eq!(
+        f.iter().flatten().copied().collect::<Vec<_>>(),
+        [
+            "新規作成(N)",
+            "ファイルを開く(O)…",
+            "フォルダを開く(F)…",
+            "ファイル名で開く(P)…",
+            "保存(S)",
+            "名前を付けて保存(A)…",
+            "タブを閉じる(C)",
+            "設定(T)…",
+            "終了(X)"
+        ]
+    );
+    assert_eq!(
+        labels(2),
+        l(&[
+            "新しいファイル(N)…",
+            "新しいフォルダ(D)…",
+            "名前の変更(R)",
+            "削除(L)"
+        ])
+    );
+    assert_eq!(
+        labels(3),
+        [
+            Some("ファイルツリー(T)"),
+            Some("ターミナル(M)"),
+            None,
+            Some("次のタブ(N)"),
+            Some("前のタブ(P)"),
+            None,
+            Some("次の領域へ(F)"),
+            Some("前の領域へ(B)")
+        ]
+    );
+    assert_eq!(
+        labels(4),
+        [
+            Some("ターミナルを開く(O)"),
+            Some("ターミナルを閉じる(C)"),
+            None,
+            Some("コピー(Y)"),
+            Some("貼り付け(P)")
+        ]
+    );
+    // 編集
+    assert_eq!(
+        labels(1).iter().flatten().count(),
+        8,
+        "編集メニューのコマンド数"
+    );
+}
+
+#[test]
+fn access_key_is_in_label_and_unique_per_menu() {
+    for m in &MENUS {
+        let mut seen = Vec::new();
+        for it in m.items {
+            if let MenuItem::Item { label, access, .. } = it {
+                assert!(
+                    label.contains(&format!("({access})")),
+                    "{label} にアクセスキー ({access}) が無い"
+                );
+                assert!(!seen.contains(access), "{}: {access} が重複", m.title);
+                seen.push(*access);
+            }
+        }
+    }
+}
+
+/// メニュー項目のショートカット表示がキー対応表と一致する。
+/// （「ターミナルを開く」だけは専用の束縛が無く、表示は ViewToggleTerminal の Ctrl+@。）
+#[test]
+fn shortcuts_match_bindings() {
+    for m in &MENUS {
+        for it in m.items {
+            let MenuItem::Item { cmd, shortcut, .. } = it else {
+                continue;
+            };
+            let key_cmd = if *cmd == Command::TerminalOpen {
+                Command::ViewToggleTerminal
+            } else {
+                *cmd
+            };
+            let from_bindings = shortcut_text(key_cmd);
+            assert_eq!(
+                shortcut.map(str::to_owned),
+                from_bindings,
+                "{} / {}",
+                m.title,
+                cmd.name()
+            );
+        }
+    }
+    // 表記の確認。
+    assert_eq!(
+        shortcut_text(Command::ViewToggleTerminal).as_deref(),
+        Some("Ctrl+@")
+    );
+    assert_eq!(
+        shortcut_text(Command::FileOpenFolder).as_deref(),
+        Some("Ctrl+Shift+O")
+    );
+    assert_eq!(
+        shortcut_text(Command::TreeNewFolder).as_deref(),
+        Some("Ctrl+Alt+Shift+N")
+    );
+    assert_eq!(shortcut_text(Command::AppExit).as_deref(), Some("Alt+F4"));
+    assert_eq!(
+        shortcut_text(Command::ViewFocusPrev).as_deref(),
+        Some("Shift+F6")
+    );
+    assert_eq!(shortcut_text(Command::TabNext).as_deref(), Some("Ctrl+Tab"));
+    assert_eq!(
+        shortcut_text(Command::TreeDelete).as_deref(),
+        Some("Delete")
+    );
+    assert_eq!(shortcut_text(Command::EditRedo).as_deref(), Some("Ctrl+Y"));
+    assert_eq!(shortcut_text(Command::AppSettings), None);
+    assert_eq!(shortcut_text(Command::TerminalClose), None);
+    assert!(!BINDINGS.is_empty());
+}
+
+#[test]
+fn only_twenty_items_enabled_in_this_unit() {
+    let cx = CommandContext::for_this_unit();
+    let mut enabled = Vec::new();
+    for m in &MENUS {
+        for it in m.items {
+            if let MenuItem::Item { cmd, .. } = it
+                && cmd.is_enabled(&cx)
+            {
+                enabled.push(*cmd);
+            }
+        }
+    }
+    assert_eq!(
+        enabled,
+        [
+            // 単位 #3：［ファイル］の新規作成・開く・保存・名前を付けて保存
+            Command::FileNew,
+            Command::FileOpen,
+            // 単位 #8：［フォルダを開く］［ファイル名で開く］（ワークスペースが無くても有効：FR-022）
+            Command::FileOpenFolder,
+            Command::FileQuickOpen,
+            Command::FileSave,
+            Command::FileSaveAs,
+            // 単位 #4：［タブを閉じる］（タブ 1 個以上）。［次のタブ］［前のタブ］はタブ 2 個以上なのでここでは無効
+            Command::TabClose,
+            Command::AppExit,
+            // 単位 #2（FR-018）：［編集］の元に戻す・やり直し・すべて選択
+            Command::EditUndo,
+            Command::EditRedo,
+            // 単位 #5：切り取り・コピー・貼り付け
+            Command::EditCut,
+            Command::EditCopy,
+            Command::EditPaste,
+            Command::EditSelectAll,
+            // 単位 #7：検索・置換
+            Command::EditFind,
+            Command::EditReplace,
+            Command::ViewToggleTree,
+            Command::ViewToggleTerminal,
+            Command::ViewFocusNext,
+            Command::ViewFocusPrev,
+        ]
+    );
+}
+
+#[test]
+fn next_prev_tab_items_enabled_with_two_tabs() {
+    // 単位 #4：［次のタブ］［前のタブ］はタブ 2 個以上で有効
+    let cx = CommandContext {
+        tab_count: 2,
+        ..CommandContext::for_this_unit()
+    };
+    let mut enabled = Vec::new();
+    for m in &MENUS {
+        for it in m.items {
+            if let MenuItem::Item { cmd, .. } = it
+                && cmd.is_enabled(&cx)
+                && matches!(cmd, Command::TabNext | Command::TabPrev)
+            {
+                enabled.push(*cmd);
+            }
+        }
+    }
+    assert_eq!(enabled, [Command::TabNext, Command::TabPrev]);
+}
+
+// ---- PopupMenu への変換（Shell::open_menu_at） ----
+
+fn popup(index: usize) -> PopupMenu {
+    use ulide_platform::fake::RecordingRenderer;
+    use ulide_platform::ui::{RectDip, SizeDip};
+    use ulide_ui::Shell;
+    use ulide_ui::theme::LIGHT;
+    let mut s = Shell::new(&LIGHT);
+    s.set_client_size(SizeDip {
+        w: 1200.0,
+        h: 800.0,
+    });
+    let mut rr = RecordingRenderer::new();
+    s.paint(
+        &mut rr,
+        RectDip {
+            x: 0.0,
+            y: 0.0,
+            w: 1200.0,
+            h: 800.0,
+        },
+    );
+    let m = s
+        .open_menu_at(index, &CommandContext::for_this_unit())
+        .expect("メニューが開く");
+    // 見出しの左下に置く。
+    assert_eq!(m.anchor.x, s.menu_title_ranges()[index].0);
+    assert_eq!(m.anchor.y, 26.0);
+    m
+}
+
+#[test]
+fn popup_conversion_ids_are_one_based_serials_of_command_items() {
+    for (i, menu) in MENUS.iter().enumerate() {
+        let p = popup(i);
+        assert_eq!(p.items.len(), menu.items.len());
+        let mut next = 1;
+        for (entry, def) in p.items.iter().zip(menu.items) {
+            match (entry, def) {
+                (PopupEntry::Separator, MenuItem::Separator) => {}
+                (
+                    PopupEntry::Item {
+                        id,
+                        label,
+                        access,
+                        shortcut,
+                        enabled,
+                    },
+                    MenuItem::Item {
+                        label: dl,
+                        access: da,
+                        shortcut: ds,
+                        cmd,
+                    },
+                ) => {
+                    assert_eq!(*id, next);
+                    next += 1;
+                    assert_eq!(label, dl);
+                    assert_eq!(*access, Some(*da));
+                    assert_eq!(shortcut.as_deref(), *ds);
+                    assert_eq!(*enabled, cmd.is_enabled(&CommandContext::for_this_unit()));
+                }
+                other => panic!("対応しない項目: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn popup_enabled_set_for_this_unit() {
+    let mut enabled = Vec::new();
+    for i in 0..5 {
+        for e in popup(i).items {
+            if let PopupEntry::Item {
+                label,
+                enabled: true,
+                ..
+            } = e
+            {
+                enabled.push(label);
+            }
+        }
+    }
+    assert_eq!(
+        enabled,
+        [
+            "新規作成(N)",
+            "ファイルを開く(O)…",
+            "フォルダを開く(F)…",
+            "ファイル名で開く(P)…",
+            "保存(S)",
+            "名前を付けて保存(A)…",
+            "タブを閉じる(C)",
+            "終了(X)",
+            "元に戻す(U)",
+            "やり直し(R)",
+            "切り取り(T)",
+            "コピー(C)",
+            "貼り付け(P)",
+            "すべて選択(A)",
+            "検索(F)",
+            "置換(H)",
+            "ファイルツリー(T)",
+            "ターミナル(M)",
+            "次の領域へ(F)",
+            "前の領域へ(B)"
+        ]
+    );
+}
+
+/// ［ワークスペース］の 4 項目のコマンドと有効・無効。
+fn workspace_menu_enabled(cx: &CommandContext) -> Vec<(Command, bool)> {
+    let ws = MENUS
+        .iter()
+        .find(|m| m.access == 'W')
+        .expect("ワークスペースのメニュー");
+    ws.items
+        .iter()
+        .filter_map(|it| match it {
+            MenuItem::Item { cmd, .. } => Some((*cmd, cmd.is_enabled(cx))),
+            MenuItem::Separator => None,
+        })
+        .collect()
+}
+
+#[test]
+fn cm05_workspace_menu_items_follow_cm01_to_cm04() {
+    // 単位 #9（contracts/ui-app-fileops.md CM05）：［ワークスペース］の 4 項目の有効・無効は CM01〜CM04 と同じ。
+    use Command::{TreeDelete, TreeNewFile, TreeNewFolder, TreeRename};
+    use ulide_ui::TreeSel;
+    let item = CommandContext {
+        workspace_open: true,
+        tree_selection: TreeSel::Item,
+        ..CommandContext::for_this_unit()
+    };
+    let cases = [
+        // CM01：項目を選択
+        (item, [true, true, true, true]),
+        // CM02：ルートを選択
+        (
+            CommandContext {
+                tree_selection: TreeSel::Root,
+                ..item
+            },
+            [true, true, false, false],
+        ),
+        // CM03：操作中（A-001）
+        (
+            CommandContext {
+                tree_busy: true,
+                ..item
+            },
+            [false; 4],
+        ),
+        // CM04：ワークスペースなし
+        (CommandContext::for_this_unit(), [false; 4]),
+    ];
+    for (cx, want) in cases {
+        let got = workspace_menu_enabled(&cx);
+        let cmds: Vec<Command> = got.iter().map(|(c, _)| *c).collect();
+        assert_eq!(cmds, [TreeNewFile, TreeNewFolder, TreeRename, TreeDelete]);
+        let en: Vec<bool> = got.iter().map(|(_, e)| *e).collect();
+        assert_eq!(en, want, "{cx:?}");
+    }
+    assert!(Command::FileOpenFolder.is_enabled(&item) && Command::FileQuickOpen.is_enabled(&item));
+}

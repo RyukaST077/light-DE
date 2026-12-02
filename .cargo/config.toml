@@ -1,0 +1,3 @@
+# ADR-015: VC++ ランタイムを静的リンクし、再頒布を不要にする
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

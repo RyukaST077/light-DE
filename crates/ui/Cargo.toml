@@ -1,0 +1,12 @@
+[package]
+name = "ulide-ui"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ulide-core = { workspace = true }
+ulide-platform = { workspace = true }
+
+[dev-dependencies]
+ulide-platform = { workspace = true, features = ["fake"] }

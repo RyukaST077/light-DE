@@ -1,0 +1,19 @@
+[package]
+name = "ulide-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "ulide"
+path = "src/main.rs"
+
+[dependencies]
+ulide-core = { workspace = true }
+ulide-ui = { workspace = true }
+ulide-platform = { workspace = true }
+ulide-platform-win32 = { workspace = true }
+
+[dev-dependencies]
+ulide-platform = { workspace = true, features = ["fake"] }

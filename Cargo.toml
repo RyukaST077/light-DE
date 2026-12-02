@@ -1,0 +1,27 @@
+[workspace]
+members = ["crates/*"]
+exclude = ["prototype"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[workspace.dependencies]
+windows = { version = "0.61", default-features = false }
+windows-core = "0.61"
+ropey = { version = "1.6.1", default-features = false, features = ["simd"] }
+unicode-segmentation = "1.12"
+ulide-core = { path = "crates/core" }
+ulide-platform = { path = "crates/platform" }
+ulide-platform-win32 = { path = "crates/platform-win32" }
+ulide-ui = { path = "crates/ui" }
+
+# ADR-015：prototype/phase0/Cargo.toml と同一（CRT 静的リンクは .cargo/config.toml）
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "unwind"

@@ -8,8 +8,12 @@ description = "Phase 0 計測用プロトタイプ：Win32 + Direct2D/DirectWrit
 # 将来の製品ワークスペースに取り込まれないよう、独立したワークスペースにする
 [workspace]
 
-# #[implement]（COM インターフェースの自前実装）のマクロ展開が windows_core を名指しで参照する
 [dependencies]
+# 第 5 回：ファイル読み込み（M-009：UTF-8 検証後の NUL 検査と改行の集計）、rope（ADR-006）、VT の解釈（ADR-008）
+memchr = "2.8.3"
+ropey = "1.6.1"
+vte = "0.15.0"
+# #[implement]（COM インターフェースの自前実装）のマクロ展開が windows_core を名指しで参照する
 windows-core = "0.61"
 
 [dependencies.windows]
@@ -27,6 +31,11 @@ features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_UI_Input_Ime",
+    # 以下 4 つは第 5 回のターミナル（ConPTY ＋ Job Object：ADR-008）用
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
     "Win32_System_LibraryLoader",
     "Win32_System_Performance",
     "Win32_System_ProcessStatus",

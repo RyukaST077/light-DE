@@ -20,8 +20,18 @@
 //!   --ime                            IMM32 で日本語 IME の入力を受け付ける（dwrite-gdi のみ。M-023 の試作）。
 //!                                    変換中の文字列をキャレット行にインライン描画し、確定した文字列を挿入する。
 //!                                    --input-log があれば、IME のイベントと描画完了の時刻も書く
+//!   --open <path>                    最初の表示の後にファイルを開く（dwrite-gdi のみ。第 5 回、NFR-007）。
+//!                                    ワーカーで読み込み・検証・rope 構築をして、先頭の 1 画面を描く
+//!   --open-report <path>             開く操作の各段階の時刻（開始からの ms）を JSON で書き出す
+//!   --exit-after-open                開いたファイルを描き終えたら終了する
+//!   --term <shell>                   ConPTY でシェル（例 cmd.exe）を起動して画面に出す（dwrite-gdi のみ。第 5 回、NFR-008）
+//!   --term-on-message                ターミナルを最初の表示の直後ではなく、WM_APP+4 を受けてから起動する（測定スクリプト用）
+//!   --term-report <path>             ターミナルの起動の時刻と画面の内容を JSON で書き出す（出力を描くたびに更新）
 
 #![windows_subsystem = "windows"]
+
+mod open;
+mod term;
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -151,6 +161,14 @@ struct Opts {
     input_log: Option<String>,
     /// IMM32 で IME の入力を受け付ける
     ime: bool,
+    /// 最初の表示の後に開くファイル
+    open: Option<String>,
+    open_report: Option<String>,
+    exit_after_open: bool,
+    /// ターミナルで起動するシェル
+    term: Option<String>,
+    term_on_message: bool,
+    term_report: Option<String>,
 }
 
 fn parse_args() -> Option<Opts> {
@@ -167,6 +185,12 @@ fn parse_args() -> Option<Opts> {
         decor: false,
         input_log: None,
         ime: false,
+        open: None,
+        open_report: None,
+        exit_after_open: false,
+        term: None,
+        term_on_message: false,
+        term_report: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -204,10 +228,17 @@ fn parse_args() -> Option<Opts> {
             "--decor" => opts.decor = true,
             "--input-log" => opts.input_log = Some(args.next()?),
             "--ime" => opts.ime = true,
+            "--open" => opts.open = Some(args.next()?),
+            "--open-report" => opts.open_report = Some(args.next()?),
+            "--exit-after-open" => opts.exit_after_open = true,
+            "--term" => opts.term = Some(args.next()?),
+            "--term-on-message" => opts.term_on_message = true,
+            "--term-report" => opts.term_report = Some(args.next()?),
             _ => return None,
         }
     }
-    if opts.ime && opts.render != Render::DwGdi {
+    let dw_only = opts.ime || opts.open.is_some() || opts.term.is_some();
+    if dw_only && opts.render != Render::DwGdi {
         return None;
     }
     Some(opts)
@@ -435,6 +466,34 @@ struct App {
     painted: bool,
     error: Option<String>,
     ime: Ime,
+    open: OpenState,
+    term: TermState,
+}
+
+/// --open（第 5 回）。時刻はすべて QPC
+#[derive(Default)]
+struct OpenState {
+    /// 開く操作を始めた時刻
+    t0: i64,
+    /// UI スレッドが読み込み結果を受け取った時刻
+    received: i64,
+    /// 開いたファイルを描き終えた（編集可能になった）時刻
+    editable: i64,
+    awaiting_paint: bool,
+    loaded: Option<open::Loaded>,
+    error: Option<String>,
+}
+
+/// --term（第 5 回）。時刻はすべて QPC
+#[derive(Default)]
+struct TermState {
+    t0: i64,
+    spawned: i64,
+    /// 最初の出力を描き終えた時刻
+    first_paint: i64,
+    awaiting_paint: bool,
+    term: Option<term::Terminal>,
+    error: Option<String>,
 }
 
 /// IME の状態（M-023 の ImeState の試作）
@@ -1387,6 +1446,12 @@ fn on_paint(hwnd: HWND) {
         if let Err(e) = r {
             app.error.get_or_insert_with(|| format!("paint: {e}"));
         }
+        if finish_open_paint(app) {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+        finish_term_paint(app);
         if !app.painted {
             app.painted = true;
             app.marks.first_present = now_100ns();
@@ -1404,10 +1469,20 @@ fn on_paint(hwnd: HWND) {
             app.marks.activated = t_activated;
             app.activated = activated;
             write_report(app, hwnd);
-            app.opts.exit_after_paint || app.error.is_some()
+            let after = (app.opts.open.is_some(), app.opts.term.is_some() && !app.opts.term_on_message);
+            (app.opts.exit_after_paint || app.error.is_some(), after)
         });
-        if close == Some(true) {
+        let Some((close, (open, term))) = close else { return };
+        if close {
             let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            return;
+        }
+        // 第 5 回：S1（空の起動状態）になってから、ファイルを開く・ターミナルを起動する
+        if open {
+            let _ = PostMessageW(Some(hwnd), WM_APP_OPEN, WPARAM(0), LPARAM(0));
+        }
+        if term {
+            let _ = PostMessageW(Some(hwnd), WM_APP_TERM_START, WPARAM(0), LPARAM(0));
         }
     }
 }
@@ -1469,6 +1544,259 @@ fn write_report(app: &App, hwnd: HWND) {
     if std::fs::write(&tmp, json).is_ok() {
         let _ = std::fs::rename(&tmp, path);
     }
+}
+
+// ---------------------------------------------------------------------------
+// 第 5 回：大きいファイルを開く（--open、NFR-007）とターミナル（--term、NFR-008）
+
+const WM_APP_OPEN: u32 = WM_APP + 2;
+const WM_APP_LOADED: u32 = WM_APP + 3;
+/// 測定スクリプトが PostMessage で送る（--term-on-message）
+const WM_APP_TERM_START: u32 = WM_APP + 4;
+const WM_APP_TERM: u32 = WM_APP + 5;
+
+fn qpc_freq() -> i64 {
+    let mut f = 0i64;
+    unsafe {
+        let _ = QueryPerformanceFrequency(&mut f);
+    }
+    f
+}
+
+/// QPC の区間を ms で（終わりが 0 なら -1）
+fn qpc_ms(t0: i64, t1: i64, freq: i64) -> f64 {
+    if t1 == 0 { -1.0 } else { (t1 - t0) as f64 * 1000.0 / freq as f64 }
+}
+
+fn write_atomic(path: &str, json: String) {
+    let tmp = format!("{path}.tmp");
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+fn json_opt(s: &Option<String>) -> String {
+    s.as_deref().map_or("null".to_string(), |e| json_str(&wide(e)))
+}
+
+/// クライアント領域に入る行数（余裕を 1 行足す）
+fn visible_rows(app: &App, hwnd: HWND) -> usize {
+    let scale = dw_dpi(app, hwnd) as f32 / 96.0;
+    let (_, h) = client_size(hwnd);
+    ((h as f32 / scale - MARGIN_DIP) / LINE_DIP).ceil().max(1.0) as usize + 1
+}
+
+/// 全体を描き直す
+fn invalidate_all(app: &mut App, hwnd: HWND) {
+    if let Some(d) = app.dwgdi.as_mut() {
+        d.dirty = true;
+    }
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+fn start_open(hwnd: HWND) {
+    let Some(Some(path)) = with_app(|app| {
+        app.open.t0 = qpc();
+        app.opts.open.clone()
+    }) else {
+        return;
+    };
+    let h = hwnd.0 as isize;
+    // ファイル読み込みのワーカー（M-003）。UI スレッドはメッセージ処理を続ける（NFR-009）
+    let spawned = std::thread::Builder::new()
+        .name("file-loader".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let r = Box::new(open::load(&path));
+            unsafe {
+                let hwnd = HWND(h as *mut c_void);
+                let _ = PostMessageW(Some(hwnd), WM_APP_LOADED, WPARAM(0), LPARAM(Box::into_raw(r) as isize));
+            }
+        });
+    if let Err(e) = spawned {
+        on_loaded(hwnd, Err(format!("spawn: {e}")));
+    }
+}
+
+fn on_loaded(hwnd: HWND, r: std::result::Result<open::Loaded, String>) {
+    with_app(|app| {
+        app.open.received = qpc();
+        match r {
+            Ok(l) => {
+                // 先頭の 1 画面分だけ表示用の行を作る（rope 全体は変換しない）
+                let n = visible_rows(app, hwnd).min(l.rope.len_lines());
+                app.lines = (0..n)
+                    .map(|i| {
+                        let mut s = format!("{:>7}  ", i + 1);
+                        s.extend(l.rope.line(i).chars().filter(|&c| c != '\n' && c != '\r'));
+                        wide(&s)
+                    })
+                    .collect();
+                app.open.loaded = Some(l);
+            }
+            Err(e) => app.open.error = Some(e),
+        }
+        app.open.awaiting_paint = true;
+        invalidate_all(app, hwnd);
+    });
+}
+
+/// 開いたファイルを描き終えたら時刻を取り、レポートを書く。終了すべきなら true
+fn finish_open_paint(app: &mut App) -> bool {
+    if !app.open.awaiting_paint {
+        return false;
+    }
+    unsafe {
+        let _ = GdiFlush();
+    }
+    app.open.editable = qpc();
+    app.open.awaiting_paint = false;
+    if let Some(path) = &app.opts.open_report {
+        let o = &app.open;
+        let f = qpc_freq();
+        let ms = |t| qpc_ms(o.t0, t, f);
+        let (stats, stages) = match &o.loaded {
+            Some(l) => (
+                format!(
+                    "\"bytes\":{},\"lines\":{},\"lf\":{},\"crlf\":{},\"bom\":{},\"rope_capacity\":{},",
+                    l.bytes,
+                    l.rope.len_lines(),
+                    l.lf,
+                    l.crlf,
+                    l.bom,
+                    l.rope.capacity()
+                ),
+                format!(
+                    "\"ms_thread\":{:.3},\"ms_read\":{:.3},\"ms_validate\":{:.3},\"ms_eol\":{:.3},\"ms_rope\":{:.3},",
+                    ms(l.t[0]),
+                    ms(l.t[1]),
+                    ms(l.t[2]),
+                    ms(l.t[3]),
+                    ms(l.t[4])
+                ),
+            ),
+            None => (String::new(), String::new()),
+        };
+        write_atomic(
+            path,
+            format!(
+                "{{\"file\":{},{stats}{stages}\"ms_received\":{:.3},\"ms_editable\":{:.3},\"error\":{}}}\n",
+                json_opt(&app.opts.open),
+                ms(o.received),
+                ms(o.editable),
+                json_opt(&o.error)
+            ),
+        );
+    }
+    app.opts.exit_after_open
+}
+
+fn start_term(hwnd: HWND) {
+    with_app(|app| {
+        let Some(shell) = app.opts.term.clone() else { return };
+        if app.term.term.is_some() || app.term.t0 != 0 {
+            return; // 1 ウィンドウに 1 つ（ASM-110）
+        }
+        // 画面の桁数・行数（Consolas の文字幅を em の 0.55 とみなす）
+        let scale = dw_dpi(app, hwnd) as f32 / 96.0;
+        let (w, h) = client_size(hwnd);
+        let cols = ((w as f32 / scale - 2.0 * MARGIN_DIP) / (FONT_DIP * 0.55)).floor() as usize;
+        let rows = ((h as f32 / scale - 2.0 * MARGIN_DIP) / LINE_DIP).floor() as usize;
+        app.term.t0 = qpc();
+        let h = hwnd.0 as isize;
+        let notify = move || unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut c_void)), WM_APP_TERM, WPARAM(0), LPARAM(0));
+        };
+        match term::spawn(&shell, cols, rows, notify) {
+            Ok(t) => {
+                app.term.spawned = qpc();
+                app.term.term = Some(t);
+            }
+            Err(e) => {
+                app.term.error = Some(format!("spawn: {e}"));
+                app.term.awaiting_paint = true;
+                invalidate_all(app, hwnd);
+            }
+        }
+    });
+}
+
+/// 読み取りスレッドからの通知：画面を取り込んで描き直す
+fn on_term_output(hwnd: HWND) {
+    with_app(|app| {
+        let Some(t) = app.term.term.as_ref() else { return };
+        // 先に通知済みの印を消す（取り込み中に届いた出力は、もう一度通知される）
+        t.stats.pending.store(false, std::sync::atomic::Ordering::Release);
+        let Ok(g) = t.grid.lock() else { return };
+        let lines = (0..g.rows).map(|r| wide(&g.row_text(r))).collect();
+        drop(g);
+        app.lines = lines;
+        app.term.awaiting_paint = true;
+        invalidate_all(app, hwnd);
+    });
+}
+
+fn finish_term_paint(app: &mut App) {
+    if !app.term.awaiting_paint {
+        return;
+    }
+    unsafe {
+        let _ = GdiFlush();
+    }
+    app.term.awaiting_paint = false;
+    let now = qpc();
+    if app.term.first_paint == 0 {
+        app.term.first_paint = now;
+    }
+    let Some(path) = &app.opts.term_report else { return };
+    let s = &app.term;
+    let f = qpc_freq();
+    let ms = |t| qpc_ms(s.t0, t, f);
+    let (pid, first_output, bytes, cols, rows, scrollback) = match &s.term {
+        Some(t) => {
+            let g = t.grid.lock().ok();
+            (
+                t.shell_pid,
+                t.stats.first_output.load(std::sync::atomic::Ordering::Relaxed),
+                t.stats.bytes.load(std::sync::atomic::Ordering::Relaxed),
+                g.as_ref().map_or(0, |g| g.cols),
+                g.as_ref().map_or(0, |g| g.rows),
+                g.as_ref().map_or(0, |g| g.scrollback_len()),
+            )
+        }
+        None => (0, 0, 0, 0, 0, 0),
+    };
+    let screen = app
+        .lines
+        .iter()
+        .filter(|l| !l.is_empty())
+        .map(|l| json_str(l))
+        .collect::<Vec<_>>()
+        .join(",");
+    write_atomic(
+        path,
+        format!(
+            concat!(
+                "{{\"shell\":{},\"shell_pid\":{},\"cols\":{},\"rows\":{},\"ms_spawned\":{:.3},",
+                "\"ms_first_output\":{:.3},\"ms_first_paint\":{:.3},\"ms_last_paint\":{:.3},",
+                "\"output_bytes\":{},\"scrollback_lines\":{},\"screen\":[{}],\"error\":{}}}\n"
+            ),
+            json_opt(&app.opts.term),
+            pid,
+            cols,
+            rows,
+            ms(s.spawned),
+            ms(first_output),
+            ms(s.first_paint),
+            ms(now),
+            bytes,
+            scrollback,
+            screen,
+            json_opt(&s.error)
+        ),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1583,6 +1911,24 @@ fn handle_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 _ => DefWindowProcW(hwnd, msg, wp, lp),
             },
             WM_APP_IME_OPEN => LRESULT(ime_open(hwnd) as isize),
+            WM_APP_OPEN => {
+                start_open(hwnd);
+                LRESULT(0)
+            }
+            WM_APP_LOADED => {
+                // start_open のワーカーが Box::into_raw で渡した結果
+                let r = Box::from_raw(lp.0 as *mut std::result::Result<open::Loaded, String>);
+                on_loaded(hwnd, *r);
+                LRESULT(0)
+            }
+            WM_APP_TERM_START => {
+                start_term(hwnd);
+                LRESULT(0)
+            }
+            WM_APP_TERM => {
+                on_term_output(hwnd);
+                LRESULT(0)
+            }
             WM_DESTROY => {
                 with_app(|app| write_input_log(app));
                 let code = with_app(|app| app.error.is_some() as i32).unwrap_or(0);
@@ -1634,6 +1980,8 @@ fn run(opts: Opts, marks: Marks) -> Result<i32> {
                 painted: false,
                 error: None,
                 ime: Ime::default(),
+                open: OpenState::default(),
+                term: TermState::default(),
             })
         });
 

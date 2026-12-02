@@ -35,6 +35,12 @@ Win32 のウィンドウを 1 枚作り、エディタ 1 画面分のテキス�
 | `--ime` | | IMM32 で日本語 IME の入力を受け付ける（dwrite-gdi のみ。M-023 の試作）。`--input-log` があれば IME のイベントと時刻も書く |
 | `--report <path>` | | 最初の表示が終わった時点の区間時刻を JSON で書き出す |
 | `--exit-after-paint` | | 最初の表示が終わったら終了する（起動時間の測定用） |
+| `--open <path>` | | 最初の表示の後にファイルを開く（dwrite-gdi のみ。第 5 回、NFR-007）。ワーカーで「1 MiB ずつ読み込み → UTF-8 検証・NUL 検査 → 改行の集計 → rope 構築」をして、先頭の 1 画面を描く |
+| `--open-report <path>` | | 開く操作の各段階の終了時刻（開始からの ms）を JSON で書き出す |
+| `--exit-after-open` | | 開いたファイルを描き終えたら終了する |
+| `--term <shell>` | `cmd.exe` など | ConPTY でシェルを起動し、Job Object に入れて、出力を vte で解釈して画面に出す（dwrite-gdi のみ。第 5 回、NFR-008） |
+| `--term-on-message` | | ターミナルを最初の表示の直後ではなく、`WM_APP+4` を受けてから起動する（測定スクリプトが起動前後のメモリを測るため） |
+| `--term-report <path>` | | ターミナルの起動の時刻と画面の内容を JSON で書き出す（出力を描くたびに更新） |
 
 製品と同じ条件にしている点：Release 設定（`lto = "fat"`、`codegen-units = 1`、`strip`、CRT 静的リンク：ADR-015）、
 Per-Monitor DPI v2、キャレット点滅・タイマーなし（ASM-101）、WM_PAINT でのみ描画（CON-004）、
@@ -73,9 +79,16 @@ powershell -ExecutionPolicy Bypass -File .\measure.ps1 -SkipStartup -Renders dwr
 # コールドスタート（NFR-001 の合否条件）。管理者の PowerShell で、Sysinternals RAMMap を使い
 # 毎回スタンバイリスト（ファイルキャッシュ）を空にしてから起動する。RAMMap は一度手動で起動して EULA に同意しておく
 powershell -ExecutionPolicy Bypass -File .\measure.ps1 -SkipIdle -RamMap C:\tools\RAMMap64.exe
+
+# 第 5 回：10 MB ファイルを開く（S3、NFR-007）とターミナル（S4、NFR-008）。約 10 分
+# S3 のファイル（10,000,000 バイト、LF、1 行約 50 バイト、日本語を含む）と 50,000,000 バイトのファイルは
+# target\data\ に生成する（コミットしない）。-RamMap を付けると毎回ファイルキャッシュを空にする
+powershell -ExecutionPolicy Bypass -File .\measure5.ps1
+powershell -ExecutionPolicy Bypass -File .\measure5.ps1 -Scenario open -Runs 5 -IdleSeconds 15   # 早く傾向だけ見る
+powershell -ExecutionPolicy Bypass -File .\measure5.ps1 -Scenario term -TermRuns 1
 ```
 
-結果は `results/phase0-<日時>.jsonl`（全測定値）と `results/phase0-<日時>.txt`（要約）に出る。
+結果は `results/phase0-<日時>.jsonl`（全測定値）と `results/phase0-<日時>.txt`（要約）に出る（第 5 回は `phase0-r5-<日時>.*`）。
 **測定値は計測条件と合わせて記録として残す**（BRL-019 の判定記録の根拠にする）。
 
 ## 測る項目と判定
@@ -103,5 +116,7 @@ powershell -ExecutionPolicy Bypass -File .\measure.ps1 -SkipIdle -RamMap C:\tool
 - ~~入力遅延（NFR-005）~~：第 3 回で測定方法を決めた（`latency.exe`、ASM-082）。
 - ~~フリップモデルのスワップチェーン~~：不要になった（Phase 0 第 2 回で描画方式を dwrite-gdi に決定し、GPU を使わないため：ADR-019）。
 - ~~IME（IMM32）~~：第 4 回で確認した（`ime.exe`）。
-- 10 MB ファイル（NFR-007）、ターミナル（NFR-008）。
+- ~~10 MB ファイル（NFR-007）、ターミナル（NFR-008）~~：第 5 回で試作した（`--open`、`--term`、`measure5.ps1`）。
+  ただし基準機ではない PC で測ったため、基準機での再測定が残る（RESULTS.md 第 5 回）。
+- 重い処理の最中の応答性（NFR-009：50 MB の読み込み中、ターミナルの 10 万行の出力中のキー入力遅延）。
 - この PC を基準機に決めた（01 DEP-001、2026-11-27 PO）。ただしプロトタイプの値は製品の値ではないため、製品を実装した後に再計測する。

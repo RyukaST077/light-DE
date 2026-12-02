@@ -8,15 +8,18 @@
 pub mod buffer;
 pub mod close_flow;
 pub mod editor;
+pub mod errlog;
 pub mod error;
+pub mod external_change;
 pub mod fileio;
+pub mod recovery;
 pub mod search;
 pub mod syntax;
 pub mod tabs;
 pub mod undo;
 pub mod workspace;
 
-pub use buffer::{Buffer, BufferSnapshot, Edit, Eol, EolSummary, fnv1a};
+pub use buffer::{Buffer, BufferSnapshot, Edit, Eol, EolSummary, fnv1a, fnv1a_update};
 pub use editor::*;
 pub use error::CoreError;
 /// ui・app が ropey に直接依存せずに `Buffer::line_text` の戻り値を名指しできるようにする。

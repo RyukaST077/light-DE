@@ -16,6 +16,8 @@ Release ビルドの IDE を別プロセスとして起動し、TBL-005 §2.6 �
 - **ワークフロー**：`.github/workflows/perf.yml`（自前ランナー、`runs-on: [self-hosted, windows, perf]`）
 
 ## 3. 依存関係
+
+外部変更の受入では `e2e --only watch`（E184〜E208）と `watchperf`（WP1〜WP9）を使う（A-021）。測定用の `WM_APP + 0x53` と `ULIDE_PERF_WATCH_FAIL`・`ULIDE_PERF_WATCH_OFF` は `ULIDE_PERF_READY` が設定された場合に有効。
 - `windows`（DXGI、Toolhelp、ProcessStatus、Pdh、Threading、Input）
 - M-038 perf_verdict：判定・記録・RPT-001 の出力
 - 測定対象の IDE（M-001）が読む環境変数（§4.1、仮置き M-06）

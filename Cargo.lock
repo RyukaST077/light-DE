@@ -76,6 +76,7 @@ dependencies = [
 name = "ulide-perf"
 version = "0.1.0"
 dependencies = [
+ "ulide-core",
  "windows",
  "windows-core",
 ]

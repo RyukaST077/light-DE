@@ -60,6 +60,7 @@ pub struct TabItem {
     /// ディスク上に無い（`TabDisplay.missing`）：表示名の前に `[ディスク上に無し]`、表示名に取り消し線
     /// （単位 #9：FR-018、R-08）。
     pub missing: bool,
+    pub conflict: bool,
 }
 
 /// 当たり判定の結果（添字は `items` の並び）。
@@ -332,7 +333,12 @@ fn measure_item(
     } else {
         0.0
     };
-    let extra = ro_extra + missing_extra;
+    let conflict_extra = if item.conflict && !item.missing {
+        RO_GAP + m("⚠")
+    } else {
+        0.0
+    };
+    let extra = ro_extra + missing_extra + conflict_extra;
     let name_w = m(&item.name);
     let content = name_w + extra;
     if content <= NAME_MAX_W {
@@ -424,6 +430,7 @@ impl TabBar {
             name: messages::untitled(1),
             tooltip: messages::untitled_tooltip(1),
             dirty: false,
+            conflict: false,
             ro: false,
             has_path: false,
             missing: false,
@@ -545,6 +552,7 @@ impl TabBar {
                     && s.item.dirty == i.dirty
                     && s.item.ro == i.ro
                     && s.item.missing == i.missing
+                    && s.item.conflict == i.conflict
             });
         let added = items
             .iter()
@@ -561,6 +569,7 @@ impl TabBar {
                     && s.item.name == it.name
                     && s.item.ro == it.ro
                     && s.item.missing == it.missing
+                    && s.item.conflict == it.conflict
             };
             let reuse = old
                 .get(idx)
@@ -898,9 +907,15 @@ impl TabBar {
             if !vis.intersects(&dirty) {
                 continue;
             }
-            let (id, dirty_mark, ro, missing) = {
+            let (id, dirty_mark, ro, missing, conflict) = {
                 let it = &self.slots[i].item;
-                (it.id, it.dirty, it.ro, it.missing)
+                (
+                    it.id,
+                    it.dirty || it.conflict,
+                    it.ro,
+                    it.missing,
+                    it.conflict,
+                )
             };
             let active = self.active == Some(id);
             let hovered = self.hover.is_some_and(|h| h.0 == id);
@@ -935,9 +950,22 @@ impl TabBar {
                 );
             }
             r.draw_text(&shown, FontRole::Ui, PointDip { x: nx, y: ty }, t.chrome_fg);
+            let mut next_mark = nx + shown_w + RO_GAP;
+            if conflict && !missing {
+                r.draw_text(
+                    "⚠",
+                    FontRole::Ui,
+                    PointDip {
+                        x: next_mark,
+                        y: ty,
+                    },
+                    t.warning,
+                );
+                next_mark += r.measure_text("⚠", FontRole::Ui).w + RO_GAP;
+            }
             if ro {
                 let o = PointDip {
-                    x: nx + shown_w + RO_GAP,
+                    x: next_mark,
                     y: ty,
                 };
                 r.draw_text(messages::TAB_READ_ONLY, FontRole::Ui, o, t.line_number);
@@ -1060,6 +1088,7 @@ mod tests {
 
     fn item(id: u32, name: &str) -> TabItem {
         TabItem {
+            conflict: false,
             id,
             name: name.to_string(),
             tooltip: format!("C:\\work\\{name}"),
@@ -1068,6 +1097,27 @@ mod tests {
             has_path: true,
             missing: false,
         }
+    }
+
+    #[test]
+    fn cb09_conflict_tab_paints_warning_and_dirty_marks() {
+        let mut shell = Shell::new(&LIGHT);
+        let mut tab = item(1, "file.txt");
+        tab.conflict = true;
+        tab.dirty = true;
+        let window = FakeWindow::default();
+        shell.set_tabs(window.shaper(), vec![tab], Some(1));
+        let mut renderer = RecordingRenderer::new();
+        let rect = shell.current_layout().tabbar;
+        shell.paint_chrome(&mut renderer, rect);
+        assert!(renderer.ops.iter().any(
+            |op| matches!(op, DrawOp::DrawText { s, c, .. } if s == "⚠" && *c == LIGHT.warning)
+        ));
+        assert!(
+            renderer.ops.iter().any(
+                |op| matches!(op, DrawOp::DrawText { s, .. } if s == messages::TAB_DIRTY_MARK)
+            )
+        );
     }
 
     /// 名前が `n` 文字の `count` 個のタブ（id は 1 から）。FakeShaper は半角 8 DIP。

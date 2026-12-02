@@ -3,10 +3,23 @@
 //! すべて静的な表。`lookup` は割り当てを行わない（キー入力の経路）。
 //! Alt 単独・F10・Alt＋英字・Shift+F10 は `lookup` を通らず `Shell` が先に処理する。
 
-use crate::command::Command;
+use crate::command::{Command, CommandContext};
 use crate::messages;
 use crate::shell::Area;
 use ulide_platform::ui::KeyEvent;
+
+/// 競合バーのキーはエディタにフォーカスがあるときだけ使える（SCR-010）。
+pub fn conflict_shortcut(area: Area, event: &KeyEvent, ctx: &CommandContext) -> Option<Command> {
+    if area != Area::Editor || event.ctrl || event.shift || !event.alt || event.composing {
+        return None;
+    }
+    let command = match event.vk {
+        0x4B => Command::ConflictKeep,
+        0x52 => Command::ConflictReload,
+        _ => return None,
+    };
+    command.is_enabled(ctx).then_some(command)
+}
 
 /// Win32 の仮想キーコード（windows クレートに依存しないため、使うものだけ持つ）。
 pub mod vk {

@@ -189,6 +189,8 @@ pub enum FlowIn {
     TargetStat(u64, Result<FileStat, CoreError>),
     /// `SubmitSave` の `plan_save` が想定外に `NeedPath` を返した（`SaveJob` を作れなかった）
     SaveNeedsPath(u64),
+    /// 上書きジョブを出す前に C-006 で確認する。
+    SaveNeedsExternalConfirmation(u64),
 }
 
 impl From<Notify> for FlowIn {
@@ -209,7 +211,11 @@ impl From<Notify> for FlowIn {
             | Notify::QueryDone { .. }
             | Notify::OpDone { .. }
             | Notify::RecycleDone { .. }
-            | Notify::RemovedVerified { .. } => {
+            | Notify::RemovedVerified { .. }
+            | Notify::TabsStat { .. }
+            | Notify::Classified { .. }
+            | Notify::Recovery(_)
+            | Notify::FsChanged(_) => {
                 unreachable!("検索・ワークスペース・ツリー操作の通知は on_notify で処理済み")
             }
         }
@@ -453,6 +459,9 @@ impl FileFlow {
             FlowIn::Saved(req, r, state_id) => self.on_saved(tabs, req, r, state_id, &mut out),
             FlowIn::TargetStat(req, r) => self.on_target_stat(tabs, req, r, &mut out),
             FlowIn::SaveNeedsPath(req) => self.on_save_needs_path(tabs, req, &mut out),
+            FlowIn::SaveNeedsExternalConfirmation(req) => {
+                self.confirm_external(req, &mut out);
+            }
         }
         out
     }
@@ -535,6 +544,7 @@ impl FileFlow {
         }
         self.loading_percent = Some(pct);
         out.push(Effect::SetNotice(Some(Notice {
+            warning: false,
             id: messages::NOTICE_I002,
             text: messages::i002_loading(&file_name(&l.path), pct),
         })));
@@ -560,7 +570,7 @@ impl FileFlow {
             // 失敗はタブを増やさず、確認も出さない（A-008、F09）
             Err(err) => out.push(Effect::ShowError {
                 op: FileOp::Open,
-                err,
+                err: with_path(err, &l.path),
                 name: file_name(&l.path),
             }),
             Ok(loaded) => {
@@ -664,6 +674,7 @@ impl FileFlow {
         if doc.len > SAVING_NOTICE_MIN_LEN && !self.saving_notice {
             self.saving_notice = true;
             out.push(Effect::SetNotice(Some(Notice {
+                warning: false,
                 id: messages::NOTICE_I009,
                 text: messages::i009_saving(&file_name(&path)),
             })));
@@ -772,7 +783,7 @@ impl FileFlow {
             Err(err) => {
                 out.push(Effect::ShowError {
                     op: FileOp::Save,
-                    err,
+                    err: with_path(err, &path),
                     name,
                 });
                 self.finish(tab, then, SaveOutcomeKind::Failed, out);
@@ -866,14 +877,7 @@ impl FileFlow {
             }
             Ok(SaveOutcome::ExternallyModified(_)) => {
                 // 保存先が IDE の外で変更されていた（A-004）。C-006 の答えまで保存の流れは続いている。
-                let s = &self.saving[i];
-                let name = file_name(&s.path);
-                let spec = messages::confirm_task(ConfirmId::C006, &name, Some(&s.path));
-                self.save_again.retain(|t| *t != tab);
-                self.clear_save_notice(out);
-                let tag = DialogTag::ConfirmExternal { tab };
-                self.dialog = Some(tag.clone());
-                out.push(Effect::ShowTask { spec, tag });
+                self.confirm_external(req, out);
             }
             Err(err) => {
                 let s = self.saving.remove(i);
@@ -884,7 +888,7 @@ impl FileFlow {
                     // 文書は未保存のまま（E-104）。取り消しは表示しない。
                     out.push(Effect::ShowError {
                         op: FileOp::Save,
-                        err,
+                        err: with_path(err, &s.path),
                         name: file_name(&s.path),
                     });
                     SaveOutcomeKind::Failed
@@ -895,6 +899,20 @@ impl FileFlow {
     }
 
     // ---- 確認ダイアログの答え -----------------------------------------------------------------
+
+    fn confirm_external(&mut self, req: u64, out: &mut Vec<Effect>) {
+        let Some(save) = self.saving.iter().find(|save| save.req == req) else {
+            return;
+        };
+        let tab = save.tab;
+        let spec =
+            messages::confirm_task(ConfirmId::C006, &file_name(&save.path), Some(&save.path));
+        self.save_again.retain(|t| *t != tab);
+        self.clear_save_notice(out);
+        let tag = DialogTag::ConfirmExternal { tab };
+        self.dialog = Some(tag.clone());
+        out.push(Effect::ShowTask { spec, tag });
+    }
 
     fn on_answer(&mut self, tabs: &Tabs, button: u32, out: &mut Vec<Effect>) {
         let Some(tag) = self.dialog.clone().filter(|t| !t.is_pick()) else {
@@ -942,6 +960,19 @@ impl FileFlow {
 
 fn summary(tabs: &Tabs, id: TabId) -> Option<TabSummary> {
     tabs.get(id).map(TabSummary::of)
+}
+
+/// エラーのパスを操作の対象（保存先・開くファイル）のパスにする（エラーログ用：エラー表示の文言には使わない）。
+/// 原子的な保存の失敗では OS のエラーが一時ファイルのパス（毎回違う名前）を持つので、そのままでは
+/// 重複抑止（module・event・kind・path）が効かず、ログにも利用者の知らない名前が出る（E230、LG01）。
+fn with_path(err: CoreError, path: &Path) -> CoreError {
+    match err {
+        CoreError::Platform(mut e) => {
+            e.path = Some(path.to_path_buf());
+            CoreError::Platform(e)
+        }
+        e => e,
+    }
 }
 
 /// パスの表示名（ファイル名。無ければパス全体）。
@@ -995,6 +1026,22 @@ mod tests {
     use super::*;
     use ulide_core::buffer::{Buffer, Eol};
     use ulide_platform::fake::FakePaths;
+
+    /// E230・LG01：原子的な保存の一時ファイルのパスを持つエラーでも、ログのパスは保存先になる
+    /// （毎回違う一時ファイル名では重複抑止が効かない）。
+    #[test]
+    fn with_path_replaces_the_temp_file_path_with_the_target() {
+        let target = Path::new("C:/w/a.rs");
+        let err = CoreError::Platform(ulide_platform::PlatformError::new(
+            ErrorKind::PermissionDenied,
+            5,
+            Some(PathBuf::from("C:/w/a.rs.~ulide-1234.tmp")),
+        ));
+        match with_path(err, target) {
+            CoreError::Platform(e) => assert_eq!(e.path.as_deref(), Some(target)),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 
     const C: u32 = BTN_CANCEL;
 

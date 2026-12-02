@@ -52,6 +52,7 @@
 - 未保存・競合 → `AskTabClose`（SCR-008）。
 - 応答：保存して閉じる → `SaveTab`（成功で `CloseNow`、失敗・キャンセルで `Abort`）／保存せずに閉じる → `CloseNow` ＋ `Recovery::remove_entry`／キャンセル → `Abort`。
 - 閉じた後のアクティブなタブは右隣、無ければ左隣（SCR-001 §4.3）。
+- 実装の注記（単位 #4：specs/004-tab-management A-002）：`TabCloseFlow` は `ulide-core::close_flow` に実装し、未保存・競合のタブだけを扱う。「ディスク上に無し」の確認（M-22、M-010 §4.7・SCR-008・C-004 v1.1）は、その状態を加える単位 #10 で行い、このとき上の「ディスク上に無し → `CloseNow`」の行を直す。
 
 ### 4.6 `TerminalCloseFlow::start(session) -> Step`
 - 未起動 → 何もしない。終了済み・実行中でない → `CloseNow`（スクロールバックを破棄）。実行中（BRL-015 1）→ `AskTerminalClose`（SCR-014）。

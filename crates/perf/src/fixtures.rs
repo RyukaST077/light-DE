@@ -145,6 +145,112 @@ pub fn work_root() -> PathBuf {
     target_dir().join("ulide-perf").join("work")
 }
 
+// ---------------------------------------------------------------------------------------------
+// 子プロセス専用の `LOCALAPPDATA`（利用者の本物の `%LOCALAPPDATA%\UltraLightIDE` に触れない：perf-cli.md §0）
+
+/// 作る使い捨ての AppData の名前の前置き（実行の始めに残りを消すときの目印）
+const APPDATA_PREFIX: &str = "appdata-";
+
+/// `data\appdata-<乱数 8 桁>\` の名前の乱数部分（標準ライブラリだけ：`RandomState` ＋ 時刻 ＋ PID ＋ 連番）
+fn rand8(seq: u32) -> u32 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    h.write_u32(seq);
+    if let Ok(t) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        h.write_u128(t.as_nanos());
+    }
+    (h.finish() % 100_000_000) as u32
+}
+
+/// `data\appdata-<8 桁>\` を作り、`Drop` で消す（消せなければ残し、次の実行の始めに `cleanup_stale_appdata` が消す）
+pub struct AppDataDir {
+    path: PathBuf,
+}
+
+impl AppDataDir {
+    pub fn create() -> Result<AppDataDir, String> {
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let base = absolute(data_dir());
+        fs::create_dir_all(&base).map_err(|e| format!("create {}: {e}", base.display()))?;
+        for _ in 0..16 {
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = base.join(format!("{APPDATA_PREFIX}{:08}", rand8(n)));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(AppDataDir { path }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("create {}: {e}", path.display())),
+            }
+        }
+        Err("could not create a unique appdata folder".into())
+    }
+
+    #[allow(dead_code)] // `DataArea::path` が使う（bin では未使用の間）
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn path_str(&self) -> &str {
+        self.path.to_str().unwrap_or_default()
+    }
+}
+
+impl Drop for AppDataDir {
+    fn drop(&mut self) {
+        // 終了直後は IDE のハンドルが残ることがあるので数回やり直す
+        for i in 0..5 {
+            if !self.path.exists() || fs::remove_dir_all(&self.path).is_ok() {
+                return;
+            }
+            if i < 4 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        // 残ったものは次の実行の始めに消える
+    }
+}
+
+/// 同じ `LOCALAPPDATA` を続けて起動する IDE に渡すための使い捨てフォルダ（`Drop` で消す）。
+/// 呼び出し側が `area.env()` を `launch_with_env` の `extra_env` に入れる
+#[allow(dead_code)] // 復元テスト（011 の後続タスク）が使う
+pub struct DataArea {
+    dir: AppDataDir,
+}
+
+#[allow(dead_code)] // 同上
+impl DataArea {
+    pub fn new() -> Result<DataArea, String> {
+        Ok(DataArea {
+            dir: AppDataDir::create()?,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    pub fn path_str(&self) -> &str {
+        self.dir.path_str()
+    }
+
+    /// `("LOCALAPPDATA", <path>)`
+    pub fn env(&self) -> (&'static str, &str) {
+        ("LOCALAPPDATA", self.path_str())
+    }
+}
+
+/// 前回の異常終了で残った `data\appdata-*` を消す（実行の始めに呼ぶ）
+pub fn cleanup_stale_appdata() {
+    let Ok(rd) = fs::read_dir(absolute(data_dir())) else {
+        return;
+    };
+    for e in rd.flatten() {
+        if e.file_name().to_string_lossy().starts_with(APPDATA_PREFIX) && e.path().is_dir() {
+            let _ = fs::remove_dir_all(e.path());
+        }
+    }
+}
+
 fn user_name() -> String {
     std::env::var("USERNAME").unwrap_or_else(|_| "Everyone".into())
 }
@@ -1079,6 +1185,61 @@ pub struct OpsWs {
     guards: Vec<Box<dyn std::any::Any>>,
 }
 
+/// 外部変更の試験用ワークスペースと、そこから独立した10個のフォルダ（単位 #10）。
+pub struct WatchFixture {
+    base: PathBuf,
+    pub workspace: PathBuf,
+    pub outside: PathBuf,
+}
+
+impl WatchFixture {
+    pub fn create() -> Result<Self, String> {
+        let data = absolute(data_dir());
+        fs::create_dir_all(&data).map_err(|error| error.to_string())?;
+        let suffix = random_u64() as u32;
+        let base = data.join(format!("watch-{suffix:08x}"));
+        fs::create_dir(&base).map_err(|error| error.to_string())?;
+        let fixture = Self {
+            workspace: base.join(format!("xw-{suffix:08x}")),
+            outside: base.join("outside"),
+            base,
+        };
+        let mut ordinary = vec![
+            (
+                "src/a.rs".into(),
+                (1..=20)
+                    .map(|n| format!("let start_{n:02} = {n};\n"))
+                    .collect(),
+            ),
+            ("src/b.rs".into(), "fn original_b() {}\n".into()),
+            ("src/lib.rs".into(), "pub fn library() {}\n".into()),
+            ("docs/README.md".into(), "A document\n".into()),
+            ("target/gen.rs".into(), "fn generated() {}\n".into()),
+            (".git/index".into(), "fake index\n".into()),
+            (
+                "big.txt".into(),
+                "original long line original long line\n".repeat(54_100),
+            ),
+        ];
+        write_files(&fixture.workspace, &ordinary, &[])?;
+        fs::create_dir(fixture.workspace.join("burst")).map_err(|error| error.to_string())?;
+        ordinary.clear();
+        for n in 1..=10 {
+            ordinary.push((format!("o{n}/x.txt"), format!("Outside {n}\n")));
+        }
+        write_files(&fixture.outside, &ordinary, &[])?;
+        Ok(fixture)
+    }
+}
+
+impl Drop for WatchFixture {
+    fn drop(&mut self) {
+        if let Err(error) = remove_tree(&self.base) {
+            eprintln!("fixtures: could not remove the watch fixture: {error}");
+        }
+    }
+}
+
 impl OpsWs {
     /// `target\ulide-perf\data\ops-<乱数>\` を作る（前回の残りの `ops-*` は消す）
     pub fn create() -> Result<OpsWs, String> {
@@ -1372,9 +1533,262 @@ impl Drop for NoRecycle {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// 単位 #11：退避・復元・エラーログの準備（specs/011-recovery-errlog/contracts/perf-cli.md §1）
+
+/// `rc\secret.txt` に入れる固有の文字列の前置き（`logs\` に漏れていないかの判定に使う：A-009）
+pub const RC_SECRET_PREFIX: &str = "ZQX-SECRET-";
+/// `rc\big10.txt` の大きさ（10 MB）
+pub const RC_BIG_BYTES: u64 = 10 * 1024 * 1024;
+/// `rc-<乱数 8 桁>` の前置き（実行の始めに残りを消すときの目印）
+const RC_PREFIX: &str = "rc-";
+
+/// `rc\a.rs`：20 行・LF
+pub fn rc_a_rs() -> String {
+    (1..=20)
+        .map(|i| format!("fn rc_line_{i:02}() {{}}\n"))
+        .collect()
+}
+
+/// `rc\crlf.txt`：BOM 付き・CRLF（3 行）
+pub fn rc_crlf_bytes() -> Vec<u8> {
+    lines3(true, "\r\n")
+}
+
+/// `rc\secret.txt`：固有の文字列を 3 行に含む
+pub fn rc_secret_text(secret: &str) -> String {
+    format!("first {secret}\nsecond {secret}\nthird {secret}\n")
+}
+
+/// `ZQX-SECRET-<乱数 8 桁>`
+fn new_secret() -> String {
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x5000);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{RC_SECRET_PREFIX}{:08}", rand8(n))
+}
+
+/// `rc-<乱数 8 桁>\`：実行のたびに作り直す復元の試験用のフォルダ（`a.rs`・`crlf.txt`・`ro.txt`＝読み取り専用・
+/// `secret.txt`・`big10.txt`・`one.txt`）。`Drop` で属性を戻してフォルダを消す
+#[allow(dead_code)] // E2E・測定（011 の後続タスク）が使う
+pub struct RcDir {
+    pub root: PathBuf,
+    /// `secret.txt` に入れた `ZQX-SECRET-<8 桁>`
+    pub secret: String,
+    ro: Option<ReadOnlyGuard>,
+}
+
+#[allow(dead_code)] // 同上
+impl RcDir {
+    pub fn create() -> Result<RcDir, String> {
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x4000);
+        let base = absolute(data_dir());
+        fs::create_dir_all(&base).map_err(|e| format!("create {}: {e}", base.display()))?;
+        let mut root = None;
+        for _ in 0..16 {
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = base.join(format!("{RC_PREFIX}{:08}", rand8(n)));
+            match fs::create_dir(&path) {
+                Ok(()) => {
+                    root = Some(path);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("create {}: {e}", path.display())),
+            }
+        }
+        let root = root.ok_or("could not create a unique rc folder")?;
+        let mut rc = RcDir {
+            root,
+            secret: new_secret(),
+            ro: None,
+        };
+        rc.fill()?; // 失敗しても `rc` の `Drop` が消す
+        Ok(rc)
+    }
+
+    fn fill(&mut self) -> Result<(), String> {
+        let put = |name: &str, bytes: &[u8]| {
+            let p = self.root.join(name);
+            fs::write(&p, bytes).map_err(|e| format!("write {}: {e}", p.display()))
+        };
+        put("a.rs", rc_a_rs().as_bytes())?;
+        put("crlf.txt", &rc_crlf_bytes())?;
+        put("ro.txt", RO_TXT.as_bytes())?;
+        put("secret.txt", rc_secret_text(&self.secret).as_bytes())?;
+        put("big10.txt", &ascii_lines(RC_BIG_BYTES))?;
+        put("one.txt", &ascii_lines(ONE_MB_BYTES))?;
+        self.ro = Some(ReadOnlyGuard::new(&self.root.join("ro.txt"))?);
+        Ok(())
+    }
+
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+}
+
+impl Drop for RcDir {
+    fn drop(&mut self) {
+        self.ro = None; // 読み取り専用を先に外す
+        let _ = remove_tree(&self.root);
+    }
+}
+
+/// 前回の異常終了で残った `data\rc-*` を消す（実行の始めに呼ぶ）
+#[allow(dead_code)] // main の始めの後始末が使う
+pub fn cleanup_stale_rc() {
+    let Ok(rd) = fs::read_dir(absolute(data_dir())) else {
+        return;
+    };
+    for e in rd.flatten() {
+        if e.file_name().to_string_lossy().starts_with(RC_PREFIX) && e.path().is_dir() {
+            reset_path(&e.path().join("ro.txt"));
+            let _ = fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// `crashed` が作った異常終了したウィンドウのフォルダ
+#[derive(Debug)]
+#[allow(dead_code)] // E2E・測定（011 の後続タスク）が使う
+pub struct Crashed {
+    /// インスタンス ID（フォルダ名）
+    pub id: String,
+    /// `<area>\UltraLightIDE\recovery\<id>`
+    pub dir: PathBuf,
+    /// タブの内容（`tab-1.bin`〜。`size` バイトずつ）
+    pub tabs: Vec<Vec<u8>>,
+}
+
+#[allow(dead_code)] // 同上
+impl Crashed {
+    /// `tab-<i>.bin`（`i` は 1 始まり）
+    pub fn bin(&self, i: usize) -> PathBuf {
+        self.dir.join(format!("tab-{i}.bin"))
+    }
+
+    pub fn manifest(&self) -> PathBuf {
+        self.dir.join("manifest.toml")
+    }
+}
+
+/// `crashed` のタブ `i`（1 始まり）の内容：ちょうど `size` バイトの ASCII（LF）。先頭を `T<i> ` にして互いに違う内容にする
+pub fn crashed_content(i: usize, size: usize) -> Vec<u8> {
+    let mut v = ascii_lines(size as u64);
+    let tag = format!("T{i:03} ");
+    if v.len() >= tag.len() {
+        v[..tag.len()].copy_from_slice(tag.as_bytes());
+    }
+    v
+}
+
+/// UNIX エポックからのミリ秒 → `yyyyMMddTHHmmssZ`（インスタンス ID の先頭：00_Data_Common §3.4）
+pub fn utc_stamp(ms: u64) -> String {
+    let secs = ms / 1000;
+    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+    // 1970-01-01 からの日数 → 年月日（civil_from_days）
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+/// 現在の UNIX ミリ秒
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// データ領域 `area`（子プロセスの `LOCALAPPDATA`）に、異常終了したウィンドウのフォルダを作る：
+/// `UltraLightIDE\recovery\<id>\`（ロックなし＝開ける）に `manifest.toml`（core の `write_manifest`）と
+/// `tab-1.bin`〜`tab-<n>.bin`（各 `size` バイト）。エントリの `saved_at` は番号の順に 1 秒ずつ新しい
+#[allow(dead_code)] // E2E・測定（011 の後続タスク）が使う
+pub fn crashed(area: &Path, n: usize, size: usize) -> Result<Crashed, String> {
+    use ulide_core::buffer::{Eol, fnv1a};
+    use ulide_core::recovery::manifest::{Manifest, SnapshotEntry, write_manifest};
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x6000);
+    let now = now_ms();
+    let id = format!(
+        "{}-{}-{:08x}",
+        utc_stamp(now.saturating_sub(120_000)),
+        std::process::id(),
+        rand8(SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    );
+    let dir = area.join("UltraLightIDE").join("recovery").join(&id);
+    fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let mut tabs = Vec::with_capacity(n);
+    let mut entries = Vec::with_capacity(n);
+    for i in 1..=n {
+        let bytes = crashed_content(i, size);
+        let p = dir.join(format!("tab-{i}.bin"));
+        fs::write(&p, &bytes).map_err(|e| format!("write {}: {e}", p.display()))?;
+        entries.push(SnapshotEntry {
+            tab_id: i as u32,
+            byte_len: bytes.len() as u64,
+            fnv1a64: fnv1a(&bytes),
+            original_path: None,
+            display_name: format!("無題-{i}"),
+            bom: false,
+            lf_count: bytes.iter().filter(|&&b| b == b'\n').count() as u64,
+            crlf_count: 0,
+            new_eol: Some(Eol::Lf),
+            new_file: true,
+            read_only: false,
+            disk_mtime: None,
+            disk_size: None,
+            saved_at_ms: now.saturating_sub(60_000) + i as u64 * 1000,
+        });
+        tabs.push(bytes);
+    }
+    let m = Manifest {
+        instance_id: id.clone(),
+        app_version: "0.1.0".into(),
+        written_at_ms: now.saturating_sub(60_000) + n as u64 * 1000,
+        entries,
+    };
+    let mp = dir.join("manifest.toml");
+    fs::write(&mp, write_manifest(&m)).map_err(|e| format!("write {}: {e}", mp.display()))?;
+    Ok(Crashed { id, dir, tabs })
+}
+
+/// `dir` に書けなくする（単位 #9 の `DenyGuard(W)`：`icacls /deny`。`Drop` で必ず戻す）
+#[allow(dead_code)] // E2E・測定（011 の後続タスク）が使う
+pub fn nowrite(dir: &Path) -> Result<DenyGuard, String> {
+    DenyGuard::new(dir, "(W)")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_area_is_unique_and_removed_on_drop() {
+        let a = DataArea::new().unwrap();
+        let b = DataArea::new().unwrap();
+        assert_ne!(a.path(), b.path());
+        let name = a.path().file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("appdata-") && name.len() == "appdata-".len() + 8);
+        assert!(name["appdata-".len()..].bytes().all(|c| c.is_ascii_digit()));
+        assert_eq!(a.env(), ("LOCALAPPDATA", a.path_str()));
+        fs::write(a.path().join("x.txt"), "x").unwrap();
+        let (pa, pb) = (a.path().to_path_buf(), b.path().to_path_buf());
+        drop(a);
+        assert!(!pa.exists());
+        assert!(pb.exists());
+        drop(b);
+        assert!(!pb.exists());
+    }
 
     #[test]
     fn ascii_lines_has_exact_size_and_lf_only() {
@@ -1956,5 +2370,146 @@ mod tests {
         assert_eq!(c.first(), Some(&'Z'));
         assert_eq!(c.last(), Some(&'H'));
         assert!(!c.contains(&'C') && !c.contains(&'A'));
+    }
+
+    #[test]
+    fn utc_stamp_matches_known_instants() {
+        assert_eq!(utc_stamp(0), "19700101T000000Z");
+        assert_eq!(utc_stamp(1_700_000_000_000), "20231114T221320Z");
+        assert_eq!(utc_stamp(951_782_400_000), "20000229T000000Z"); // うるう日
+        assert_eq!(utc_stamp(4_102_444_799_000), "20991231T235959Z");
+    }
+
+    #[test]
+    fn rc_contents_follow_the_contract() {
+        let a = rc_a_rs();
+        assert_eq!(a.lines().count(), 20);
+        assert!(!a.contains('\r') && a.ends_with('\n'));
+        let c = rc_crlf_bytes();
+        assert_eq!(&c[..3], &BOM);
+        assert!(c[3..].windows(2).filter(|w| w == b"\r\n").count() == 3);
+        assert!(
+            !c[3..]
+                .iter()
+                .enumerate()
+                .any(|(i, &b)| b == b'\n' && c[3 + i - 1] != b'\r')
+        );
+        let s = rc_secret_text("ZQX-SECRET-12345678");
+        assert_eq!(s.lines().count(), 3);
+        assert!(s.lines().all(|l| l.contains("ZQX-SECRET-12345678")));
+    }
+
+    #[test]
+    fn rc_dir_is_created_fresh_and_removed() {
+        let a = RcDir::create().unwrap();
+        let b = RcDir::create().unwrap();
+        assert_ne!(a.root, b.root);
+        let name = a.root.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("rc-") && name.len() == 3 + 8);
+        assert!(name[3..].bytes().all(|c| c.is_ascii_digit()));
+        assert_ne!(a.secret, b.secret);
+        let sec = a.secret.strip_prefix(RC_SECRET_PREFIX).unwrap();
+        assert!(sec.len() == 8 && sec.bytes().all(|c| c.is_ascii_digit()));
+        assert_eq!(fs::read(a.path("a.rs")).unwrap(), rc_a_rs().as_bytes());
+        assert_eq!(fs::read(a.path("crlf.txt")).unwrap(), rc_crlf_bytes());
+        let text = fs::read_to_string(a.path("secret.txt")).unwrap();
+        assert_eq!(text.matches(&a.secret).count(), 3);
+        assert_eq!(
+            fs::metadata(a.path("big10.txt")).unwrap().len(),
+            RC_BIG_BYTES
+        );
+        assert_eq!(fs::metadata(a.path("one.txt")).unwrap().len(), ONE_MB_BYTES);
+        let big = fs::read(a.path("big10.txt")).unwrap();
+        assert!(!big.contains(&b'\r') && std::str::from_utf8(&big).is_ok());
+        assert!(
+            fs::metadata(a.path("ro.txt"))
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+        assert!(fs::write(a.path("ro.txt"), b"x").is_err());
+        assert!(
+            !fs::metadata(a.path("a.rs"))
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+        let (ra, rb) = (a.root.clone(), b.root.clone());
+        drop(a);
+        assert!(!ra.exists());
+        assert!(rb.exists());
+        drop(b);
+        assert!(!rb.exists());
+    }
+
+    #[test]
+    fn crashed_makes_a_parseable_manifest_without_a_lock() {
+        use ulide_core::buffer::fnv1a;
+        use ulide_core::recovery::manifest::parse_manifest;
+        let area = DataArea::new().unwrap();
+        let c = crashed(area.path(), 3, 1024).unwrap();
+        assert_eq!(
+            c.dir,
+            area.path()
+                .join("UltraLightIDE")
+                .join("recovery")
+                .join(&c.id)
+        );
+        // インスタンス ID の形：yyyyMMddTHHmmssZ-<PID>-<8 桁 16 進>
+        let parts: Vec<&str> = c.id.split('-').collect();
+        assert_eq!(parts.len(), 3);
+        assert!(parts[0].len() == 16 && parts[0].ends_with('Z') && parts[0].as_bytes()[8] == b'T');
+        assert_eq!(parts[1], std::process::id().to_string());
+        assert!(parts[2].len() == 8 && parts[2].bytes().all(|b| b.is_ascii_hexdigit()));
+        // ロックなし・tab-<i>.bin が 3 つ・manifest.toml
+        assert!(!c.dir.join("lock").exists());
+        let mut names: Vec<String> = fs::read_dir(&c.dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["manifest.toml", "tab-1.bin", "tab-2.bin", "tab-3.bin"]
+        );
+        let (m, invalid) = parse_manifest(&fs::read(c.manifest()).unwrap(), &c.id).unwrap();
+        assert_eq!(invalid, 0);
+        assert_eq!(m.instance_id, c.id);
+        assert_eq!(m.entries.len(), 3);
+        for (k, e) in m.entries.iter().enumerate() {
+            let i = k + 1;
+            let bin = fs::read(c.bin(i)).unwrap();
+            assert_eq!(bin.len(), 1024);
+            assert_eq!(bin, c.tabs[k]);
+            assert_eq!((e.tab_id as usize, e.byte_len), (i, 1024));
+            assert_eq!(e.fnv1a64, fnv1a(&bin));
+            assert!(e.new_file && e.original_path.is_none() && !e.bom);
+            if k > 0 {
+                assert!(e.saved_at_ms > m.entries[k - 1].saved_at_ms); // 古い順
+            }
+        }
+        assert_ne!(c.tabs[0], c.tabs[1]);
+        // 2 つ目の異常終了のフォルダは別の ID
+        let d = crashed(area.path(), 1, 10).unwrap();
+        assert_ne!(c.id, d.id);
+        assert_eq!(fs::metadata(d.bin(1)).unwrap().len(), 10);
+    }
+
+    #[test]
+    fn nowrite_denies_writes_and_restores_on_drop() {
+        let area = DataArea::new().unwrap();
+        let dir = area.path().join("nw");
+        fs::create_dir(&dir).unwrap();
+        {
+            let _g = match nowrite(&dir) {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("skipped: icacls unavailable: {e}");
+                    return;
+                }
+            };
+            assert!(fs::write(dir.join("x.txt"), b"x").is_err());
+        }
+        fs::write(dir.join("x.txt"), b"x").unwrap();
     }
 }

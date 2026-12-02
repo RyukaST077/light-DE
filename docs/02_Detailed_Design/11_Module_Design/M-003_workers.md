@@ -16,6 +16,8 @@ UI スレッドから重い処理（ファイルの読み込み・保存・列�
 
 ## 4. 公開メソッド/関数定義
 ### 4.1 Workers::submit
+
+外部変更の `StatTabs` は保存と同じ Io レーンで実行し、一覧の差分に使う `ClassifyPaths` は Scan レーンで実行する（R-04・R-09）。
 #### 概要
 ジョブを待ち行列に入れる。UI スレッドは待たない。
 #### 引数 (Arguments)
@@ -31,6 +33,9 @@ UI スレッドから重い処理（ファイルの読み込み・保存・列�
 1. ワーカーが未作成なら 2 本作る（`ulide-worker-io`、`ulide-worker-scan`）。
 2. `lane` に応じたスレッドのチャネルへ送る。`Io` と `Scan` を別スレッドにし、大きなフォルダの列挙中でも保存・退避が待たされないようにする（仮置き M-17: 2 本を用途で固定すると、保存の遅れ（データ保護）を列挙・検索が起こさない）。
 3. 同じ `coalesce_key`（例：同じタブの検索、同じフォルダの列挙）を持つ未着手のジョブがあれば、古い方を捨てて新しい方だけ残す。
+- 実装の注記（単位 #3）：スレッドはレーンごとに、そのレーンへの最初の依頼で作る（上の 1. のように 2 本を一度には作らない：R-06）。スタックは 256 KiB。
+- 単位 #9 の注記（R-03、A-020）：作成・名前変更・ごみ箱への移動・完全削除のジョブは `Lane::Io` に送り、読み込み・保存と順に処理する。完了は `OpDone` または `RecycleDone` で UI に通知する。
+- 単位 #11 の注記（specs/011-recovery-errlog、R-02、R-04、A-028）：§5 の `Job::Snapshot`・`Job::RecoveryScan` の代わりに `Job::Recovery { store: Arc<Mutex<Store>>, job: RecoveryJob }` を足す。**常に `Lane::Io`**（`Job::Recovery` が強制し、他のレーンには出せない）で、保存・削除と同じ FIFO で順に処理する。`RecoveryJob` は `SnapshotBatch { items, now_ms }`（1 回の発火で期限を過ぎた複数のタブを 1 ジョブにまとめ、内容を全部書いてから目録を 1 回だけ書く）・`Remove { tabs }`・`Finish { keep }`・`Scan`・`ReadEntry { idx, cand }`・`Discard { idx, cand }`・`Release`（と試験専用の `PerfPanic`）。`ReadEntry`／`Discard` は走査の結果の `Candidate`（`Clone`）をジョブに載せて渡し、ワーカー側に候補の一覧を持たない。結果は `Notify::Recovery(RecoveryNote)`。**目録の正本はワーカー側の `Store`**（`Arc<Mutex<Store>>`。UI の写しをジョブに入れない）で、Io のワーカーだけが触る（例外は OS のシャットダウンのときの UI スレッドでの同期の退避：M-014 §4.9）。ロックが毒された（ジョブがパニックした）場合は `into_inner` で続ける。`Scan` は `recovery\` があるときだけ出すので、跡が無い起動では Io のワーカーのスレッドも作らない。
 
 ### 4.2 Workers::cancel
 #### 概要
@@ -85,3 +90,10 @@ struct Envelope { id: JobId, job: Job, cancel: Arc<AtomicBool>, coalesce_key: Op
 - スレッドを作れない：`CoreError::Internal`（E-901）。その依頼は失敗として返す。
 - UI 側チャネルの切断（終了中）：結果を捨ててループを抜ける。
 - `PostMessageW` の失敗（ウィンドウ破棄後）：無視する。
+
+## 改訂履歴
+| バージョン | 日付 | 変更内容 | 承認者 |
+| -- | -- | -- | -- |
+| 1.1 | 2026-11-28 | 単位 #3（003-file-open-save）の実装に合わせて注記（レーンごとの遅延作成 R-06、スタック 256 KiB） | — |
+| 1.2 | 2026-11-30 | 単位 #7（specs/007-find-replace）の実装に合わせて注記（`Job::Find`・`Notify::Found`・`cancels` への登録 R-03） | — |
+| 1.3 | 2026-12-03 | 単位 #11（specs/011-recovery-errlog）の実装に合わせて注記（`Job::Recovery { store, job }` は常に `Lane::Io`、`ReadEntry`／`Discard` は `Candidate` を運ぶ、目録の正本はワーカー側の `Store` A-028） | — |

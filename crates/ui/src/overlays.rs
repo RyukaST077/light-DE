@@ -6,6 +6,7 @@
 //!
 //! 起動時には何も作らない（`AppState.find` は `None`：原則 III）。
 
+pub mod conflict_bar;
 pub mod find_bar;
 pub mod quick_open;
 pub mod text_input;
@@ -42,5 +43,20 @@ mod tests {
         assert_ne!(FIND_TIMER, crate::editor_view::AUTOSCROLL_TIMER);
         assert_ne!(FIND_TIMER, crate::shell::NOTICE_TIMER);
         assert_ne!(FIND_TIMER, crate::editor_view::TIMER_SYNTAX);
+    }
+
+    /// 退避のタイマー（`TIMER_SNAPSHOT`、app の `recovery_flow.rs` に定義。ui は app に依存しないので
+    /// 値 4 をここに書く）は 1・2・3・5 と重ならない。
+    #[test]
+    fn snapshot_timer_id_4_is_distinct_from_the_other_timers() {
+        const TIMER_SNAPSHOT: TimerId = 4;
+        let others = [
+            crate::editor_view::AUTOSCROLL_TIMER,
+            crate::shell::NOTICE_TIMER,
+            crate::editor_view::TIMER_SYNTAX,
+            FIND_TIMER,
+        ];
+        assert_eq!(others, [1, 2, 3, 5]);
+        assert!(!others.contains(&TIMER_SNAPSHOT));
     }
 }

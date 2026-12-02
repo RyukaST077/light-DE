@@ -1098,6 +1098,12 @@ impl Te<'_> {
             f.tabs.len() == 10 && f.tabs.iter().filter(|t| t.dirty).count() == 3
         })?;
         self.dock()?;
+        // 単位 #11：未保存のタブは最後の編集の 5 秒後に 1 回だけ退避される（ADR-011）。それが終わってから測る
+        self.wait(
+            "the unsaved tabs are backed up",
+            15_000,
+            Full::recovery_settled,
+        )?;
         sleep(Duration::from_secs(3));
         let idle_start = proc::qpc();
         let cpu0 = self.ide.cpu_100ns().ok_or("cannot read the IDE CPU time")?;

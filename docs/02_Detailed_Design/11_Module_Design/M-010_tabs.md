@@ -90,6 +90,8 @@ IDE 内の名前変更（M-011）・別名保存でパスが変わったとき�
 pub struct Tabs {
     order: Vec<TabId>,               // タブバーの並び順
     tabs: HashMap<TabId, Tab>,
+
+`Tab` は `conflict`、`confirm_on_next_save`、`ack` を持つ。保存・再読み込みが成功すると解除する。再読み込みでは Undo を初期化し、古い検索・描画結果を再適用しないようバッファの版を進める。
     active: Option<TabId>,
     next_id: u32,                    // tab_id（TBL-002 の tab_id）
     next_untitled: u32,              // 無題-n の n

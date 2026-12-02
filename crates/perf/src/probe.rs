@@ -166,6 +166,12 @@ pub struct Full {
     pub clipboard_len: Option<u64>,
     /// 単位 #9：タブの `missing`・`tooltip_dir`（`tabs` と同じ順。`TabInfo` は単位 #4 の形のまま）
     pub tab_ops: Vec<TabOps>,
+    pub watch: Option<WatchInfo>,
+    pub conflict_bar: Option<ConflictBarInfo>,
+    /// 単位 #11：退避の状態（`recovery`）。古い IDE・`"recovery":null` の応答では None
+    pub recovery: Option<RecoveryProbe>,
+    /// 単位 #11：エラーログの状態（`errlog`）。古い IDE・`"errlog":null` の応答では None
+    pub errlog: Option<ErrlogProbe>,
 }
 
 /// `tabs[]` の単位 #9 の追加（`missing`・`tooltip_dir`）。`id` で `TabInfo` と対応する
@@ -176,6 +182,83 @@ pub struct TabOps {
     pub missing: bool,
     /// タブのパスの親フォルダの名前（最後の 1 要素だけ：原則 V）。無題なら None
     pub tooltip_dir: Option<String>,
+    pub conflict: bool,
+    pub confirm_next: bool,
+    pub hash: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WatchInfo {
+    pub thread: bool,
+    pub targets: u64,
+    pub root_ok: bool,
+    pub batches: u64,
+    pub overflows: u64,
+    pub stat_jobs: u64,
+    pub reloads: u64,
+    pub dir_reloads: u64,
+}
+
+/// 単位 #11：`recovery`（specs/011-recovery-errlog/contracts/perf-cli.md §5、data-model §1.4）。パス・内容は含まない
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RecoveryProbe {
+    /// 退避が使える（W-101 でない）
+    pub enabled: bool,
+    /// 自分のフォルダを作った
+    pub dir: bool,
+    /// 目録のエントリ数（UI 側の写し）
+    pub entries: u64,
+    /// `TIMER_SNAPSHOT` が動いている
+    pub armed: bool,
+    /// `TIMER_SNAPSHOT` の発火の累計
+    pub timer_fires: u64,
+    /// 退避の書き込みの成功の累計（タブ単位）
+    pub writes: u64,
+    /// エントリの削除の累計
+    pub removes: u64,
+    /// 退避の失敗の累計
+    pub failures: u64,
+    /// 退避が必要なタブの数
+    pub pending: u64,
+    /// 書き込み中のタブの数
+    pub in_flight: u64,
+    /// 直前の発火の UI 側の処理時間（µs）
+    pub ui_us_last: u64,
+    /// 直前の `SnapshotBatch` のワーカーの時間（ms）
+    pub worker_ms_last: f64,
+    /// 最後の編集の受信 → 結果の受信（ms）
+    pub key_to_done_ms_last: f64,
+    /// 復元確認の残り
+    pub candidates: u64,
+    /// 起動時の確認を終えた
+    pub scan_done: bool,
+}
+
+/// 単位 #11：`errlog`（同上）
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ErrlogProbe {
+    /// ログのスレッドが動いている（エラーの前は false）
+    pub thread: bool,
+    pub records: u64,
+    pub written: u64,
+    pub dropped: u64,
+    pub suppressed: u64,
+    /// `record` の 1 回の最大（µs）
+    pub record_us_max: u64,
+    /// `record` の直近 64 回の p95（µs、SC-014。古い出力に無ければ 0）
+    pub record_us_p95: u64,
+    /// 書き込みの 1 回の最大（ms）
+    pub write_ms_max: f64,
+    /// 最後の書き込み（ms。古い出力に無ければ 0）
+    pub write_ms_last: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConflictBarInfo {
+    pub visible: bool,
+    pub busy: bool,
+    pub keep: Rect4,
+    pub reload: Rect4,
 }
 
 /// `popup`（単位 #9）：メニューの持ち主と、項目の ID・有効
@@ -396,6 +479,11 @@ impl Full {
     pub fn syntax_pending(&self) -> Option<bool> {
         self.syntax.map(|s| s.pending)
     }
+    /// 単位 #11：未保存の内容の退避が落ち着いた（タイマーなし・書き込み中なし）。`recovery` が無い
+    /// 古い IDE では true。アイドルの測定の前に、編集の 5 秒後の 1 回限りの退避（ADR-011）を待つのに使う
+    pub fn recovery_settled(&self) -> bool {
+        self.recovery.is_none_or(|r| !r.armed && r.in_flight == 0)
+    }
 }
 
 impl Full {
@@ -520,6 +608,10 @@ pub fn parse_full(json: &str) -> Option<Full> {
         tree: parse_tree(json),
         quick_open: parse_quick_open(json),
         marks: parse_marks(json),
+        watch: parse_watch(json),
+        conflict_bar: parse_conflict_bar(json),
+        recovery: parse_recovery(json),
+        errlog: parse_errlog(json),
         dialog_folder: json_bool(json, "dialog_folder"),
         dialog_unsaved: json_u64(json, "dialog_unsaved"),
         dialog_reason: json_string(json, "dialog_reason"),
@@ -809,6 +901,7 @@ pub struct Marks {
     pub cands: i64,
     /// 単位 #9：操作の結果を受けた直後の描画（`PerfMark::TreeOp`）。古い IDE では 0
     pub treeop: i64,
+    pub fsapply: i64,
 }
 
 fn json_i64(json: &str, key: &str) -> Option<i64> {
@@ -975,6 +1068,9 @@ fn parse_tab_ops(json: &str) -> Vec<TabOps> {
                 id: json_u64(o, "id")?,
                 missing: json_bool(o, "missing").unwrap_or(false),
                 tooltip_dir: json_string(o, "tooltip_dir"),
+                conflict: json_bool(o, "conflict").unwrap_or(false),
+                confirm_next: json_bool(o, "confirm_next").unwrap_or(false),
+                hash: json_hex(o, "hash"),
             })
         })
         .collect()
@@ -1002,6 +1098,70 @@ fn parse_marks(json: &str) -> Option<Marks> {
         index: json_i64(body, "index")?,
         cands: json_i64(body, "cands")?,
         treeop: json_i64(body, "treeop").unwrap_or(0),
+        fsapply: json_i64(body, "fsapply").unwrap_or(0),
+    })
+}
+
+fn parse_watch(json: &str) -> Option<WatchInfo> {
+    let body = object_body(json, "watch")?;
+    Some(WatchInfo {
+        thread: json_bool(body, "thread")?,
+        targets: json_u64(body, "targets")?,
+        root_ok: json_bool(body, "root_ok")?,
+        batches: json_u64(body, "batches")?,
+        overflows: json_u64(body, "overflows")?,
+        stat_jobs: json_u64(body, "stat_jobs")?,
+        reloads: json_u64(body, "reloads")?,
+        dir_reloads: json_u64(body, "dir_reloads")?,
+    })
+}
+
+/// `"recovery":{…}`（無い・null・欠けたキーは None。`dir`・`entries` などは他のオブジェクトと同名なので本体だけを読む）
+fn parse_recovery(json: &str) -> Option<RecoveryProbe> {
+    let b = object_body(json, "recovery")?;
+    Some(RecoveryProbe {
+        enabled: json_bool(b, "enabled")?,
+        dir: json_bool(b, "dir")?,
+        entries: json_u64(b, "entries")?,
+        armed: json_bool(b, "armed")?,
+        timer_fires: json_u64(b, "timer_fires")?,
+        writes: json_u64(b, "writes")?,
+        removes: json_u64(b, "removes")?,
+        failures: json_u64(b, "failures")?,
+        pending: json_u64(b, "pending")?,
+        in_flight: json_u64(b, "in_flight")?,
+        ui_us_last: json_u64(b, "ui_us_last")?,
+        // まだ測っていない値は null でもよい
+        worker_ms_last: json_f64(b, "worker_ms_last").unwrap_or(0.0),
+        key_to_done_ms_last: json_f64(b, "key_to_done_ms_last").unwrap_or(0.0),
+        candidates: json_u64(b, "candidates")?,
+        scan_done: json_bool(b, "scan_done")?,
+    })
+}
+
+/// `"errlog":{…}`（無い・null・欠けたキーは None）
+fn parse_errlog(json: &str) -> Option<ErrlogProbe> {
+    let b = object_body(json, "errlog")?;
+    Some(ErrlogProbe {
+        thread: json_bool(b, "thread")?,
+        records: json_u64(b, "records")?,
+        written: json_u64(b, "written")?,
+        dropped: json_u64(b, "dropped")?,
+        suppressed: json_u64(b, "suppressed")?,
+        record_us_max: json_u64(b, "record_us_max")?,
+        record_us_p95: json_u64(b, "record_us_p95").unwrap_or(0),
+        write_ms_max: json_f64(b, "write_ms_max").unwrap_or(0.0),
+        write_ms_last: json_f64(b, "write_ms_last").unwrap_or(0.0),
+    })
+}
+
+fn parse_conflict_bar(json: &str) -> Option<ConflictBarInfo> {
+    let body = object_body(json, "conflict_bar")?;
+    Some(ConflictBarInfo {
+        visible: json_bool(body, "visible")?,
+        busy: json_bool(body, "busy")?,
+        keep: json_rect4(body, "keep")?,
+        reload: json_rect4(body, "reload")?,
     })
 }
 
@@ -1545,6 +1705,7 @@ mod tests {
                 index: 0,
                 cands: 123_456_790,
                 treeop: 0,
+                fsapply: 0,
             })
         );
         // 単位 #8 の応答：`op` は none、`editing`・単位 #9 の追加は無し
@@ -1734,5 +1895,62 @@ mod tests {
         let f = parse_full(&append8(&j)).expect("parse");
         assert!(f.tree.is_some() && f.editing().is_none());
         assert!(Full::default().tree_op() == "none" && Full::default().mark_tree() == 0);
+    }
+
+    const RECOVERY_JSON: &str = concat!(
+        "{\"hash\":\"cbf29ce484222325\",\"len\":0,\"lines\":1,\"line\":1,\"col\":1,\"sel\":[0,0],",
+        "\"top\":1,\"dpi\":96,\"line_len\":0,\"line_hash\":\"cbf29ce484222325\",",
+        "\"text_left\":48.00,\"text_top\":30.00,\"line_h\":17.00,\"dialog\":\"C-003\",\"notice\":\"W-103\",",
+        "\"recovery\":{\"enabled\":true,\"dir\":true,\"entries\":2,\"armed\":false,\"timer_fires\":7,",
+        "\"writes\":5,\"removes\":1,\"failures\":3,\"pending\":0,\"in_flight\":1,\"ui_us_last\":412,",
+        "\"worker_ms_last\":12.5,\"key_to_done_ms_last\":null,\"candidates\":4,\"scan_done\":true},",
+        "\"errlog\":{\"thread\":true,\"records\":9,\"written\":8,\"dropped\":1,\"suppressed\":2,",
+        "\"record_us_max\":33,\"write_ms_max\":1.25}}"
+    );
+
+    #[test]
+    fn parses_recovery_and_errlog() {
+        let f = parse_full(RECOVERY_JSON).expect("parse");
+        assert!(f.dialog_is("C-003"));
+        assert_eq!(f.notice.as_deref(), Some("W-103"));
+        let r = f.recovery.expect("recovery");
+        assert!(r.enabled && r.dir && !r.armed && r.scan_done);
+        assert_eq!(
+            (r.entries, r.timer_fires, r.writes, r.removes),
+            (2, 7, 5, 1)
+        );
+        assert_eq!(
+            (r.failures, r.pending, r.in_flight, r.ui_us_last),
+            (3, 0, 1, 412)
+        );
+        assert_eq!(
+            (r.worker_ms_last, r.key_to_done_ms_last, r.candidates),
+            (12.5, 0.0, 4)
+        );
+        let e = f.errlog.expect("errlog");
+        assert!(e.thread);
+        assert_eq!(
+            (e.records, e.written, e.dropped, e.suppressed),
+            (9, 8, 1, 2)
+        );
+        assert_eq!((e.record_us_max, e.write_ms_max), (33, 1.25));
+    }
+
+    #[test]
+    fn recovery_and_errlog_absent_or_null_are_none() {
+        let cut = RECOVERY_JSON.find(",\"recovery\"").unwrap();
+        let old = format!("{}}}", &RECOVERY_JSON[..cut]);
+        let f = parse_full(&old).expect("parse");
+        assert!(f.recovery.is_none() && f.errlog.is_none());
+        let nulls = format!(
+            "{},\"recovery\":null,\"errlog\":null}}",
+            &RECOVERY_JSON[..cut]
+        );
+        let f = parse_full(&nulls).expect("parse");
+        assert!(f.recovery.is_none() && f.errlog.is_none());
+        // 欠けたキーは None（契約とずれたら気づける）
+        let broken = RECOVERY_JSON.replace("\"scan_done\":true", "\"scan\":true");
+        let f = parse_full(&broken).expect("parse");
+        assert!(f.recovery.is_none() && f.errlog.is_some());
     }
 }

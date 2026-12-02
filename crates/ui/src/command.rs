@@ -25,6 +25,8 @@ pub struct CommandContext {
     pub tree_busy: bool,
     /// ツリーの選択がファイル（`TreeOpen` 用：単位 #9、data-model §3.2）。
     pub tree_selection_is_file: bool,
+    pub active_conflict: bool,
+    pub conflict_busy: bool,
 }
 
 /// 単位 #9 のツリーの操作（作成・名前変更・削除・開く・パスのコピー）が app に配線済みか。
@@ -43,6 +45,8 @@ impl CommandContext {
             tab_count: 1,
             tree_busy: false,
             tree_selection_is_file: false,
+            active_conflict: false,
+            conflict_busy: false,
         }
     }
 }
@@ -81,6 +85,8 @@ pub enum Command {
     EditSelectAll,
     EditFind,
     EditReplace,
+    ConflictKeep,
+    ConflictReload,
     ViewToggleTree,
     ViewToggleTerminal,
     ViewFocusNext,
@@ -103,7 +109,7 @@ pub enum Command {
 
 impl Command {
     /// 全列挙子（`ViewResizePanel`・`Tab*Id` は引数 0 の代表）。表駆動テスト・メニュー定義用。
-    pub const ALL: [Command; 39] = [
+    pub const ALL: [Command; 41] = [
         Command::FileNew,
         Command::FileOpen,
         Command::FileOpenFolder,
@@ -128,6 +134,8 @@ impl Command {
         Command::EditSelectAll,
         Command::EditFind,
         Command::EditReplace,
+        Command::ConflictKeep,
+        Command::ConflictReload,
         Command::ViewToggleTree,
         Command::ViewToggleTerminal,
         Command::ViewFocusNext,
@@ -172,6 +180,8 @@ impl Command {
             Command::EditSelectAll => "edit.select_all",
             Command::EditFind => "edit.find",
             Command::EditReplace => "edit.replace",
+            Command::ConflictKeep => "conflict.keep",
+            Command::ConflictReload => "conflict.reload",
             Command::ViewToggleTree => "view.toggle_tree",
             Command::ViewToggleTerminal => "view.toggle_terminal",
             Command::ViewFocusNext => "view.focus_next",
@@ -226,6 +236,8 @@ impl Command {
                 | Command::EditPaste
                 | Command::EditFind
                 | Command::EditReplace
+                | Command::ConflictKeep
+                | Command::ConflictReload
                 | Command::TabCopyPath(_)
         ) || (TREE_OPS_WIRED
             && matches!(
@@ -246,6 +258,9 @@ impl Command {
         }
         match self {
             Command::FileSave => cx.has_tabs && !cx.active_read_only,
+            Command::ConflictKeep | Command::ConflictReload => {
+                cx.active_conflict && !cx.conflict_busy
+            }
             Command::TabNext | Command::TabPrev => cx.tab_count >= 2,
             Command::FileSaveAs
             | Command::TabClose
@@ -505,12 +520,12 @@ mod tests {
     }
 
     #[test]
-    fn cm09_all_has_39_unique_names() {
-        assert_eq!(Command::ALL.len(), 39);
+    fn cm09_all_commands_have_unique_names() {
+        assert_eq!(Command::ALL.len(), 41);
         let mut names: Vec<&str> = Command::ALL.iter().map(Command::name).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 39);
+        assert_eq!(names.len(), Command::ALL.len());
         assert_eq!(Command::TreeOpen.name(), "tree.open");
         assert_eq!(Command::TreeCopyPath.name(), "tree.copy_path");
         assert!(Command::ALL.contains(&Command::TreeOpen));
@@ -528,6 +543,8 @@ mod tests {
             tab_count: 2,
             tree_busy: false,
             tree_selection_is_file: true,
+            active_conflict: true,
+            conflict_busy: false,
         };
         for c in Command::ALL {
             assert_eq!(c.is_enabled(&cx), c.is_available(), "{}", c.name());

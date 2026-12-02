@@ -5,13 +5,14 @@
 
 mod atomic;
 mod list;
+mod lock;
 mod ops;
 mod win32_steps;
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 
-use ulide_platform::fs::{Baseline, FileRead, FileStat, FsOps, SaveOutcome};
+use ulide_platform::fs::{Baseline, FileRead, FileStat, FsOps, LockClaim, LockHandle, SaveOutcome};
 use ulide_platform::{ErrorKind, PlatformError};
 use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Foundation::HANDLE;
@@ -83,6 +84,38 @@ impl FsOps for Win32Fs {
     }
     fn delete_permanent(&self, p: &Path) -> Result<(), PlatformError> {
         ops::delete_permanent(p)
+    }
+
+    // 単位 #11（M-028 §4.5〜4.7、contracts/platform-recovery.md §1）
+    fn delete_file(&self, p: &Path) -> Result<(), PlatformError> {
+        ops::delete_file(p)
+    }
+    fn remove_dir(&self, p: &Path) -> Result<(), PlatformError> {
+        ops::remove_dir(p)
+    }
+    fn write_atomic_stream(
+        &self,
+        p: &Path,
+        parts: &mut dyn Iterator<Item = &[u8]>,
+    ) -> Result<(), PlatformError> {
+        atomic::atomic_replace_parts(&mut Win32Steps::new(), p, parts)
+    }
+    fn append_locked(
+        &self,
+        p: &Path,
+        rotate: &dyn Fn(u64) -> bool,
+        rotated: &Path,
+        line: &[u8],
+        mutex: &str,
+        wait_ms: u32,
+    ) -> Result<(), PlatformError> {
+        lock::append_locked(p, rotate, rotated, line, mutex, wait_ms)
+    }
+    fn create_lock(&self, p: &Path, content: &[u8]) -> Result<LockHandle, PlatformError> {
+        lock::create_lock(p, content)
+    }
+    fn try_claim_lock(&self, p: &Path) -> Result<LockClaim, PlatformError> {
+        lock::try_claim_lock(p)
     }
 }
 

@@ -26,10 +26,14 @@ macro_rules! sources {
 
 const SOURCES: &[(&str, &str)] = sources![
     "app/src/controller.rs",
+    "app/src/diag.rs",
+    "app/src/external_flow.rs",
     "app/src/file_flow.rs",
     "app/src/find_flow.rs",
     "app/src/main.rs",
+    "app/src/recovery_flow.rs",
     "app/src/tree_ops.rs",
+    "app/src/watch_flow.rs",
     "app/src/workers.rs",
     "app/src/workspace_flow.rs",
     "ui/src/command.rs",
@@ -40,6 +44,7 @@ const SOURCES: &[(&str, &str)] = sources![
     "ui/src/lib.rs",
     "ui/src/messages.rs",
     "ui/src/overlays.rs",
+    "ui/src/overlays/conflict_bar.rs",
     "ui/src/overlays/find_bar.rs",
     "ui/src/overlays/quick_open.rs",
     "ui/src/overlays/text_input.rs",
@@ -49,11 +54,14 @@ const SOURCES: &[(&str, &str)] = sources![
     "ui/src/theme.rs",
     "ui/src/tree_view.rs",
     "platform-win32/src/clipboard.rs",
+    "platform-win32/src/diag.rs",
     "platform-win32/src/dialogs.rs",
     "platform-win32/src/error.rs",
     "platform-win32/src/fs.rs",
+    "platform-win32/src/fswatch.rs",
     "platform-win32/src/fs/atomic.rs",
     "platform-win32/src/fs/list.rs",
+    "platform-win32/src/fs/lock.rs",
     "platform-win32/src/fs/ops.rs",
     "platform-win32/src/recycle.rs",
     "platform-win32/src/fs/win32_steps.rs",
@@ -73,6 +81,7 @@ const SOURCES: &[(&str, &str)] = sources![
 const TEST_ONLY: &[&str] = &[
     "app/src/tree_ops/tests.rs",
     "app/src/workspace_flow/tests.rs",
+    "platform-win32/src/pw_tests.rs",
     "ui/src/editor_view/tests.rs",
 ];
 

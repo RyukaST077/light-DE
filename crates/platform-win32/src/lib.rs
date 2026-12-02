@@ -3,21 +3,27 @@
 //! アイドル時にタイマー・スレッド・ポーリングを作らず、ファイル・レジストリに書き込まない。
 
 mod clipboard;
+mod diag;
 mod dialogs;
 mod error;
 mod fs;
+mod fswatch;
 mod ime;
 mod input;
 mod menu;
 mod paths;
 mod perf;
+#[cfg(test)]
+mod pw_tests;
 mod recycle;
 mod render;
 mod text;
 mod theme;
 mod window;
 
+pub use diag::{RawFrame, Win32Clock, capture_frames};
 pub use fs::Win32Fs;
+pub use fswatch::Win32FsWatch;
 pub use paths::Win32Paths;
 pub use perf::perf_theme_override;
 pub use recycle::Win32Recycle;

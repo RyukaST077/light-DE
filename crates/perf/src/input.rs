@@ -434,6 +434,52 @@ pub fn oem3_is_jis_at() -> bool {
     unsafe { MapVirtualKeyW(u32::from(VK_OEM_3.0), MAPVK_VK_TO_VSC) == 0x1A }
 }
 
+// ---------------------------------------------------------------------------------------------
+// 単位 #11：退避・エラーログの試験用のメッセージ（specs/011-recovery-errlog/contracts/platform-recovery.md §3）
+
+/// `WM_APP + 0x54`：試験用の故障（`ULIDE_PERF_READY` のときだけ IDE が受ける）。wParam 1＝UI のハンドラーの中でパニック、
+/// 2＝Io のワーカーでパニックするジョブ
+pub const WM_PERF_FAULT: u32 = WM_APP + 0x54;
+/// `WM_APP + 0x54` の wParam：UI スレッドのパニック
+#[allow(dead_code)] // E2E（011 の後続タスク）が使う
+pub const FAULT_UI_PANIC: usize = 1;
+/// `WM_APP + 0x54` の wParam：Io のワーカーのパニック
+#[allow(dead_code)] // 同上
+pub const FAULT_WORKER_PANIC: usize = 2;
+
+/// `WM_APP + 0x54`（wParam＝`kind`）を投げる。UI のパニックはプロセスを終わらせるので、答えを待たない `PostMessage`
+#[allow(dead_code)] // E2E（011 の後続タスク：E229・E232）が使う
+pub fn post_perf_fault(hwnd: HWND, kind: usize) -> Result<(), String> {
+    // SAFETY: 値だけのメッセージ。ウィンドウは IDE のもの
+    unsafe { PostMessageW(Some(hwnd), WM_PERF_FAULT, WPARAM(kind), LPARAM(0)) }
+        .map_err(|e| format!("PostMessage(WM_APP+0x54): {e}"))
+}
+
+/// `WM_QUERYENDSESSION`（wParam 0・lParam 0）を `SendMessageTimeout`（`SMTO_ABORTIFHUNG`、5 秒）で送り、
+/// ウィンドウプロシージャの戻り値が TRUE（0 でない）かを返す。IDE は退避を確かめてから TRUE を返す（FR-022）。
+/// 届かなかった（タイムアウト・ウィンドウなし）ときは `Err`
+#[allow(dead_code)] // E2E（011 の後続タスク：E232）が使う
+pub fn send_query_end_session(hwnd: HWND) -> Result<bool, String> {
+    let mut res = 0usize;
+    // SAFETY: 値だけのメッセージ。`res` は呼び出しの間だけ生きる
+    let r = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_QUERYENDSESSION,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            5000,
+            Some(&mut res),
+        )
+    };
+    if r.0 == 0 {
+        Err("WM_QUERYENDSESSION timed out or the window is gone".into())
+    } else {
+        Ok(res != 0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,5 +583,19 @@ mod tests {
         assert_eq!(dip_to_screen((100, 50), 1.0, 10.0, 20.0), (110, 70));
         assert_eq!(dip_to_screen((100, 50), 1.5, 10.0, 21.0), (115, 82)); // 31.5 → 82
         assert_eq!(dip_to_screen((0, 0), 2.0, 0.25, 0.25), (1, 1)); // 0.5 → 1
+    }
+
+    #[test]
+    fn perf_fault_message_is_wm_app_0x54() {
+        assert_eq!(WM_PERF_FAULT, 0x8054);
+        assert_eq!((FAULT_UI_PANIC, FAULT_WORKER_PANIC), (1, 2));
+    }
+
+    #[test]
+    fn helpers_report_errors_for_a_missing_window() {
+        // 無いウィンドウ（ハンドル 0 は「全ウィンドウ」の意味になるので使わない）
+        let gone = HWND(0x7FFF_FFF0usize as *mut _);
+        assert!(post_perf_fault(gone, FAULT_WORKER_PANIC).is_err());
+        assert!(send_query_end_session(gone).is_err());
     }
 }

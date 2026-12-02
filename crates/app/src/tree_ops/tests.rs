@@ -483,6 +483,9 @@ fn create_races_and_internal_failures_use_their_own_dialog_ids() {
             Some(kind.name())
         );
         assert_eq!(a.selected(), Path::new(WS));
+        // 操作の失敗は種類とコードだけ記録する（`Internal` はパニックフックの担当）
+        let want = u64::from(kind != ErrorKind::Internal);
+        assert_eq!(a.handler.state.errlog.stats().records, want, "{kind:?}");
     }
 }
 
@@ -717,4 +720,28 @@ fn wf25_workspace_replaced_during_rename_updates_only_tabs() {
         a.handler.state.tabs.get(id).unwrap().path.as_deref(),
         Some(Path::new(r"C:\ws\src\moved.rs"))
     );
+}
+
+#[test]
+fn an_external_removal_of_the_renamed_row_ends_the_operation() {
+    use ulide_platform::watch::{Change, ChangeKind};
+    let mut a = App::new();
+    a.expand_src();
+    a.select(LIB);
+    a.dispatch(Command::TreeRename);
+    assert!(a.handler.state.tree_view.is_editing());
+    // 名前入力の最中に、その項目が外で消えて一覧が更新される（単位 #10）
+    a.fs.remove(Path::new(LIB));
+    let change = Change {
+        rel: PathBuf::from(r"src\lib.rs"),
+        kind: ChangeKind::Removed,
+    };
+    workspace_flow::apply_watch_changes(&mut a.handler, &a.win, &[change], false);
+    a.wait(|h| h.state.tree_op.is_none());
+    assert!(!a.handler.state.tree_view.is_editing());
+    // 次の名前変更を始められる
+    a.select(MAIN);
+    a.dispatch(Command::TreeRename);
+    assert!(a.handler.state.tree_view.is_editing());
+    assert!(a.handler.state.tree_op.is_some());
 }

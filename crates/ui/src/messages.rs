@@ -95,9 +95,22 @@ pub fn e901(cause: &str) -> String {
 // どの関数もファイルの内容を受け取らない（原則 V）。
 
 /// 通知（ステータスバー左端）の ID（probe の `notice`）。
+pub const NOTICE_I001: &str = "I-001";
+pub const C010_TEXT: &str = "このファイルは IDE の外で変更されました。";
+pub const BTN_KEEP: &str = "IDE の内容を保持(K)";
+pub const BTN_RELOAD: &str = "ディスクから再読み込み(R)";
+pub const NOTICE_W201: &str = "W-201";
+pub const W201_TEXT: &str =
+    "フォルダの変更を監視できません。IDE の外での変更が表示に反映されない場合があります。";
+pub const ROOT_MISSING: &str = "（ディスク上に無し）";
 pub const NOTICE_I002: &str = "I-002";
 pub const NOTICE_I006: &str = "I-006";
 pub const NOTICE_I009: &str = "I-009";
+
+/// 外部変更による再読み込みが完了した通知（M-012、I-001）。
+pub fn i001(name: &str) -> String {
+    format!("「{name}」を IDE の外での変更に合わせて再読み込みしました。")
+}
 
 /// I-002：「「{name}」を読み込んでいます…（{percent}%）」。
 pub fn i002_loading(name: &str, percent: u32) -> String {
@@ -561,6 +574,76 @@ fn delete_task(main: String, content: String, ok_id: u32, ok_label: &str) -> Tas
         default: BTN_CANCEL,
         on_cancel: Some(BTN_CANCEL),
     }
+}
+
+// ---------------------------------------------------------------------------
+// 単位 #11：クラッシュ復元・エラーログ（data-model §4、ui-app-recovery §1、00_Screen_Common C-003・
+// W-101〜W-104）。パスは表示のためだけに受け取り、共通 §3.13 の制御文字のエスケープを通す（原則 V）。
+
+/// 通知の ID：W-101〜W-104（probe の `notice`）。
+pub const NOTICE_W101: &str = "W-101";
+pub const NOTICE_W102: &str = "W-102";
+pub const NOTICE_W103: &str = "W-103";
+pub const NOTICE_W104: &str = "W-104";
+
+/// C-003 のボタンの ID（既存の 101〜107 と重ならない値）。
+pub const BTN_RESTORE: u32 = 121;
+pub const BTN_DISCARD_RESTORE: u32 = 122;
+
+/// W-101：データフォルダに書き込めず、自動退避を使えない。
+pub fn w101() -> String {
+    "未保存の内容の自動退避を使えません（データフォルダに書き込めません）。こまめに保存してください。"
+        .to_string()
+}
+
+/// W-102：退避できるタブの数の上限に達した。
+pub fn w102() -> String {
+    "退避できるタブの数の上限に達しました。古いタブの自動退避を停止しています。".to_string()
+}
+
+/// W-103：「復元できない退避内容がありました（{n} 件）。場所：{フォルダのパス}」。
+pub fn w103(n: usize, dir: &str) -> String {
+    format!(
+        "復元できない退避内容がありました（{n} 件）。場所：{}",
+        escape_display(dir)
+    )
+}
+
+/// W-104：「未保存の内容を自動退避できませんでした。{cause}（再試行しています）」（`cause` は
+/// `cause_text` の戻り値）。
+pub fn w104(cause: &str) -> String {
+    format!("未保存の内容を自動退避できませんでした。{cause}（再試行しています）")
+}
+
+/// C-003 の主文（SCR-007）。
+pub const C003_MAIN: &str =
+    "前回、異常終了したウィンドウの未保存の内容が残っています。復元しますか？";
+
+/// C-003 の TaskDialog（情報アイコン。SCR-007）。補足欄＝元のパス（または「無題-n」）と
+/// 「退避日時：{ローカル時刻}（{i}/{n} 件目）」。既定＝［復元する］、Esc・×＝後で確認する
+/// （`BTN_CANCEL`。ボタンは持たない）。
+pub fn c003_task(path_or_name: &str, local_time: &str, i: usize, n: usize) -> TaskSpec {
+    TaskSpec {
+        icon: TaskIcon::Info,
+        title: PRODUCT_NAME.to_string(),
+        main: C003_MAIN.to_string(),
+        content: format!(
+            "{}\n退避日時：{local_time}（{i}/{n} 件目）",
+            escape_display(path_or_name)
+        ),
+        expanded: None,
+        buttons: vec![
+            (BTN_RESTORE, "復元する(&R)".to_string()),
+            (BTN_DISCARD_RESTORE, "破棄する(&D)".to_string()),
+        ],
+        default: BTN_RESTORE,
+        on_cancel: Some(BTN_CANCEL),
+    }
+}
+
+/// 復元したタブの表示名：「{display}（復元）」。
+pub fn restored_name(display: &str) -> String {
+    format!("{display}（復元）")
 }
 
 #[cfg(test)]
@@ -1081,5 +1164,107 @@ mod tests {
             assert_eq!(id as usize, i + 1);
             assert!(label.contains(&format!("({access})")), "{label}");
         }
+    }
+
+    // ---- 単位 #11：MS01〜MS08（ui-app-recovery §1） ----
+
+    #[test]
+    fn ms01_c003_task_layout() {
+        let t = c003_task(r"C:\work\a.rs", "2026/11/27 10:30:12", 1, 3);
+        assert_eq!(t.icon, TaskIcon::Info);
+        assert_eq!(t.title, PRODUCT_NAME);
+        assert_eq!(
+            t.main,
+            "前回、異常終了したウィンドウの未保存の内容が残っています。復元しますか？"
+        );
+        assert_eq!(
+            t.content,
+            "C:\\work\\a.rs\n退避日時：2026/11/27 10:30:12（1/3 件目）"
+        );
+        assert_eq!(
+            t.buttons,
+            vec![
+                (BTN_RESTORE, "復元する(&R)".to_string()),
+                (BTN_DISCARD_RESTORE, "破棄する(&D)".to_string()),
+            ]
+        );
+        assert_eq!(t.default, BTN_RESTORE);
+        // Esc・× は取り消し（後で確認する）。
+        assert!(t.on_cancel.is_some());
+        assert_eq!(t.expanded, None);
+        // 新規タブ（パスなし）は「無題-n」。
+        let t = c003_task("無題-2", "2026/11/27 10:30:12", 2, 3);
+        assert!(t.content.starts_with("無題-2\n"));
+        assert!(t.content.ends_with("（2/3 件目）"));
+    }
+
+    #[test]
+    fn ms02_control_chars_in_paths_are_escaped() {
+        let raw = "C:\\a\u{202E}b.rs";
+        let want = r"C:\a\u{202E}b.rs";
+        let t = c003_task(raw, "t", 1, 1);
+        assert!(t.content.starts_with(want), "{}", t.content);
+        assert!(!t.content.contains('\u{202E}'));
+        let w = w103(1, raw);
+        assert!(w.ends_with(want), "{w}");
+        assert!(!w.contains('\u{202E}'));
+    }
+
+    #[test]
+    fn ms03_w101_text() {
+        assert_eq!(
+            w101(),
+            "未保存の内容の自動退避を使えません（データフォルダに書き込めません）。こまめに保存してください。"
+        );
+    }
+
+    #[test]
+    fn ms04_w102_text() {
+        assert_eq!(
+            w102(),
+            "退避できるタブの数の上限に達しました。古いタブの自動退避を停止しています。"
+        );
+    }
+
+    #[test]
+    fn ms05_w103_has_count_and_place() {
+        assert_eq!(
+            w103(2, r"C:\d\UltraLightIDE\recovery\X"),
+            "復元できない退避内容がありました（2 件）。場所：C:\\d\\UltraLightIDE\\recovery\\X"
+        );
+    }
+
+    #[test]
+    fn ms06_w104_has_cause_and_retry() {
+        assert_eq!(
+            w104(&cause_text(ErrorKind::DiskFull, 0x70)),
+            "未保存の内容を自動退避できませんでした。ディスクの空き容量が不足しています。（再試行しています）"
+        );
+    }
+
+    #[test]
+    fn ms07_restored_name() {
+        assert_eq!(restored_name("main.rs"), "main.rs（復元）");
+        assert_eq!(restored_name("無題-1"), "無題-1（復元）");
+    }
+
+    #[test]
+    fn ms08_button_ids_do_not_collide() {
+        assert_eq!((BTN_RESTORE, BTN_DISCARD_RESTORE), (121, 122));
+        let existing = [
+            BTN_SAVE_CLOSE,
+            BTN_DISCARD_CLOSE,
+            BTN_CANCEL,
+            BTN_OVERWRITE,
+            BTN_OK,
+            BTN_RECYCLE,
+            BTN_DELETE_PERMANENT,
+        ];
+        assert!(!existing.contains(&BTN_RESTORE));
+        assert!(!existing.contains(&BTN_DISCARD_RESTORE));
+        assert_eq!(
+            [NOTICE_W101, NOTICE_W102, NOTICE_W103, NOTICE_W104],
+            ["W-101", "W-102", "W-103", "W-104"]
+        );
     }
 }

@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use ulide_platform::fs::{Baseline, Paths};
 
 use crate::buffer::{Buffer, Eol};
-use crate::editor::EditorState;
+use crate::editor::{EditorState, Selection};
 use crate::fileio::Loaded;
 use crate::syntax::Highlighter;
 
@@ -54,6 +54,13 @@ pub struct TabView {
     pub scroll_x: f32,
 }
 
+/// 再読み込み後のカーソル位置（M-010 §5）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReloadApplied {
+    pub line: usize,
+    pub col: usize,
+}
+
 /// 1 つの文書（M-010 §5 の部分集合、data-model §4）。
 #[derive(Debug)]
 pub struct Tab {
@@ -69,6 +76,9 @@ pub struct Tab {
     pub final_path: Option<PathBuf>,
     /// 「無題-n」の n。ファイルに結び付いたら `None`
     pub untitled_no: Option<u32>,
+    /// 復元したタブで、同じパスのタブが開いていて `path` を持たないときの表示名（S-42：「{名前}（復元）」）。
+    /// 別名保存でパスが付いたら `None` に戻す
+    pub display_override: Option<String>,
     pub editor: EditorState,
     /// 外部変更の判定の基準値（保存・読み込み時の値）。新規は `None`
     pub baseline: Option<Baseline>,
@@ -79,6 +89,12 @@ pub struct Tab {
     pub highlighter: Highlighter,
     /// ディスク上に無い（削除した・外部で消えた：EX-019、R-08）。`on_saved` で `false`。編集はできる
     pub missing: bool,
+    /// ディスクと未保存の編集が競合しているか（BRL-005 C2）。
+    pub conflict: bool,
+    /// 編集を保持したあと、次回上書き時に確認するか（M-010 §5）。
+    pub confirm_on_next_save: bool,
+    /// 編集を保持した時点で確認したディスクの値（A-013）。
+    pub ack: Option<Baseline>,
 }
 
 /// 表示用の導出値（M-010 §4.6 の部分集合）。内容・パスは含めない。
@@ -99,6 +115,8 @@ pub struct TabDisplay {
     pub eol_label: &'static str,
     /// ディスク上に無い（`Tab.missing`：タブバーの印・probe 用）
     pub missing: bool,
+    /// 外部変更との競合を表示するか（M-010 §5）。
+    pub conflict: bool,
 }
 
 impl Tab {
@@ -113,11 +131,15 @@ impl Tab {
             path: None,
             final_path: None,
             untitled_no: Some(no),
+            display_override: None,
             editor,
             baseline: None,
             saved_state,
             highlighter: Highlighter::Plain,
             missing: false,
+            conflict: false,
+            confirm_on_next_save: false,
+            ack: None,
         }
     }
 
@@ -133,11 +155,49 @@ impl Tab {
             path: Some(path),
             final_path: Some(l.final_path),
             untitled_no: None,
+            display_override: None,
             editor,
             baseline: Some(l.baseline),
             saved_state,
             highlighter,
             missing: false,
+            conflict: false,
+            confirm_on_next_save: false,
+            ack: None,
+        }
+    }
+
+    /// 退避から復元した文書（単位 #11、R-11、A-014・A-015）。常に未保存（`saved_state` は到達しない値）で、
+    /// Undo 履歴は空・`ever_edited` は true。`baseline` は退避時の値を引き継ぐ（保存前の確認に使う）。
+    /// 構文ハイライトは `path` から決める。`path` が `None` なら新規または S-42 の別タブ扱いで、
+    /// 表示名は `untitled_no`（無ければ `display_override`）。
+    pub fn from_restored(
+        id: TabId,
+        path: Option<PathBuf>,
+        untitled_no: Option<u32>,
+        display_override: Option<String>,
+        buffer: Buffer,
+        read_only: bool,
+        baseline: Option<Baseline>,
+    ) -> Tab {
+        let editor = EditorState::from_loaded(buffer, read_only);
+        let highlighter = Highlighter::for_path(path.as_deref(), editor.buffer.revision());
+        Tab {
+            id,
+            view: TabView::default(),
+            ever_edited: true,
+            final_path: path.clone(),
+            path,
+            untitled_no,
+            display_override,
+            editor,
+            baseline,
+            saved_state: u64::MAX,
+            highlighter,
+            missing: false,
+            conflict: false,
+            confirm_on_next_save: false,
+            ack: None,
         }
     }
 
@@ -163,11 +223,15 @@ impl Tab {
             self.final_path = Some(path.clone());
             self.path = Some(path);
             self.untitled_no = None;
+            self.display_override = None;
             self.editor.read_only = false;
         }
         self.baseline = Some(baseline);
         self.saved_state = state_id;
         self.missing = false;
+        self.conflict = false;
+        self.confirm_on_next_save = false;
+        self.ack = None;
         hl_changed
     }
 
@@ -180,9 +244,9 @@ impl Tab {
         self.id
     }
 
-    /// 閉じる前に確認が要るか：未保存、または「ディスク上に無し」（M-22。単位 #10 で `Conflict` を足す）。
+    /// 未保存・競合・ディスク上に無しのタブは閉じる前に確認する（M-010 §5）。
     pub fn needs_close_confirm(&self) -> bool {
-        self.is_dirty() || self.missing
+        self.is_dirty() || self.conflict || self.missing
     }
 
     /// 起動時の未編集の「無題-1」か（S-04：開く操作で置き換えてよい）。
@@ -198,7 +262,10 @@ impl Tab {
         match (&self.path, self.untitled_no) {
             (Some(p), _) => p.to_string_lossy().into_owned(),
             (None, Some(n)) => format!("無題-{n}（未保存）"),
-            (None, None) => String::from("無題（未保存）"),
+            (None, None) => match &self.display_override {
+                Some(name) => format!("{name}（未保存）"),
+                None => String::from("無題（未保存）"),
+            },
         }
     }
 
@@ -211,7 +278,10 @@ impl Tab {
                 .to_string_lossy()
                 .into_owned(),
             (None, Some(n)) => format!("無題-{n}"),
-            (None, None) => String::from("無題"),
+            (None, None) => self
+                .display_override
+                .clone()
+                .unwrap_or_else(|| String::from("無題")),
         };
         let is_dirty = self.is_dirty();
         let buf = &self.editor.buffer;
@@ -234,6 +304,7 @@ impl Tab {
             is_dirty,
             title,
             missing: self.missing,
+            conflict: self.conflict,
         }
     }
 }
@@ -333,6 +404,47 @@ impl Tabs {
             }
             None => self.insert_and_activate(tab),
         }
+        id
+    }
+
+    /// 退避から復元したタブを `insert_pos()` に挿入してアクティブ化する（単位 #11、R-11）。
+    /// 起動時の未編集の「無題-1」は置き換えない（後で呼び出し側が閉じる）。
+    ///
+    /// - `path` が `Some` で同じファイルのタブが既にある（`find_by_path`）：S-42 により `path` を持たず、
+    ///   表示名は「{ファイル名}（復元）」。
+    /// - `path` が `None`（新規）：新しい「無題-n」の番号を払い出す。
+    /// - `missing`：元のパスがディスクに無い（呼び出し側が調べた結果。単位 #9 の `Tab.missing` に反映。
+    ///   `path` が残るときだけ）。
+    pub fn open_restored(
+        &mut self,
+        path: Option<PathBuf>,
+        buffer: Buffer,
+        read_only: bool,
+        baseline: Option<Baseline>,
+        missing: bool,
+        paths: &dyn Paths,
+    ) -> TabId {
+        let id = self.alloc_id();
+        let (path, untitled_no, display_override) = match path {
+            None => (None, Some(self.untitled.take()), None),
+            Some(p) if self.find_by_path(&p, paths).is_some() => {
+                let name = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
+                let name = format!("{name}（復元）");
+                (None, None, Some(name))
+            }
+            Some(p) => (Some(p), None, None),
+        };
+        let mut tab = Tab::from_restored(
+            id,
+            path,
+            untitled_no,
+            display_override,
+            buffer,
+            read_only,
+            baseline,
+        );
+        tab.missing = missing && tab.path.is_some();
+        self.insert_and_activate(tab);
         id
     }
 
@@ -465,6 +577,55 @@ impl Tabs {
     pub fn mark_missing(&mut self, ids: &[TabId]) {
         for t in self.tabs.iter_mut().filter(|t| ids.contains(&t.id)) {
             t.missing = true;
+            t.conflict = false;
+        }
+    }
+
+    /// ディスクの確認値だけを更新する（M-027、R-11）。
+    pub fn set_baseline_only(&mut self, id: TabId, baseline: Baseline) {
+        if let Some(tab) = self.get_mut(id) {
+            tab.baseline = Some(baseline);
+        }
+    }
+
+    /// ディスクから読み込んだ内容で置き換える。カーソルとスクロール位置を収まる範囲で保つ（R-11）。
+    pub fn reload(&mut self, id: TabId, loaded: Loaded) -> Option<ReloadApplied> {
+        let tab = self.get_mut(id)?;
+        let (line, col) = tab.editor.cursor_line_col();
+        let mut editor = EditorState::from_loaded(loaded.buffer, loaded.read_only);
+        editor.buffer.advance_from(tab.editor.buffer.revision());
+        editor.sel = Selection::caret(editor.buffer.line_col_to_pos(line, col));
+        let (line, col) = editor.cursor_line_col();
+        tab.view.top_line = tab
+            .view
+            .top_line
+            .min(editor.buffer.line_count().saturating_sub(1));
+        tab.saved_state = editor.undo.state_id();
+        tab.baseline = Some(loaded.baseline);
+        tab.final_path = Some(loaded.final_path);
+        tab.highlighter = Highlighter::for_path(tab.path.as_deref(), editor.buffer.revision());
+        tab.editor = editor;
+        tab.conflict = false;
+        tab.missing = false;
+        tab.confirm_on_next_save = false;
+        tab.ack = None;
+        Some(ReloadApplied { line, col })
+    }
+
+    /// 未保存のタブにディスクとの競合を設定する（BRL-005 C2）。
+    pub fn mark_conflict(&mut self, id: TabId) {
+        if let Some(tab) = self.get_mut(id) {
+            tab.conflict = true;
+            tab.missing = false;
+        }
+    }
+
+    /// 編集を保持し、次の上書きには確認を求める（BRL-005 C2）。
+    pub fn keep_mine(&mut self, id: TabId, baseline: Baseline) {
+        if let Some(tab) = self.get_mut(id) {
+            tab.conflict = false;
+            tab.confirm_on_next_save = true;
+            tab.ack = Some(baseline);
         }
     }
 
@@ -1077,6 +1238,194 @@ mod tests {
     }
 
     #[test]
+    fn tr01_reload_preserves_caret_and_clears_selection_and_undo() {
+        let mut tabs = Tabs::with_startup(LF);
+        let id = tabs.open_loaded(
+            PathBuf::from("a.txt"),
+            loaded(&"123456789\n".repeat(10), false, false),
+        );
+        type_in(&mut tabs, id, "edit");
+        let tab = tabs.get_mut(id).unwrap();
+        tab.editor.sel.anchor = 0;
+        tab.editor.sel.head = tab.editor.buffer.line_col_to_pos(7, 3);
+        let next = loaded(&"abcde\n".repeat(20), false, false);
+        let baseline = next.baseline;
+        assert_eq!(
+            tabs.reload(id, next),
+            Some(ReloadApplied { line: 7, col: 3 })
+        );
+        let tab = tabs.get(id).unwrap();
+        assert_eq!(tab.editor.sel.anchor, tab.editor.sel.head);
+        assert_eq!(tab.editor.undo_len(), 0);
+        assert!(!tab.is_dirty());
+        assert_eq!(tab.baseline, Some(baseline));
+    }
+
+    #[test]
+    fn tr02_reload_clamps_line_and_grapheme_column() {
+        let mut tabs = Tabs::with_startup(LF);
+        let id = tabs.open_loaded(
+            PathBuf::from("a.txt"),
+            loaded(&"1234567890\n".repeat(10), false, false),
+        );
+        let tab = tabs.get_mut(id).unwrap();
+        tab.editor.sel = Selection::caret(tab.editor.buffer.line_col_to_pos(7, 9));
+        let next = loaded("歳万\nab\n🙂猫", false, false);
+        assert_eq!(
+            tabs.reload(id, next),
+            Some(ReloadApplied { line: 2, col: 2 })
+        );
+    }
+
+    #[test]
+    fn tr03_reload_clamps_scroll_position() {
+        let mut tabs = Tabs::with_startup(LF);
+        let id = open(&mut tabs, "a.txt");
+        tabs.get_mut(id).unwrap().view.top_line = 50;
+        tabs.reload(id, loaded("x\nx\nx\nx\nx\nx\nx\nx\nx\nx", false, false));
+        assert_eq!(tabs.get(id).unwrap().view.top_line, 9);
+    }
+
+    #[test]
+    fn tr04_reload_clears_conflict_and_missing_flags() {
+        let mut tabs = Tabs::with_startup(LF);
+        let id = open(&mut tabs, "a.txt");
+        let tab = tabs.get_mut(id).unwrap();
+        tab.conflict = true;
+        tab.missing = true;
+        tab.confirm_on_next_save = true;
+        tab.ack = Some(Baseline::default());
+        tabs.reload(id, loaded("body", false, false));
+        let tab = tabs.get(id).unwrap();
+        assert!(!tab.conflict && !tab.missing && !tab.confirm_on_next_save);
+        assert_eq!(tab.ack, None);
+    }
+
+    #[test]
+    fn tr05_reload_updates_readonly() {
+        let mut tabs = Tabs::with_startup(LF);
+        let id = tabs.open_loaded(PathBuf::from("a.txt"), loaded("original", false, true));
+        assert!(tabs.get(id).unwrap().editor.read_only);
+        tabs.reload(id, loaded("modified", false, false));
+        assert!(!tabs.get(id).unwrap().editor.read_only);
+    }
+
+    #[test]
+    fn tr06_reload_rebuilds_rust_highlighter_with_fresh_revision() {
+        let mut tabs = Tabs::with_startup(LF);
+        let id = open(&mut tabs, "code.rs");
+        let prior = tabs.get(id).unwrap().editor.buffer.revision();
+        tabs.reload(id, loaded("// edited", false, false));
+        let tab = tabs.get(id).unwrap();
+        assert!(tab.highlighter.is_rust());
+        assert_eq!(tab.editor.buffer.revision(), prior + 1);
+    }
+
+    #[test]
+    fn tr07_mark_conflict_preserves_unsaved_content() {
+        let mut tabs = Tabs::with_startup(LF);
+        let id = open(&mut tabs, "a.txt");
+        type_in(&mut tabs, id, "local");
+        tabs.mark_conflict(id);
+        let tab = tabs.get(id).unwrap();
+        assert!(tab.conflict && tab.is_dirty());
+        assert!(tab.display().conflict && tab.display().is_dirty);
+    }
+
+    #[test]
+    fn tr08_keep_sets_confirmation_and_acknowledges_the_checked_version() {
+        let mut tabs = Tabs::with_startup(LF);
+        let id = open(&mut tabs, "a.txt");
+        tabs.mark_conflict(id);
+        let base = Baseline { mtime: 1, size: 99 };
+        tabs.keep_mine(id, base);
+        let tab = tabs.get(id).unwrap();
+        assert!(!tab.conflict && tab.confirm_on_next_save);
+        assert_eq!(tab.ack, Some(base));
+    }
+
+    #[test]
+    fn tr09_disappearance_clears_conflict_and_keeps_the_edit() {
+        let mut tabs = Tabs::with_startup(LF);
+        let id = open(&mut tabs, "a.txt");
+        type_in(&mut tabs, id, "local");
+        tabs.mark_conflict(id);
+        let revision = tabs.get(id).unwrap().editor.buffer.revision();
+        tabs.mark_missing(&[id]);
+        let tab = tabs.get(id).unwrap();
+        assert!(tab.missing && tab.is_dirty());
+        assert!(!tab.conflict);
+        assert_eq!(tab.editor.buffer.revision(), revision);
+    }
+
+    #[test]
+    fn tr10_conflict_requires_close_confirmation_after_edits_are_undone() {
+        let mut tabs = Tabs::with_startup(LF);
+        let id = open(&mut tabs, "a.txt");
+        type_in(&mut tabs, id, "local");
+        tabs.mark_conflict(id);
+        let tab = tabs.get_mut(id).unwrap();
+        tab.saved_state = tab.editor.undo.state_id();
+        assert!(!tab.is_dirty());
+        assert!(tab.conflict && tab.needs_close_confirm());
+    }
+
+    #[test]
+    fn tr11_successful_save_clears_watch_flags() {
+        let mut tabs = Tabs::with_startup(LF);
+        let id = open(&mut tabs, "a.txt");
+        let baseline = Baseline::default();
+        tabs.keep_mine(id, baseline);
+        tabs.mark_conflict(id);
+        let tab = tabs.get_mut(id).unwrap();
+        tab.missing = true;
+        tab.on_saved(
+            PathBuf::from("a.txt"),
+            baseline,
+            tab.editor.undo.state_id(),
+            false,
+        );
+        assert!(!tab.conflict && !tab.missing && !tab.confirm_on_next_save);
+        assert_eq!(tab.ack, None);
+    }
+
+    #[test]
+    fn tr12_set_baseline_only_preserves_edit_and_status() {
+        let mut tabs = Tabs::with_startup(LF);
+        let id = open(&mut tabs, "a.txt");
+        type_in(&mut tabs, id, "edit");
+        let tab = tabs.get_mut(id).unwrap();
+        tab.conflict = true;
+        let undo = tab.editor.undo.state_id();
+        let saved = tab.saved_state;
+        let revision = tab.editor.buffer.revision();
+        let baseline = Baseline { mtime: 2, size: 4 };
+
+        tabs.set_baseline_only(id, baseline);
+
+        let tab = tabs.get(id).unwrap();
+        assert_eq!(tab.baseline, Some(baseline));
+        assert_eq!(tab.saved_state, saved);
+        assert_eq!(tab.editor.undo.state_id(), undo);
+        assert_eq!(tab.editor.buffer.revision(), revision);
+        assert!(tab.conflict && tab.is_dirty());
+    }
+
+    #[test]
+    fn tr13_close_confirmation_handles_all_four_states() {
+        let mut tabs = Tabs::with_startup(LF);
+        let saved = open(&mut tabs, "saved.txt");
+        let dirty = open(&mut tabs, "dirty.txt");
+        let conflict = open(&mut tabs, "conflict.txt");
+        let missing = open(&mut tabs, "missing.txt");
+        type_in(&mut tabs, dirty, "edit");
+        tabs.get_mut(conflict).unwrap().conflict = true;
+        tabs.mark_missing(&[missing]);
+        let actual = [saved, dirty, conflict, missing].map(|id| tabs.needs_close_confirm(id));
+        assert_eq!(actual, [false, true, true, true]);
+    }
+
+    #[test]
     fn t24_needs_close_confirm() {
         let mut t = Tabs::with_startup(LF);
         let saved = open(&mut t, "S");
@@ -1310,5 +1659,161 @@ mod tests {
         // 上書き保存ではパスが変わらないので、拡張子が .rs でも作り直さない
         assert!(!t.on_saved(PathBuf::from("w.rs"), b, 0, false));
         assert!(!t.highlighter.is_rust());
+    }
+
+    // ---- 単位 #11：復元したタブ（R-11、A-014・A-015、S-42） ----
+
+    fn restored_buf(text: &str, bom: bool, new_eol: Eol) -> Buffer {
+        Buffer::from_restored(text.to_owned(), bom, new_eol)
+    }
+
+    fn open_restored(
+        t: &mut Tabs,
+        path: Option<&str>,
+        buf: Buffer,
+        read_only: bool,
+        missing: bool,
+    ) -> TabId {
+        let base = Some(Baseline { mtime: 7, size: 3 });
+        t.open_restored(
+            path.map(PathBuf::from),
+            buf,
+            read_only,
+            base,
+            missing,
+            &FakePaths::new(),
+        )
+    }
+
+    #[test]
+    fn restored_tab_is_dirty_with_empty_undo_and_keeps_attributes() {
+        let mut t = Tabs::with_startup(LF);
+        let id = open_restored(
+            &mut t,
+            Some("dir/a.rs"),
+            restored_buf("a\r\nb", true, Eol::CrLf),
+            true,
+            false,
+        );
+        let tab = t.get(id).unwrap();
+        assert!(tab.is_dirty());
+        assert!(tab.ever_edited);
+        assert_eq!(tab.editor.undo_len(), 0);
+        assert_eq!(tab.baseline, Some(Baseline { mtime: 7, size: 3 }));
+        assert!(tab.editor.read_only);
+        assert!(tab.editor.buffer.bom());
+        assert_eq!(tab.editor.buffer.new_eol(), Eol::CrLf);
+        assert_eq!(tab.path.as_deref(), Some(Path::new("dir/a.rs")));
+        assert!(tab.highlighter.is_rust(), "ハイライトはパスから");
+        assert!(!tab.missing && !tab.conflict);
+        let d = tab.display();
+        assert_eq!(d.name, "a.rs");
+        assert!(d.is_dirty && !d.is_pristine);
+        assert!(tab.needs_close_confirm());
+        assert_eq!(t.active_id(), Some(id));
+    }
+
+    #[test]
+    fn restored_tab_stays_dirty_and_undo_is_a_no_op() {
+        let mut t = Tabs::with_startup(LF);
+        let id = open_restored(
+            &mut t,
+            Some("a.txt"),
+            restored_buf("abc", false, LF),
+            false,
+            false,
+        );
+        let tab = t.get_mut(id).unwrap();
+        assert_eq!(tab.editor.undo_len(), 0);
+        edit(tab, EditCmd::Insert("x".into()));
+        assert!(tab.is_dirty());
+        assert_eq!(tab.editor.undo_len(), 1);
+    }
+
+    #[test]
+    fn restored_tab_with_same_path_open_has_no_path_and_restored_name() {
+        let mut t = Tabs::with_startup(LF);
+        let orig = open(&mut t, "dir/A.txt");
+        // 大文字小文字違いも同じパス（FakePaths::same_path）
+        let id = open_restored(
+            &mut t,
+            Some("dir/a.txt"),
+            restored_buf("zz", false, LF),
+            false,
+            true,
+        );
+        let tab = t.get(id).unwrap();
+        assert_eq!(tab.path, None);
+        assert_eq!(tab.final_path, None);
+        assert_eq!(tab.untitled_no, None);
+        assert_eq!(tab.display().name, "a.txt（復元）");
+        assert_eq!(tab.tooltip(), "a.txt（復元）（未保存）");
+        assert!(!tab.missing, "パスを持たないので missing は付けない");
+        assert!(tab.is_dirty());
+        assert!(!t.get(orig).unwrap().is_dirty(), "元のタブは変わらない");
+        // 別名保存でパスが付けば、表示名は新しいパスから
+        let tab = t.get_mut(id).unwrap();
+        let sid = tab.editor.undo.state_id();
+        tab.on_saved(
+            PathBuf::from("dir/b.txt"),
+            Baseline { mtime: 1, size: 1 },
+            sid,
+            true,
+        );
+        assert_eq!(tab.display().name, "b.txt");
+        assert_eq!(tab.display_override, None);
+    }
+
+    #[test]
+    fn restored_new_file_takes_a_fresh_untitled_number() {
+        let mut t = Tabs::with_startup(LF); // 無題-1
+        let u2 = t.new_untitled(LF); // 無題-2
+        t.close(u2);
+        let id = open_restored(&mut t, None, restored_buf("n", false, LF), false, true);
+        let tab = t.get(id).unwrap();
+        assert_eq!(tab.untitled_no, Some(3), "番号は再利用しない");
+        assert_eq!(tab.display().name, "無題-3");
+        assert_eq!(tab.path, None);
+        assert!(!tab.missing);
+        assert!(tab.is_dirty());
+        let id2 = open_restored(&mut t, None, restored_buf("m", false, LF), false, false);
+        assert_eq!(t.get(id2).unwrap().untitled_no, Some(4));
+    }
+
+    #[test]
+    fn restored_tab_missing_original_sets_missing_flag() {
+        let mut t = Tabs::with_startup(LF);
+        let gone = open_restored(
+            &mut t,
+            Some("dir/gone.txt"),
+            restored_buf("g", false, LF),
+            false,
+            true,
+        );
+        let there = open_restored(
+            &mut t,
+            Some("dir/there.txt"),
+            restored_buf("t", false, LF),
+            false,
+            false,
+        );
+        assert!(t.get(gone).unwrap().missing);
+        assert!(t.get(gone).unwrap().display().missing);
+        assert!(!t.get(there).unwrap().missing);
+    }
+
+    #[test]
+    fn restored_tab_does_not_replace_the_startup_untitled() {
+        let mut t = Tabs::with_startup(LF);
+        let id = open_restored(
+            &mut t,
+            Some("a.txt"),
+            restored_buf("a", false, LF),
+            false,
+            false,
+        );
+        assert_eq!(t.len(), 2);
+        assert!(t.get(TabId(1)).unwrap().is_replaceable_startup());
+        assert_eq!(t.active_id(), Some(id));
     }
 }

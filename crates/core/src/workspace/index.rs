@@ -169,6 +169,14 @@ impl IndexCursor {
         }
     }
 
+    /// ワークスペース内の追加フォルダを既存の相対パスから列挙する（R-09）。
+    pub fn for_subtree(root: &Path, relative: String) -> Self {
+        Self {
+            queue: VecDeque::from([(root.join(&relative), relative)]),
+            seen: 0,
+        }
+    }
+
     /// これまでに列挙したフォルダの数。
     pub fn seen(&self) -> usize {
         self.seen
@@ -480,6 +488,81 @@ impl NameIndex {
             Arc::make_mut(last).insert(rel_dir, name);
             self.len += 1;
         }
+    }
+
+    /// 一覧に含まれていない変更だけを反映する（M-011 §4.8、R-09）。
+    pub fn insert_if_absent(&mut self, rel_dir: &str, name: &str) -> bool {
+        if self.len >= INDEX_CAP || name.is_empty() {
+            return false;
+        }
+        let exists = self.chunks.iter().any(|chunk| {
+            chunk
+                .dirs
+                .iter()
+                .position(|dir| &**dir == rel_dir)
+                .is_some_and(|dir| {
+                    chunk.entries.iter().any(|entry| {
+                        entry.dir as usize == dir
+                            && entry.name_len != 0
+                            && chunk.name_of(entry) == name
+                    })
+                })
+        });
+        if !exists {
+            self.insert(rel_dir, name);
+        }
+        !exists
+    }
+
+    /// 追加フォルダの走査結果を、既存の項目と重複させずに反映する（R-09）。
+    pub fn merge_missing(&mut self, source: IndexChunk) {
+        use std::collections::{HashMap, HashSet};
+        let mut candidates: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for entry in &source.entries {
+            if entry.name_len != 0 {
+                candidates
+                    .entry(&source.dirs[entry.dir as usize])
+                    .or_default()
+                    .insert(source.name_of(entry));
+            }
+        }
+        for chunk in &self.chunks {
+            let dirs: Vec<_> = chunk
+                .dirs
+                .iter()
+                .map(|dir| candidates.contains_key(dir.as_ref()))
+                .collect();
+            if !dirs.iter().any(|value| *value) {
+                continue;
+            }
+            for entry in &chunk.entries {
+                if entry.name_len != 0
+                    && dirs[entry.dir as usize]
+                    && let Some(names) = candidates.get_mut(chunk.dirs[entry.dir as usize].as_ref())
+                {
+                    names.remove(chunk.name_of(entry));
+                }
+            }
+        }
+        let mut filtered = IndexChunk::default();
+        let mut odd = source.odd.iter().peekable();
+        for (i, entry) in source.entries.iter().enumerate() {
+            let original = if odd.peek().is_some_and(|(idx, _)| *idx as usize == i) {
+                odd.next().map(|(_, name)| name.as_os_str())
+            } else {
+                None
+            };
+            let dir = source.dirs[entry.dir as usize].as_ref();
+            let name = source.name_of(entry);
+            if candidates
+                .get_mut(dir)
+                .is_some_and(|names| names.remove(name))
+            {
+                let index = filtered.dir_index(dir);
+                filtered.add(index, name, original);
+            }
+        }
+        self.push(filtered);
     }
 
     /// 消えたファイルを墓標にする（FR-031）。見つかれば true。
@@ -1000,6 +1083,17 @@ mod tests {
         let mut e = NameIndex::new();
         e.insert("", "a.txt");
         assert_eq!(q(&e, "a.t"), (vec!["a.txt"], 1));
+    }
+
+    #[test]
+    fn ip09_insert_if_absent_only_counts_the_first_live_name() {
+        let mut index = NameIndex::new();
+        assert!(index.insert_if_absent("src", "a.rs"));
+        assert!(!index.insert_if_absent("src", "a.rs"));
+        assert_eq!(index.len(), 1);
+        assert!(index.remove("src", "a.rs"));
+        assert!(index.insert_if_absent("src", "a.rs"));
+        assert_eq!(index.len(), 1);
     }
 
     #[test]

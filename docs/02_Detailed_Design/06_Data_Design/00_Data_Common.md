@@ -20,7 +20,7 @@
 
 | 方式 | 内容 | 適用 |
 | -- | -- | -- |
-| 原子的置換 | 同じフォルダに `<名前>.tmp-<乱数8桁>` を作成 → 全量書き込み → `FlushFileBuffers` → `ReplaceFileW`（既存あり）／`MoveFileExW(MOVEFILE_REPLACE_EXISTING \| MOVEFILE_WRITE_THROUGH)`（既存なし）（ADR-009） | TBL-001、TBL-002、TBL-003 |
+| 原子的置換 | 同じフォルダに `<名前>.tmp-<乱数8桁>` を作成 → 全量書き込み → `FlushFileBuffers` → `MoveFileExW(MOVEFILE_REPLACE_EXISTING \| MOVEFILE_WRITE_THROUGH)`（既存あり：単一の名前変更。既存なしは `MOVEFILE_WRITE_THROUGH` のみ。PO 判断 2026-11-29）（ADR-009） | TBL-001、TBL-002、TBL-003 |
 | 追記 | `FILE_APPEND_DATA` で開き、1 記録を 1 回の `WriteFile` で書く | TBL-004 |
 | Git 追記 | ファイル末尾に行を追加してコミット（既存行を変更しない：SOD-003） | TBL-005 |
 | 新規ファイル | 1 判定 = 1 ファイルを新規作成（既存ファイルを変更しない） | TBL-006 |
@@ -69,6 +69,9 @@
 
 - `<データ領域>` = `%LOCALAPPDATA%\UltraLightIDE`（`SHGetKnownFolderPath(FOLDERID_LocalAppData)` ＋ 製品フォルダ名）。製品フォルダ名 `UltraLightIDE` は仮置き（根拠: 正式名称は DEP-005 で決定。決定後は定数 1 か所を変えるだけ）。
 - データ領域・`recovery`・`logs` フォルダは、必要になった時点で作成する（起動時に作るのは `recovery\<instance_id>` のみ）。
+- 単位 #11 の注記（specs/011-recovery-errlog、R-03、R-05、A-002、A-018、A-023）：
+  - `<データ領域>` は環境変数 `LOCALAPPDATA`（絶対パスのとき）に製品フォルダ名を付けた値を**先に**使い、無い・相対のときだけ `SHGetKnownFolderPath(FOLDERID_LocalAppData)` を使う（`Win32Paths::data_dir` の 1 か所に集約。結果は `OnceLock` に保持し、フォルダは作らない：M-028 §4.1）。通常の起動で遅延ロードの shell32 を読み込まないため（`LOCALAPPDATA` は OS がサインイン時に同じ既知フォルダから設定する値で、場所は変わらない）。測定・試験は起動する IDE にだけ別の `LOCALAPPDATA` を渡して、利用者の本物のデータ領域から分ける（M-56）。
+  - 起動時に作る `recovery\<instance_id>` は、**最初の退避のときに作る**（一度も編集しない起動ではデータ領域に何も書かない）。起動時には作らない。
 
 ### 2.2 メモリ上の主要データ構造（永続化しない）
 形式（構造体・フィールド）はモジュール設計で定義する。ここでは対応だけを示す。
@@ -109,6 +112,7 @@
 
 ### 3.4 ID・乱数
 - `instance_id`：`<起動時刻 UTC yyyyMMddTHHmmssZ>-<PID 10進>-<乱数 8桁 16進>`（例：`20261127T012345Z-12345-9f3a01c2`）。乱数は `BCryptGenRandom` で得る（仮置き: 依存 crate を増やさずに一意性を確保するため）。
+  - 単位 #11 の注記（R-06、A-022）：`instance_id` の乱数は `BCryptGenRandom` ではなく、std の `RandomState`（OS の暗号論的乱数で種を作る）のハッシャーに PID と時刻を入れた結果の下位 32 ビット（16 進 8 桁）。新しい OS 呼び出しを増やさず、遅延ロードの bcrypt を読み込まない。目的は同じ秒・同じ PID の再利用による衝突の回避で、これで足りる（D-05 の「依存 crate を増やさない」は満たす）。作るのは最初の退避のとき（上の §2.1 の注記）。
 - `tab_id`：プロセス内で 1 から振る連番（u32）。
 
 ## 4. ER図
@@ -170,3 +174,4 @@ erDiagram
 | 1.1 | 2026-11-27 | フェーズ4の反映：TBL-004 のログ書き込みスレッドをログ専用スレッドに訂正（11 §1.6） | PO（ゲート4） |
 | 1.2 | 2026-11-27 | Phase 0 の結果を反映：TBL-005 の `env.render_backend` の値を `dwrite_gdi` に、`gpu_mem_mb` の扱いを ASM-069 の改訂に合わせて変更 | PO（Phase 0 第 2 回の判断） |
 | 1.3 | 2026-11-27 | Phase 0 第 3 回の結果を反映：TBL-005 の `input_latency_ms` を ASM-082 の区間に、`input_latency_e2e_ms` を追加 | PO（Phase 0 第 3 回の判断） |
+| 1.4 | 2026-12-03 | 単位 #11（specs/011-recovery-errlog）の実装に合わせて注記（§2.1：データ領域は `LOCALAPPDATA` を先に使う A-023・`recovery\<instance_id>` は最初の退避で作る A-002、§3.4：`instance_id` の乱数は std の `RandomState` A-022） | — |

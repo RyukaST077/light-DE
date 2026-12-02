@@ -18,6 +18,58 @@ fn run(c: Command) -> KeyAction {
     KeyAction::Run(c)
 }
 
+fn conflict_key(vk: u16, area: Area, conflict: bool, busy: bool) -> Option<Command> {
+    use ulide_platform::ui::KeyEvent;
+    use ulide_ui::command::CommandContext;
+    use ulide_ui::keymap::conflict_shortcut;
+    conflict_shortcut(
+        area,
+        &KeyEvent {
+            vk,
+            alt: true,
+            ctrl: false,
+            shift: false,
+            repeat: false,
+            composing: false,
+        },
+        &CommandContext {
+            active_conflict: conflict,
+            conflict_busy: busy,
+            ..CommandContext::default()
+        },
+    )
+}
+
+#[test]
+fn k68_alt_k_keeps_the_edited_contents() {
+    assert_eq!(conflict_key(0x4B, Editor, true, false), Some(ConflictKeep));
+}
+
+#[test]
+fn k69_alt_r_reloads_from_disk() {
+    assert_eq!(
+        conflict_key(0x52, Editor, true, false),
+        Some(ConflictReload)
+    );
+}
+
+#[test]
+fn k70_alt_k_and_r_do_not_run_without_conflict() {
+    for vk in [0x4B, 0x52] {
+        assert_eq!(conflict_key(vk, Editor, false, false), None);
+    }
+}
+
+#[test]
+fn k71_conflict_keys_do_not_run_outside_editor_or_while_reloading() {
+    for vk in [0x4B, 0x52] {
+        for area in [Tree, Terminal, MenuBar] {
+            assert_eq!(conflict_key(vk, area, true, false), None);
+        }
+        assert_eq!(conflict_key(vk, Editor, true, true), None);
+    }
+}
+
 #[track_caller]
 fn check(vk: u16, mods: &str, area: Area, composing: bool, want: KeyAction) {
     assert_eq!(

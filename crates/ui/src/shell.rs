@@ -70,6 +70,7 @@ pub struct Notice {
     /// メッセージ ID（probe の `notice`。`messages::NOTICE_I006` など）。
     pub id: &'static str,
     pub text: String,
+    pub warning: bool,
 }
 
 /// パネルの状態（data-model §1）。実行中だけ保持し保存しない（ASM-107）。
@@ -100,6 +101,7 @@ pub struct Layout {
     pub tree: Option<RectDip>,
     pub tree_splitter: Option<RectDip>,
     pub tabbar: RectDip,
+    pub conflict: Option<RectDip>,
     pub editor: RectDip,
     pub term_splitter: Option<RectDip>,
     pub term_header: Option<RectDip>,
@@ -180,7 +182,7 @@ fn clamp_to(v: f32, lo: f32, hi: f32) -> f32 {
 }
 
 /// `max_w` DIP に収まるように末尾を「…」で切った文字列（収まるならそのまま）。
-fn fit_text(r: &mut dyn Renderer, text: &str, max_w: f32) -> String {
+pub(crate) fn fit_text(r: &mut dyn Renderer, text: &str, max_w: f32) -> String {
     if r.measure_text(text, FontRole::Ui).w <= max_w {
         return text.to_string();
     }
@@ -216,6 +218,7 @@ pub struct Shell {
     client: SizeDip,
     panels: PanelState,
     layout: Layout,
+    conflict_bar: Option<crate::overlays::conflict_bar::ConflictBar>,
     focus: Area,
     drag: Option<SplitterDrag>,
     /// タブバーの状態（`shell/tabbar.rs`）。表示名・ホバー・ツールチップ・スクロール。
@@ -254,6 +257,7 @@ impl Shell {
             client,
             panels,
             layout,
+            conflict_bar: None,
             focus: Area::Editor,
             drag: None,
             tabs: tabbar::TabBar::new(layout.tabbar, client.w),
@@ -316,6 +320,7 @@ impl Shell {
             tree,
             tree_splitter,
             tabbar: rect(ex, MENU_H, ew, TABBAR_H),
+            conflict: None,
             editor: rect(ex, editor_y, ew, editor_h),
             term_splitter,
             term_header,
@@ -333,7 +338,36 @@ impl Shell {
 
     fn relayout(&mut self) {
         self.layout = Self::layout(self.client, &self.panels);
+        if let Some(bar) = self.conflict_bar.as_mut() {
+            let editor = &mut self.layout.editor;
+            let height = crate::overlays::conflict_bar::HEIGHT.min(editor.h);
+            let rect = RectDip {
+                h: height,
+                ..*editor
+            };
+            self.layout.conflict = Some(rect);
+            editor.y += height;
+            editor.h -= height;
+            if bar.rect != rect {
+                *bar = crate::overlays::conflict_bar::ConflictBar::layout(rect, bar.busy);
+            }
+        }
         self.tabs.set_bar(self.layout.tabbar, self.client.w);
+    }
+
+    pub fn conflict_bar(&self) -> Option<&crate::overlays::conflict_bar::ConflictBar> {
+        self.conflict_bar.as_ref()
+    }
+
+    pub fn set_conflict_bar(&mut self, busy: Option<bool>) -> bool {
+        if self.conflict_bar.as_ref().map(|bar| bar.busy) == busy {
+            return false;
+        }
+        self.conflict_bar = busy.map(|busy| {
+            crate::overlays::conflict_bar::ConflictBar::layout(self.layout.editor, busy)
+        });
+        self.relayout();
+        true
     }
 
     pub fn theme(&self) -> &'static Theme {
@@ -425,11 +459,25 @@ impl Shell {
     /// 通知を `ms` ミリ秒だけ表示する（I-006：5 秒。S-03）。表示中だけ `NOTICE_TIMER` が動く。
     /// 表示中に再度呼ぶとタイマーを延ばす（`set_timer` は同じ ID を置き換える）。
     pub fn show_notice_timed(&mut self, win: &dyn Window, n: Notice, ms: u32) {
+        if n.warning {
+            self.show_warning(win, n);
+            return;
+        }
         self.notice_timed = true;
         win.set_timer(NOTICE_TIMER, ms);
         if self.notice.as_ref() != Some(&n) {
             self.notice = Some(n);
             win.invalidate(Some(self.layout.status));
+        }
+    }
+
+    /// 次の通知で置き換わるまで警告を表示する（S-02）。
+    pub fn show_warning(&mut self, win: &dyn Window, notice: Notice) {
+        if self.notice_timed {
+            win.kill_timer(NOTICE_TIMER);
+        }
+        if let Some(rect) = self.set_notice(Some(notice)) {
+            win.invalidate(Some(rect));
         }
     }
 
@@ -560,6 +608,11 @@ impl Shell {
         if l.tabbar.intersects(&dirty) {
             self.tabs.paint(r, t, dirty, self.line_h);
         }
+        if let Some(bar) = &self.conflict_bar
+            && bar.rect.intersects(&dirty)
+        {
+            bar.paint(r, t);
+        }
         if let Some(hd) = l.term_header
             && hd.intersects(&dirty)
         {
@@ -628,7 +681,12 @@ impl Shell {
                 let text = fit_text(r, &n.text, max_w);
                 let mut o = self.centered_text_origin(r, &text, st, STATUS_PAD);
                 o.x = st.x + STATUS_PAD;
-                r.draw_text(&text, FontRole::Ui, o, t.chrome_fg);
+                r.draw_text(
+                    &text,
+                    FontRole::Ui,
+                    o,
+                    if n.warning { t.warning } else { t.chrome_fg },
+                );
             }
         }
     }
@@ -799,6 +857,14 @@ impl Shell {
             out.handled = true;
             return out;
         }
+        if self.menu_bar_state() == MenuBarState::Inactive
+            && let Some(command) = keymap::conflict_shortcut(self.focus, e, ctx)
+        {
+            self.menubar.disarm(e.vk);
+            out.commands.push(command);
+            out.handled = true;
+            return out;
+        }
         if self.menubar_key_down(e, ctx, &mut out) {
             out.handled = true;
             return out;
@@ -887,6 +953,39 @@ impl Shell {
         // クリックでツールチップを消す（どの領域でも）
         if matches!(e.kind, MouseKind::Down | MouseKind::DoubleClick) {
             res.invalidate = self.tabs.hide_tooltip();
+        }
+        if self.drag.is_none()
+            && let Some(bar) = self.conflict_bar.as_mut()
+        {
+            let hit = bar.hit(e.pos);
+            if matches!(e.kind, MouseKind::Move | MouseKind::Leave) {
+                let hover = if e.kind == MouseKind::Leave {
+                    None
+                } else {
+                    hit
+                };
+                if bar.hover != hover {
+                    bar.hover = hover;
+                    res.invalidate = tabbar::union_opt(res.invalidate, Some(bar.rect));
+                    res.track_hover = hover.is_some();
+                }
+            }
+            if e.button == MouseButton::Left {
+                match e.kind {
+                    MouseKind::Down if bar.rect.contains(e.pos) => {
+                        bar.pressed = hit;
+                        return res;
+                    }
+                    MouseKind::Up if bar.pressed.is_some() => {
+                        let press = bar.pressed.take();
+                        if press == hit {
+                            res.command = hit.map(|button| button.command());
+                        }
+                        return res;
+                    }
+                    _ => {}
+                }
+            }
         }
         match e.kind {
             MouseKind::Down | MouseKind::DoubleClick if e.button == MouseButton::Left => {
@@ -1854,6 +1953,7 @@ mod tests {
         let mut s = shell();
         let st = s.current_layout().status;
         let n = Notice {
+            warning: false,
             id: messages::NOTICE_I009,
             text: messages::i009_saving("a.txt"),
         };
@@ -1866,6 +1966,7 @@ mod tests {
         assert_eq!(got[0].0, "「a.txt」を保存しています…");
         assert!(near(got[0].1.x, st.x + 8.0), "{:?}", got[0].1);
         let n2 = Notice {
+            warning: false,
             id: messages::NOTICE_I002,
             text: messages::i002_loading("a.txt", 10),
         };
@@ -1881,6 +1982,7 @@ mod tests {
         s.set_client_size(SizeDip { w: 360.0, h: 300.0 });
         s.set_status_doc(doc(true, true));
         s.set_notice(Some(Notice {
+            warning: false,
             id: messages::NOTICE_I006,
             text: messages::I006_READ_ONLY.to_string(),
         }));
@@ -1941,9 +2043,29 @@ mod tests {
 
     fn i006() -> Notice {
         Notice {
+            warning: false,
             id: messages::NOTICE_I006,
             text: messages::I006_READ_ONLY.to_string(),
         }
+    }
+
+    #[test]
+    fn w201_warning_stays_until_the_next_notice_without_a_timer() {
+        let mut shell = Shell::new(&LIGHT);
+        let win = ulide_platform::fake::FakeWindow::default();
+        shell.show_warning(
+            &win,
+            Notice {
+                id: messages::NOTICE_W201,
+                text: messages::W201_TEXT.to_string(),
+                warning: true,
+            },
+        );
+        assert_eq!(shell.notice_id(), Some(messages::NOTICE_W201));
+        assert!(win.timers.borrow().is_empty());
+        shell.show_notice_timed(&win, i006(), NOTICE_MS);
+        assert_eq!(shell.notice_id(), Some(messages::NOTICE_I006));
+        assert_eq!(&*win.timers.borrow(), &[(NOTICE_TIMER, NOTICE_MS)]);
     }
 
     #[test]
@@ -1988,6 +2110,7 @@ mod tests {
         let win = fake_win();
         s.show_notice_timed(&win, i006(), NOTICE_MS);
         s.set_notice(Some(Notice {
+            warning: false,
             id: messages::NOTICE_I002,
             text: messages::i002_loading("big.txt", 50),
         }));
@@ -2004,6 +2127,7 @@ mod tests {
         let mut s = shell();
         let win = fake_win();
         s.set_notice(Some(Notice {
+            warning: false,
             id: messages::NOTICE_I009,
             text: messages::i009_saving("a.txt"),
         }));

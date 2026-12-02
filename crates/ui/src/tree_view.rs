@@ -174,6 +174,7 @@ impl RowRef {
 /// ファイルツリーのビュー（M-031、R-08）。
 pub struct TreeView {
     rows: Vec<RowRef>,
+    root_missing: bool,
     scroll_top: usize,
     selected: Option<NodeId>,
     /// つまみをつかんだ位置（つまみの上端からの距離）
@@ -195,6 +196,7 @@ impl Default for TreeView {
     fn default() -> Self {
         Self {
             rows: Vec::new(),
+            root_missing: false,
             scroll_top: 0,
             selected: None,
             drag: None,
@@ -379,9 +381,24 @@ impl TreeView {
 
     // ---- 状態 ----
 
+    /// 監視中のルートがディスク上で消失したことを表示する（M-031）。
+    pub fn set_root_missing(&mut self) {
+        self.root_missing = true;
+    }
+
+    fn display_name<'t>(&self, tree: &'t Tree, id: NodeId) -> Cow<'t, str> {
+        let name = tree.display_name(id);
+        if id == ROOT && self.root_missing {
+            Cow::Owned(format!("{name} {}", messages::ROOT_MISSING))
+        } else {
+            name
+        }
+    }
+
     /// 別のワークスペースに替えた：行・選択・スクロールを忘れる。
     pub fn clear(&mut self) {
         self.rows = Vec::new();
+        self.root_missing = false;
         self.scroll_top = 0;
         self.selected = None;
         self.drag = None;
@@ -876,7 +893,7 @@ impl TreeView {
                 };
                 r.draw_text(glyph, FontRole::Ui, o, theme.chrome_fg);
             }
-            let name = tree.display_name(id);
+            let name = self.display_name(tree, id);
             let o = PointDip { x: nx, y: ty };
             let renaming = self
                 .editing
@@ -1414,7 +1431,7 @@ impl TreeView {
                 let id = row.node;
                 let kind = tree.kind(id);
                 TreeRowProbe {
-                    name: tree.display_name(id).into_owned(),
+                    name: self.display_name(tree, id).into_owned(),
                     depth: row.depth,
                     kind: match kind {
                         NodeKind::File => "file",
@@ -1439,7 +1456,7 @@ impl TreeView {
             })
             .collect();
         TreeProbe {
-            root: Some(tree.display_name(ROOT).into_owned()),
+            root: Some(self.display_name(tree, ROOT).into_owned()),
             rows,
             selected: self.sel_row(),
             scroll: self.scroll_top,

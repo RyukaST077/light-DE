@@ -14,21 +14,25 @@
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ulide_core::CoreError;
 use ulide_core::buffer::{BufferSnapshot, Eol};
 use ulide_core::fileio::{self, Loaded, SaveJob};
+use ulide_core::recovery::store::{
+    BatchResult, Candidate, RestoreError, Restored, ScanResult, SnapItem, SnapOutcome, Store,
+};
 use ulide_core::search::{Matches, Query, find_all};
 use ulide_core::workspace::index::{self, IndexChunk, IndexCursor, QueryResult};
 use ulide_core::workspace::{ExcludeRules, NodeId, natural};
-use ulide_platform::PlatformError;
 use ulide_platform::fs::{DirEntry, FileStat, FsOps, Recycle, RecycleOutcome, SaveOutcome};
 use ulide_platform::ui::UiWaker;
+use ulide_platform::watch::WatchEvent;
+use ulide_platform::{ErrorKind, PlatformError};
 
 /// ワーカーのスタック（M-003：256 KiB）。
 const WORKER_STACK: usize = 256 * 1024;
@@ -71,8 +75,59 @@ pub enum EntryKind {
     Dir,
 }
 
-/// ワーカーへ渡すジョブ（data-model §7）。所有権を移した値だけを持つ。`req` は controller が振る通し番号。
+/// 退避ストアのジョブ（単位 #11、data-model §3.2）。すべて `Lane::Io`（`Job::Recovery` が強制する）。
+/// `idx` は `ScanResult.candidates` の番号。`Candidate` は `Clone` なので、ジョブに載せて渡す
+/// （ワーカー側に候補の一覧を持たない）。
 #[derive(Debug)]
+pub enum RecoveryJob {
+    SnapshotBatch {
+        items: Vec<SnapItem>,
+        now_ms: u64,
+    },
+    Remove {
+        tabs: Vec<u32>,
+    },
+    Finish {
+        keep: bool,
+    },
+    Scan,
+    ReadEntry {
+        idx: usize,
+        cand: Candidate,
+    },
+    Discard {
+        idx: usize,
+        cand: Candidate,
+    },
+    Release,
+    /// 試験専用（`WM_APP + 0x54` wParam 2）：本体は `panic!`。
+    PerfPanic,
+}
+
+/// 退避ストアのジョブの結果（`Notify::Recovery`）。
+#[derive(Debug)]
+pub enum RecoveryNote {
+    Batch {
+        result: BatchResult,
+        worker_ms: f32,
+    },
+    /// `Remove` の失敗数（0 なら全部成功）
+    Removed(usize),
+    Found(ScanResult),
+    EntryRead {
+        idx: usize,
+        result: Result<Restored, RestoreError>,
+    },
+    Discarded {
+        idx: usize,
+        ok: bool,
+    },
+    Released,
+    /// 試験専用の `PerfPanic` がパニックした（E-901 を出す：contracts/perf-cli.md E229）
+    Panicked,
+}
+
+/// ワーカーへ渡すジョブ（data-model §7）。所有権を移した値だけを持つ。`req` は controller が振る通し番号。
 pub enum Job {
     Load {
         req: u64,
@@ -87,6 +142,18 @@ pub enum Job {
     Stat {
         req: u64,
         path: PathBuf,
+    },
+    /// 変更通知を受けたタブを保存と同じ順序で確認する（M-003 §4、R-04）。
+    StatTabs {
+        req: u64,
+        items: Vec<(u32, PathBuf)>,
+    },
+    /// 変更された名前を名前索引に反映する前に種類を分類する（M-003 §4、R-09）。
+    ClassifyPaths {
+        req: u64,
+        rev: u64,
+        root: PathBuf,
+        rels: Vec<String>,
     },
     /// 検索（`Lane::Scan`）。`snapshot` の内容から `query` の一致を最大 `limit` 件探す（単位 #7、R-03）。
     Find {
@@ -152,7 +219,23 @@ pub enum Job {
         req: u64,
         check: Vec<PathBuf>,
     },
+    /// 退避ストアの操作（`Lane::Io` 固定：Save と同じ FIFO）。結果は `Notify::Recovery`。
+    Recovery {
+        store: Arc<Mutex<Store>>,
+        job: RecoveryJob,
+    },
     Shutdown,
+}
+
+impl std::fmt::Debug for Job {
+    /// `Store` は `Debug` を持たないので、`Recovery` だけジョブの内容を出す（残りは `Shutdown` 以外ほぼ使わない）。
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Job::Recovery { job, .. } => f.debug_struct("Recovery").field("job", job).finish(),
+            Job::Shutdown => f.write_str("Shutdown"),
+            _ => f.write_str("Job(..)"),
+        }
+    }
 }
 
 /// ワーカーから UI スレッドへの結果（data-model §7）。
@@ -176,6 +259,17 @@ pub enum Notify {
         req: u64,
         result: Result<FileStat, CoreError>,
     },
+    TabsStat {
+        req: u64,
+        results: Vec<(u32, Result<FileStat, ErrorKind>)>,
+    },
+    Classified {
+        req: u64,
+        rev: u64,
+        files: Vec<(String, String)>,
+        dirs: Vec<String>,
+    },
+    FsChanged(WatchEvent),
     /// 検索の結果。`revision` は検索した `snapshot` の版。`None` は取り消し（またはジョブの失敗）。
     Found {
         req: u64,
@@ -223,6 +317,8 @@ pub enum Notify {
         req: u64,
         result: Result<Vec<(PathBuf, bool)>, CoreError>,
     },
+    /// 退避ストアの結果（単位 #11）。
+    Recovery(RecoveryNote),
 }
 
 /// ワーカーのスレッド 1 本（レーン 1 つ）。
@@ -263,6 +359,11 @@ impl Workers {
         self.lanes[lane.index()].is_some()
     }
 
+    /// 監視スレッドから UI の通知キューへ送るためのハンドル（R-03）。
+    pub fn notifier(&self) -> (Sender<Notify>, Arc<dyn UiWaker>) {
+        (self.tx.clone(), self.waker.clone())
+    }
+
     /// `Io` レーンへ依頼する（単位 #3 の呼び出しはこれだけ）。
     pub fn submit_io(&mut self, job: Job) {
         self.submit(Lane::Io, job);
@@ -271,6 +372,12 @@ impl Workers {
     /// ジョブを待ち行列に入れる。UI スレッドは待たない。レーンのスレッドが無ければここで作る（M-003 §4.1）。
     /// スレッドを作れない・送れないときは、そのジョブの結果を `CoreError::Internal` で返す。
     pub fn submit(&mut self, lane: Lane, job: Job) {
+        let lane = match job {
+            Job::StatTabs { .. } => Lane::Io,
+            Job::ClassifyPaths { .. } => Lane::Scan,
+            Job::Recovery { .. } => Lane::Io,
+            _ => lane,
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         if let Job::Load { req, .. }
         | Job::Find { req, .. }
@@ -409,6 +516,19 @@ fn internal_result(job: &Job) -> Option<Notify> {
             req: *req,
             result: Err(CoreError::Internal),
         }),
+        Job::StatTabs { req, items } => Some(Notify::TabsStat {
+            req: *req,
+            results: items
+                .iter()
+                .map(|(id, _)| (*id, Err(ErrorKind::Internal)))
+                .collect(),
+        }),
+        Job::ClassifyPaths { req, rev, .. } => Some(Notify::Classified {
+            req: *req,
+            rev: *rev,
+            files: Vec::new(),
+            dirs: Vec::new(),
+        }),
         Job::Find {
             req, tab, snapshot, ..
         } => Some(Notify::Found {
@@ -462,8 +582,81 @@ fn internal_result(job: &Job) -> Option<Notify> {
             req: *req,
             result: Err(CoreError::Internal),
         }),
+        Job::Recovery { job, .. } => Some(Notify::Recovery(match job {
+            RecoveryJob::SnapshotBatch { items, .. } => RecoveryNote::Batch {
+                result: BatchResult::Done(
+                    items
+                        .iter()
+                        .map(|it| SnapOutcome::Failed {
+                            tab_id: it.tab_id,
+                            err: PlatformError::new(ErrorKind::Internal, 0, None),
+                        })
+                        .collect(),
+                    0,
+                ),
+                worker_ms: 0.0,
+            },
+            RecoveryJob::Remove { .. } => RecoveryNote::Removed(0),
+            RecoveryJob::Scan => RecoveryNote::Found(ScanResult::default()),
+            RecoveryJob::ReadEntry { idx, .. } => RecoveryNote::EntryRead {
+                idx: *idx,
+                result: Err(RestoreError::Io(PlatformError::new(
+                    ErrorKind::Internal,
+                    0,
+                    None,
+                ))),
+            },
+            RecoveryJob::Discard { idx, .. } => RecoveryNote::Discarded {
+                idx: *idx,
+                ok: false,
+            },
+            RecoveryJob::Release => RecoveryNote::Released,
+            // 試験専用の `PerfPanic` は E-901 の元になる結果を返す（他のジョブのパニックと同じ扱い）。
+            RecoveryJob::PerfPanic => RecoveryNote::Panicked,
+            // 結果を持たないジョブ（`Finish`）は、失敗しても何も返さない。
+            RecoveryJob::Finish { .. } => return None,
+        })),
         Job::Shutdown => None,
     }
+}
+
+/// 退避ストアのジョブの本体。`Mutex` が毒されていても続ける（直前のパニックで中断した操作の状態は
+/// `Store` が次の呼び出しで揃える：WK04）。
+fn run_recovery(store: &Mutex<Store>, job: &RecoveryJob) -> Option<Notify> {
+    if matches!(job, RecoveryJob::PerfPanic) {
+        panic!("PerfPanic (expected in test)");
+    }
+    let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
+    let note = match job {
+        RecoveryJob::SnapshotBatch { items, now_ms } => {
+            let start = Instant::now();
+            let result = store.snapshot_batch(items, *now_ms);
+            RecoveryNote::Batch {
+                result,
+                worker_ms: start.elapsed().as_secs_f32() * 1000.0,
+            }
+        }
+        RecoveryJob::Remove { tabs } => RecoveryNote::Removed(store.remove(tabs)),
+        RecoveryJob::Finish { keep } => {
+            store.finish(*keep);
+            return None;
+        }
+        RecoveryJob::Scan => RecoveryNote::Found(store.scan()),
+        RecoveryJob::ReadEntry { idx, cand } => RecoveryNote::EntryRead {
+            idx: *idx,
+            result: store.read_entry(cand),
+        },
+        RecoveryJob::Discard { idx, cand } => RecoveryNote::Discarded {
+            idx: *idx,
+            ok: store.discard(cand).is_ok(),
+        },
+        RecoveryJob::Release => {
+            store.release();
+            RecoveryNote::Released
+        }
+        RecoveryJob::PerfPanic => return None,
+    };
+    Some(Notify::Recovery(note))
 }
 
 fn run_job(
@@ -506,6 +699,39 @@ fn run_job(
             req: *req,
             result: fs.stat(path).map_err(CoreError::from),
         }),
+        Job::StatTabs { req, items } => Some(Notify::TabsStat {
+            req: *req,
+            results: items
+                .iter()
+                .map(|(id, path)| (*id, fs.stat(path).map_err(|e| e.kind)))
+                .collect(),
+        }),
+        Job::ClassifyPaths {
+            req,
+            rev,
+            root,
+            rels,
+        } => {
+            let mut files = Vec::new();
+            let mut dirs = Vec::new();
+            for rel in rels {
+                let Ok(stat) = fs.stat(&root.join(rel)) else {
+                    continue;
+                };
+                if stat.exists && stat.is_dir {
+                    dirs.push(rel.clone());
+                } else if stat.exists {
+                    let (dir, file) = rel.rsplit_once('/').unwrap_or(("", rel));
+                    files.push((dir.to_string(), file.to_string()));
+                }
+            }
+            Some(Notify::Classified {
+                req: *req,
+                rev: *rev,
+                files,
+                dirs,
+            })
+        }
         Job::Find {
             req,
             tab,
@@ -556,6 +782,7 @@ fn run_job(
             req: *req,
             result: index::query_chunks(chunks, term, index::CANDIDATE_LIMIT),
         }),
+        Job::Recovery { store, job } => run_recovery(store, job),
         // ファイル操作のジョブは `run_entry_job`（`worker_loop` が先に呼ぶ）。
         Job::CreateEntry { .. }
         | Job::RenameEntry { .. }
@@ -786,6 +1013,43 @@ mod tests {
             Notify::Stat { result, .. } => assert!(!result.expect("stat").exists),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn stat_tabs_runs_after_the_earlier_save_on_the_io_lane() {
+        let (_fs, _wake, mut workers) = setup();
+        let buffer = Buffer::from_text("new text", Eol::Lf);
+        workers.submit_io(Job::Save {
+            req: 1,
+            job: SaveJob {
+                path: p(),
+                snapshot: buffer.snapshot(),
+                state_id: 1,
+                expected: None,
+            },
+        });
+        workers.submit(
+            Lane::Scan,
+            Job::StatTabs {
+                req: 2,
+                items: vec![(9, p())],
+            },
+        );
+        let Notify::Saved {
+            req: 1,
+            result: Ok(SaveOutcome::Saved(saved)),
+            ..
+        } = wait_one(&mut workers)
+        else {
+            panic!("save must complete before stat")
+        };
+        let Notify::TabsStat { req: 2, results } = wait_one(&mut workers) else {
+            panic!("expected tab stat")
+        };
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, 9);
+        assert_eq!(results[0].1.unwrap().baseline(), saved);
+        assert!(!workers.is_started(Lane::Scan));
     }
 
     #[test]
@@ -1640,5 +1904,286 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    // ---- 単位 #11（T014）：退避ストアのジョブ（WK01〜WK05） ----
+
+    use ulide_core::recovery::manifest::SnapshotEntry;
+    use ulide_core::recovery::store::EntryMeta;
+
+    fn snap_item(tab_id: u32, text: &str) -> SnapItem {
+        SnapItem {
+            tab_id,
+            rev: 1,
+            snapshot: Buffer::from_text(text, Eol::Lf).snapshot(),
+            meta: EntryMeta {
+                original_path: None,
+                display_name: format!("t{tab_id}"),
+                lf_count: 0,
+                crlf_count: 0,
+                new_eol: Eol::Lf,
+                new_file: true,
+                read_only: false,
+                baseline: None,
+            },
+        }
+    }
+
+    fn store_on(fs: Arc<dyn FsOps>) -> Arc<Mutex<Store>> {
+        Arc::new(Mutex::new(Store::new(
+            fs,
+            Some(PathBuf::from(r"C:\data")),
+            "0.1.0",
+        )))
+    }
+
+    fn rec(store: &Arc<Mutex<Store>>, job: RecoveryJob) -> Job {
+        Job::Recovery {
+            store: store.clone(),
+            job,
+        }
+    }
+
+    fn fake_candidate() -> Candidate {
+        Candidate {
+            folder: 0,
+            entry: SnapshotEntry {
+                tab_id: 5,
+                byte_len: 0,
+                fnv1a64: 0,
+                original_path: None,
+                display_name: "x".into(),
+                bom: false,
+                lf_count: 0,
+                crlf_count: 0,
+                new_eol: None,
+                new_file: true,
+                read_only: false,
+                disk_mtime: None,
+                disk_size: None,
+                saved_at_ms: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn wk01_save_then_recovery_remove_keep_fifo_order() {
+        let (fs, _wk, mut w) = setup();
+        let store = store_on(fs.clone());
+        let buf = Buffer::from_text("abc", Eol::Lf);
+        w.submit_io(Job::Save {
+            req: 1,
+            job: SaveJob {
+                path: p(),
+                snapshot: buf.snapshot(),
+                state_id: 1,
+                expected: None,
+            },
+        });
+        w.submit_io(rec(&store, RecoveryJob::Remove { tabs: vec![1] }));
+        w.submit_io(rec(&store, RecoveryJob::Release));
+        assert!(matches!(wait_one(&mut w), Notify::Saved { req: 1, .. }));
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::Recovery(RecoveryNote::Removed(0))
+        ));
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::Recovery(RecoveryNote::Released)
+        ));
+    }
+
+    #[test]
+    fn recovery_batch_scan_read_discard_round_trip() {
+        let (fs, waker, mut w) = setup();
+        fs.put_dir(r"C:\data");
+        let store = store_on(fs.clone());
+        w.submit_io(rec(
+            &store,
+            RecoveryJob::SnapshotBatch {
+                items: vec![snap_item(1, "one"), snap_item(2, "two")],
+                now_ms: 1_000,
+            },
+        ));
+        match wait_one(&mut w) {
+            Notify::Recovery(RecoveryNote::Batch {
+                result: BatchResult::Done(outcomes, entries),
+                worker_ms,
+            }) => {
+                assert_eq!(entries, 2);
+                assert!(worker_ms >= 0.0);
+                assert!(matches!(
+                    outcomes[..],
+                    [
+                        SnapOutcome::Written { tab_id: 1, rev: 1 },
+                        SnapOutcome::Written { tab_id: 2, rev: 1 }
+                    ]
+                ));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(waker.wake_count() >= 1);
+        // 自分のフォルダは `scan` の対象外。別の Store（次の起動）で見つかる。
+        w.submit_io(rec(&store, RecoveryJob::Finish { keep: true }));
+        let next = store_on(fs.clone());
+        w.submit_io(rec(&next, RecoveryJob::Scan));
+        let Notify::Recovery(RecoveryNote::Found(found)) = wait_one(&mut w) else {
+            panic!("expected Found")
+        };
+        assert_eq!(found.candidates.len(), 2);
+        let first = found.candidates[0].clone();
+        w.submit_io(rec(
+            &next,
+            RecoveryJob::ReadEntry {
+                idx: 0,
+                cand: first.clone(),
+            },
+        ));
+        match wait_one(&mut w) {
+            Notify::Recovery(RecoveryNote::EntryRead { idx: 0, result }) => {
+                assert_eq!(result.expect("read").entry.tab_id, first.entry.tab_id);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        w.submit_io(rec(
+            &next,
+            RecoveryJob::Discard {
+                idx: 0,
+                cand: first,
+            },
+        ));
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::Recovery(RecoveryNote::Discarded { idx: 0, ok: true })
+        ));
+    }
+
+    #[test]
+    fn wk02_panicking_snapshot_batch_becomes_failed_internal_and_worker_survives() {
+        let mut w = Workers::new(
+            Arc::new(Panicky),
+            Arc::new(PanickyRecycle),
+            Arc::new(FakeWaker::default()),
+        );
+        let store = store_on(Arc::new(Panicky));
+        w.submit_io(rec(
+            &store,
+            RecoveryJob::SnapshotBatch {
+                items: vec![snap_item(3, "a"), snap_item(4, "b")],
+                now_ms: 1,
+            },
+        ));
+        match wait_one(&mut w) {
+            Notify::Recovery(RecoveryNote::Batch {
+                result: BatchResult::Done(outcomes, _),
+                ..
+            }) => {
+                assert_eq!(outcomes.len(), 2);
+                for (o, want) in outcomes.iter().zip([3, 4]) {
+                    match o {
+                        SnapOutcome::Failed { tab_id, err } => {
+                            assert_eq!(*tab_id, want);
+                            assert_eq!(err.kind, ErrorKind::Internal);
+                        }
+                        other => panic!("unexpected {other:?}"),
+                    }
+                }
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // 同じワーカーが次のジョブも処理できる。
+        w.submit_io(Job::Stat { req: 2, path: p() });
+        assert!(matches!(wait_one(&mut w), Notify::Stat { req: 2, .. }));
+    }
+
+    #[test]
+    fn perf_panic_returns_panicked_and_worker_survives() {
+        let (_fs, _wk, mut w) = setup();
+        let store = store_on(Arc::new(FakeFs::new()));
+        w.submit_io(rec(&store, RecoveryJob::PerfPanic));
+        w.submit_io(rec(&store, RecoveryJob::Release));
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::Recovery(RecoveryNote::Panicked)
+        ));
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::Recovery(RecoveryNote::Released)
+        ));
+    }
+
+    #[test]
+    fn wk03_panicked_read_entry_becomes_io_internal() {
+        let store = store_on(Arc::new(FakeFs::new()));
+        let job = rec(
+            &store,
+            RecoveryJob::ReadEntry {
+                idx: 7,
+                cand: fake_candidate(),
+            },
+        );
+        match internal_result(&job) {
+            Some(Notify::Recovery(RecoveryNote::EntryRead {
+                idx: 7,
+                result: Err(RestoreError::Io(e)),
+            })) => assert_eq!(e.kind, ErrorKind::Internal),
+            other => panic!("unexpected {other:?}"),
+        }
+        let job = rec(
+            &store,
+            RecoveryJob::Discard {
+                idx: 2,
+                cand: fake_candidate(),
+            },
+        );
+        assert!(matches!(
+            internal_result(&job),
+            Some(Notify::Recovery(RecoveryNote::Discarded {
+                idx: 2,
+                ok: false
+            }))
+        ));
+        assert!(matches!(
+            internal_result(&rec(&store, RecoveryJob::PerfPanic)),
+            Some(Notify::Recovery(RecoveryNote::Panicked))
+        ));
+        assert!(internal_result(&rec(&store, RecoveryJob::Finish { keep: true })).is_none());
+    }
+
+    #[test]
+    fn wk04_poisoned_store_mutex_does_not_stop_remove() {
+        let (fs, _wk, mut w) = setup();
+        let store = store_on(fs);
+        let poison = store.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poison.lock().unwrap();
+            panic!("poison (expected in test)");
+        })
+        .join();
+        assert!(store.is_poisoned());
+        w.submit_io(rec(&store, RecoveryJob::Remove { tabs: vec![1, 2] }));
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::Recovery(RecoveryNote::Removed(0))
+        ));
+    }
+
+    #[test]
+    fn wk05_recovery_jobs_run_on_io_and_never_start_scan() {
+        let (fs, _wk, mut w) = setup();
+        let store = store_on(fs);
+        // `Scan` を指定して渡しても `Io` になる。
+        w.submit(Lane::Scan, rec(&store, RecoveryJob::Scan));
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::Recovery(RecoveryNote::Found(_))
+        ));
+        w.submit_io(rec(&store, RecoveryJob::Release));
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::Recovery(RecoveryNote::Released)
+        ));
+        assert!(w.is_started(Lane::Io));
+        assert!(!w.is_started(Lane::Scan));
     }
 }

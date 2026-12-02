@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use crate::fixtures::AppDataDir;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -91,6 +92,18 @@ pub struct Ide {
     pub ready_ms: f64,
     /// READY を受け取った時刻（QPC）
     pub ready_qpc: i64,
+    /// この IDE 専用の `LOCALAPPDATA`（呼び出し側が渡さなかったとき）。最後のフィールドなので `Ide::drop`（終了・ハンドル閉じ）の後に消える
+    _appdata: Option<AppDataDir>,
+}
+
+/// 子プロセスに渡す、利用者の AppData の代わりの環境変数名
+pub const LOCALAPPDATA_ENV: &str = "LOCALAPPDATA";
+
+/// 呼び出し側が `LOCALAPPDATA` を渡しているか（名前は大文字小文字を区別しない）
+fn has_localappdata(extra_env: &[(&str, &str)]) -> bool {
+    extra_env
+        .iter()
+        .any(|e| e.0.eq_ignore_ascii_case(LOCALAPPDATA_ENV))
 }
 
 #[derive(Debug, Clone)]
@@ -151,7 +164,26 @@ fn launch_cmdline_opts(
         }
     };
 
+    // 呼び出し側が `LOCALAPPDATA` を渡さなければ、この IDE 専用の使い捨てフォルダを子プロセスにだけ渡す
+    // （利用者の本物の `%LOCALAPPDATA%\UltraLightIDE` に触れない。`Ide` の Drop の後に消える）
+    let appdata = if has_localappdata(extra_env) {
+        None
+    } else {
+        match AppDataDir::create() {
+            Ok(d) => Some(d),
+            Err(e) => {
+                unsafe {
+                    let _ = CloseHandle(event);
+                    let _ = CloseHandle(opened);
+                }
+                return Err(e);
+            }
+        }
+    };
     let mut extras: Vec<(&str, &str)> = vec![(READY_ENV, &name)];
+    if let Some(d) = &appdata {
+        extras.push((LOCALAPPDATA_ENV, d.path_str()));
+    }
     extras.extend_from_slice(extra_env);
     let env = env_block_multi(std::env::vars_os(), &extras);
     let mut cmdline = wide(OsStr::new(cmdline));
@@ -194,6 +226,7 @@ fn launch_cmdline_opts(
         hwnd: HWND::default(),
         ready_ms: 0.0,
         ready_qpc: 0,
+        _appdata: appdata,
     };
 
     // イベントとプロセスの終了のどちらか早い方（クラッシュなら即座に失敗にする）
@@ -329,6 +362,16 @@ impl Ide {
         Some(f(k) + f(u))
     }
 
+    /// IDE のプロセスの CPU サイクル（`QueryProcessCycleTime`。GetProcessTimes の 15.6 ms の刻みが無い）
+    pub fn cycles(&self) -> Option<u64> {
+        let mut c = 0u64;
+        unsafe {
+            windows::Win32::System::WindowsProgramming::QueryProcessCycleTime(self.process, &mut c)
+                .ok()?;
+        }
+        Some(c)
+    }
+
     /// 子プロセス（親 PID が IDE）の数
     pub fn children(&self) -> u32 {
         count_children(self.pid)
@@ -337,6 +380,15 @@ impl Ide {
     /// プロセスが終了するのを待つ。終了していれば true
     pub fn wait_exit(&self, ms: u32) -> bool {
         unsafe { WaitForSingleObject(self.process, ms) == WAIT_OBJECT_0 }
+    }
+
+    /// 終了コード（まだ動いていれば None。単位 #11 の E232：UI スレッドのパニックでプロセスが 0 以外で終わる確認）
+    pub fn exit_code(&self) -> Option<u32> {
+        const STILL_ACTIVE: u32 = 259;
+        let mut code = 0u32;
+        // SAFETY: 自分が持つプロセスのハンドルと、書き込み先のローカル変数
+        unsafe { GetExitCodeProcess(self.process, &mut code) }.ok()?;
+        (code != STILL_ACTIVE).then_some(code)
     }
 
     /// `WM_CLOSE` を送り、最大 5 秒待ち、終了しなければ `TerminateProcess`。自力で終了したら true
@@ -451,6 +503,52 @@ mod tests {
         assert_eq!(ide.children(), 0);
         assert!(!ide.close()); // ウィンドウが無いので強制終了になる
         assert!(ide.wait_exit(1000));
+    }
+
+    /// 子プロセスが見た `LOCALAPPDATA` を `out` へ書いて READY を立てる PowerShell
+    fn dump_cmd(out: &Path) -> String {
+        format!(
+            "powershell -NoProfile -Command \"[IO.File]::WriteAllText('{}', $env:LOCALAPPDATA); $e=[Threading.EventWaitHandle]::OpenExisting($env:ULIDE_PERF_READY); $e.Set(); Start-Sleep 20\"",
+            out.display()
+        )
+    }
+
+    #[test]
+    fn localappdata_injected_when_absent_and_removed_after_drop() {
+        let out = std::env::temp_dir().join(format!("ulide-perf-la-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let real = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let ide = launch_cmdline(&dump_cmd(&out), &[]).expect("READY");
+        let seen = std::fs::read_to_string(&out).unwrap();
+        let dir = std::path::PathBuf::from(&seen);
+        assert_ne!(seen, real);
+        assert!(dir.is_dir());
+        assert!(
+            dir.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("appdata-")
+        );
+        drop(ide);
+        assert!(!dir.exists());
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn localappdata_not_overridden_when_given() {
+        let out = std::env::temp_dir().join(format!("ulide-perf-lb-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let area = crate::fixtures::DataArea::new().unwrap();
+        let ide = launch_cmdline(&dump_cmd(&out), &[area.env()]).expect("READY");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), area.path_str());
+        drop(ide);
+        assert!(
+            area.path().exists(),
+            "caller-owned area must survive Ide drop"
+        );
+        assert!(has_localappdata(&[("localappdata", "x")]));
+        assert!(!has_localappdata(&[("A", "x")]));
+        let _ = std::fs::remove_file(&out);
     }
 
     #[test]

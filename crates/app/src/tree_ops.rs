@@ -737,6 +737,17 @@ fn set_deleting(h: &mut AppHandler, win: &dyn Window, path: &Path, on: bool) {
 /// 列挙の完了（単位 #8 の `on_dir_listed` の後）：作成先の読み込み待ちなら名前入力を出し（A-008）、操作の後の
 /// 選択を待っていれば対象を選んで見える位置へ（R-04）。
 pub(crate) fn on_listed(h: &mut AppHandler, win: &dyn Window) {
+    // 一覧の更新で名前入力の行が無くなった（外部の削除・名前変更：単位 #10）：入力はビューが外し済みなので、操作も終える
+    // （終えないと `Editing` のまま残り、以降の作成・名前変更・削除が始められない）。E-202 の表示中は入力が無くて当然
+    if h.state
+        .tree_op
+        .as_ref()
+        .is_some_and(|o| matches!(o.phase, Phase::Editing { .. }) && o.pending_edit_error.is_none())
+        && h.state.tree_view.editing_target().is_none()
+    {
+        h.state.tree_op = None;
+        h.state.tree_view.set_op("none");
+    }
     let waiting = match h.state.tree_op.as_ref().map(|o| &o.phase) {
         Some(Phase::Loading { parent, kind }) => Some((parent.clone(), *kind)),
         _ => None,
@@ -886,6 +897,9 @@ pub(crate) fn on_op_done(
     let live = same_workspace(h, op.rev);
     match (result, kind) {
         (Ok(()), RunKind::Create(ek)) if live => {
+            h.state
+                .watch
+                .record(&node, ulide_core::external_change::SelfKind::Created);
             let select = if index_created(h, &parent, &node, ek) {
                 select_after
             } else {
@@ -897,6 +911,10 @@ pub(crate) fn on_op_done(
         (Ok(()), RunKind::Create(EntryKind::File)) => open_created(h, win, node),
         (Ok(()), RunKind::Rename { is_dir }) => {
             let to = select_after.unwrap_or_else(|| node.clone());
+            h.state.watch.record(
+                &node,
+                ulide_core::external_change::SelfKind::Renamed { to: to.clone() },
+            );
             if live {
                 rename_in_tree(h, win, &node, &to, is_dir);
             }
@@ -988,6 +1006,12 @@ fn on_removal_done(
     };
     if op.pending_removal.is_some() {
         return;
+    }
+    if result.is_ok() {
+        let path = node.clone();
+        h.state
+            .watch
+            .record(&path, ulide_core::external_change::SelfKind::Removed);
     }
     // 読み込みがシンボリックリンクを解決した結果や、別名保存で変わったパスを追加で確認する。
     let mut check = paths_under(h, node, opened_paths(h));
@@ -1180,6 +1204,18 @@ fn show_op_error(
     op: messages::TreeOpKind,
     error: &CoreError,
 ) {
+    // ファイル操作の拒否・失敗（EX-023）：種類とコードだけ記録する（パス・名前は載せない）。
+    // `Internal`（ワーカーのパニック）はパニックフックが記録する。
+    if error.kind() != ErrorKind::Internal {
+        h.state.log(
+            ulide_core::errlog::Level::Error,
+            "treeops",
+            "op_failed",
+            Some(error.kind()),
+            Some(error.code()),
+            None,
+        );
+    }
     let raw = path.file_name().unwrap_or_default().to_string_lossy();
     let name = escape_display(&raw);
     let (id, spec) = if error.kind() == ErrorKind::Internal {
@@ -1341,6 +1377,7 @@ fn rename_tabs(h: &mut AppHandler, win: &dyn Window, from: &Path, to: &Path) {
     if repaint {
         st.view.set_highlighter_changed(win);
     }
+    h.sync_watches(win);
     h.tabs_changed(win);
 }
 

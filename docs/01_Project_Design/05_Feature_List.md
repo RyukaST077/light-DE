@@ -285,7 +285,7 @@ graph LR
 | IF-006 | 測定記録の追記 | 自動測定の実行環境 → リポジトリ | 送信 | Git コミット（追記専用ブランチ） | BAT-001 の完了 | FNC-037、FNC-038 | BP-101 / EX-031 | 判定不能として再測定 | Approved |
 | IF-007 | ファイル・フォルダ選択 | OS | 双方向 | IFileOpenDialog、IFileSaveDialog | 開く・保存の操作 | FNC-009、FNC-013、FNC-014 | BP-002、BP-003 | キャンセルは何もしない | Approved |
 | IF-008 | 表示設定 | OS | 受信 | WM_DPICHANGED、アプリモード、DirectWrite のフォント列挙 | 起動時、変更通知時 | FNC-001、FNC-024、FNC-033 | BP-006 | 既定値を使う | Approved |
-| IF-009 | ファイルシステム入出力 | OS | 双方向 | Win32 ファイル API、ReplaceFileW、SHGetKnownFolderPath | 開く・保存・ファイル操作・退避・ログ・設定 | FNC-001、003、006〜011、013〜015、025〜028、035 | BP-001〜004、BP-006 | エラー種別に変換して表示 | Approved |
+| IF-009 | ファイルシステム入出力 | OS | 双方向 | Win32 ファイル API、MoveFileExW、SHGetKnownFolderPath | 開く・保存・ファイル操作・退避・ログ・設定 | FNC-001、003、006〜011、013〜015、025〜028、035 | BP-001〜004、BP-006 | エラー種別に変換して表示 | Approved |
 
 ## 5B. バッチ一覧（Batch Catalog）
 

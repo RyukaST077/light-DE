@@ -6,6 +6,7 @@
 
 pub mod delete;
 pub mod exclude;
+pub mod fs_apply;
 pub mod index;
 pub mod name;
 pub mod natural;
@@ -24,6 +25,9 @@ pub struct Workspace {
     /// 版
     pub rev: u64,
     pub tree: Tree,
+    pub root_missing: bool,
+    pub dir_reload: fs_apply::DirReloadState,
+    pub index_stale_after_build: bool,
     /// 除外の規則（ジョブには `Arc` の複製を渡す：R-03）
     pub rules: Arc<ExcludeRules>,
     /// 名前の一覧（初回のファイル名検索で作る：ASM-104）
@@ -38,6 +42,9 @@ impl Workspace {
         Workspace {
             rev,
             tree: Tree::new(root),
+            root_missing: false,
+            dir_reload: fs_apply::DirReloadState::default(),
+            index_stale_after_build: false,
             rules,
             index: None,
             pending: HashMap::new(),

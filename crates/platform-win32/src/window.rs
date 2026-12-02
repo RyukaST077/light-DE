@@ -777,6 +777,14 @@ fn handle(inner: &Inner, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 None => LRESULT(0),
             }
         }
+        perf::WM_FORCE_WATCH_OVERFLOW => {
+            if inner.probe_enabled && wp.0 == 1 {
+                with_handler(inner, |handler, _| handler.perf_force_overflow());
+                LRESULT(1)
+            } else {
+                LRESULT(0)
+            }
+        }
         perf::WM_SIM_DPI => {
             // 測定時だけ：WM_DPICHANGED は別プロセスから送れない（ポインターを運ぶため）ので、
             // wParam＝DPI、lParam＝推奨矩形（i16 × 4）を受けて同じ処理を呼ぶ（A-032）
@@ -787,6 +795,20 @@ fn handle(inner: &Inner, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 }
                 None => LRESULT(0),
             }
+        }
+        perf::WM_PERF_FAULT => {
+            // 測定時だけ：故障の注入（A-011）。測定時でなければ既定の処理
+            if inner.probe_enabled {
+                with_handler(inner, |h, w| h.perf_fault(w, wp.0 as u32));
+                LRESULT(0)
+            } else {
+                def(hwnd, msg, wp, lp)
+            }
+        }
+        WM_QUERYENDSESSION => {
+            // セッションの終了の前の退避（R-13）。借用できなければ何もせず、ダイアログも出さずに TRUE
+            with_handler(inner, |h, w| h.session_ending(w));
+            LRESULT(1)
         }
         WM_SETCURSOR => {
             if (lp.0 & 0xFFFF) as u32 == HTCLIENT {
@@ -1011,11 +1033,26 @@ fn on_probe(inner: &Inner, hwnd: HWND, wp: WPARAM, lp: LPARAM) -> bool {
                         h.probe_tree(),
                         h.probe_quick_open(),
                         h.probe_popup(),
+                        h.probe_watch(),
+                        h.probe_conflict_bar(),
+                        (h.probe_recovery(), h.probe_errlog()),
                     )
                 })
         })
     });
-    let Some((mut p, doc, tabs, find, tree, quick_open, popup)) = probe else {
+    let Some((
+        mut p,
+        doc,
+        tabs,
+        find,
+        tree,
+        quick_open,
+        popup,
+        watch,
+        conflict_bar,
+        (recovery, errlog),
+    )) = probe
+    else {
         return false;
     };
     p.dpi = Window::dpi(inner);
@@ -1036,6 +1073,10 @@ fn on_probe(inner: &Inner, hwnd: HWND, wp: WPARAM, lp: LPARAM) -> bool {
             tree: tree.as_ref(),
             quick_open: quick_open.as_ref(),
             popup: popup.as_ref(),
+            watch,
+            conflict_bar,
+            recovery,
+            errlog,
             marks: inner.perf_marks.values(),
         },
     );

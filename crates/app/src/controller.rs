@@ -19,13 +19,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ulide_core::close_flow::{Answer, Step, TabCloseFlow};
+use ulide_core::errlog::{ErrLog, Level, Record};
 use ulide_core::fileio::{SaveDecision, SaveTarget, plan_save};
 use ulide_core::tabs::{TabId, Tabs};
 use ulide_core::{CoreError, EditCmd, EditOutcome, EditRejected, EditorState, Eol};
+use ulide_platform::ErrorKind;
+use ulide_platform::clock::{Clock, UtcClock};
 use ulide_platform::fs::{FsOps, Paths, Recycle};
 use ulide_platform::ui::{
     CursorShape, DialogRequest, DialogResult, DocProbe, EditorProbe, FindProbe, ImeEvent, ImeProbe,
-    KeyEvent, MenuOutcome, MouseButton, MouseEvent, MouseKind, PointDip, PopupProbe,
+    KeyEvent, MenuOutcome, MouseButton, MouseEvent, MouseKind, PerfMark, PointDip, PopupProbe,
     QuickOpenProbe, RectDip, Renderer, SizeDip, SyntaxProbe, TabProbeItem, TabsProbe, TimerId,
     TreeProbe, Window, WindowHandler,
 };
@@ -42,8 +45,9 @@ use crate::file_flow::{
     AfterSave, CLOSE_CONFIRM_TAG, DialogTag, Effect, FileFlow, FlowIn, OpenFrom, SaveOutcomeKind,
 };
 use crate::find_flow::{self, FindJob, FindMemory};
+use crate::recovery_flow::{Out, RECOVERY_TAG, RecoveryFlow, TIMER_SNAPSHOT};
 use crate::tree_ops::{self, TreeOpState, TreeOpsAux};
-use crate::workers::{EntryKind, Job, Notify, Workers};
+use crate::workers::{EntryKind, Job, Notify, RecoveryNote, Workers};
 use crate::workspace_flow::{self, WorkspaceState};
 
 /// エディタの表示領域は `Shell` のエディタ領域をこの量だけ内側へ縮める
@@ -76,6 +80,9 @@ pub(crate) struct TreeDialogDetails {
 
 /// 起動から終了まで 1 つだけ持つ状態。
 pub struct AppState {
+    pub(crate) external: crate::external_flow::ExternalFlow,
+    perf_hashes: std::cell::RefCell<std::collections::HashMap<TabId, (u64, u64)>>,
+    pub(crate) watch: crate::watch_flow::WatchFlow,
     pub shell: Shell,
     /// 開いているタブ（data-model §6）。起動時は「無題-1」1 つ。
     pub tabs: Tabs,
@@ -87,10 +94,16 @@ pub struct AppState {
     pub flow: FileFlow,
     /// 最初の依頼で作る（`win.waker()` がハンドラーの呼び出しの中でしか得られないため）。
     pub workers: Option<Workers>,
+    /// 未保存の内容の退避（単位 #11）。`Store` は最初の退避の発火まで作らない。
+    pub(crate) recovery: RecoveryFlow,
     pub(crate) fs: Arc<dyn FsOps>,
     pub(crate) paths: Arc<dyn Paths>,
     /// ごみ箱への移動（`Workers` を作るときに渡す：単位 #9）。
     pub(crate) recycle: Arc<dyn Recycle>,
+    /// エラーログ（M-015）。記録するまでスレッドもファイルも作らない。
+    pub(crate) errlog: Arc<ErrLog>,
+    /// 時刻の入口（既定は `UtcClock`。製品は `Win32Clock`）。
+    pub(crate) clock: Arc<dyn Clock>,
     /// エディタの表示状態（M-030）。
     pub view: EditorView,
     /// ウィンドウに設定済みのタイトル。空＝まだ設定していない。
@@ -129,6 +142,57 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// 現在の UTC（unix ミリ秒）。ログの記録に使う。
+    pub(crate) fn now_ms(&self) -> u64 {
+        self.clock.now_unix_ms()
+    }
+
+    /// エラーログへ 1 件（ブロックしない：重複抑止とスレッドは `ErrLog` が持つ）。種類・コード・パスだけで、
+    /// 内容・文言は載せない（原則 V）。
+    pub(crate) fn log(
+        &self,
+        level: Level,
+        module: &'static str,
+        event: &'static str,
+        kind: Option<ErrorKind>,
+        code: Option<u32>,
+        path: Option<PathBuf>,
+    ) {
+        let mut r = Record::new(level, module, event, self.now_ms());
+        r.kind = kind;
+        r.code = code;
+        r.path = path;
+        self.errlog.record(r);
+    }
+
+    /// ファイルの操作の失敗の記録（03 §10.1、A-010）：保存の失敗は ERROR（`Internal` を除く）、読み込みの
+    /// 失敗は `PermissionDenied`・`Locked`・`Io` だけ WARN。UTF-8 でない・大きすぎる・無いは記録しない。
+    fn log_file_error(&self, op: FileOp, err: &CoreError) {
+        let CoreError::Platform(e) = err else {
+            return;
+        };
+        let (level, event) = match op {
+            FileOp::Save if e.kind != ErrorKind::Internal => (Level::Error, "save_failed"),
+            FileOp::Open
+                if matches!(
+                    e.kind,
+                    ErrorKind::PermissionDenied | ErrorKind::Locked | ErrorKind::Io
+                ) =>
+            {
+                (Level::Warn, "load_failed")
+            }
+            _ => return,
+        };
+        self.log(
+            level,
+            "fileio",
+            event,
+            Some(e.kind),
+            Some(e.code),
+            e.path.clone(),
+        );
+    }
+
     pub fn new(
         theme: &'static Theme,
         fs: Arc<dyn FsOps>,
@@ -136,12 +200,22 @@ impl AppState {
         recycle: Arc<dyn Recycle>,
     ) -> Self {
         Self {
+            external: crate::external_flow::ExternalFlow::default(),
+            perf_hashes: Default::default(),
+            watch: crate::watch_flow::WatchFlow::default(),
             shell: Shell::new(theme),
             tabs: Tabs::with_startup(Eol::Lf),
             close_flow: None,
             dialog_target: None,
             flow: FileFlow::new(paths.clone()),
             workers: None,
+            recovery: RecoveryFlow::new(fs.clone(), paths.clone()),
+            // テストでは実際のデータ領域に触れない（`dir` を持たない ErrLog）
+            #[cfg(test)]
+            errlog: Arc::new(ErrLog::new(fs.clone(), || None)),
+            #[cfg(not(test))]
+            errlog: crate::diag::errlog_arc(),
+            clock: Arc::new(UtcClock),
             fs,
             paths,
             recycle,
@@ -192,16 +266,96 @@ impl AppHandler {
         }
     }
 
+    /// エラーログを差し替える（テスト用）。
+    #[allow(dead_code)]
+    pub fn with_errlog(mut self, errlog: Arc<ErrLog>) -> Self {
+        self.state.errlog = errlog;
+        self
+    }
+
+    /// 時刻の入口を差し替える（製品は `Win32Clock`）。
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.state.clock = clock;
+        self
+    }
+
     /// 測定用：最初の描画の後に開くファイル（`ULIDE_PERF_OPEN`。M-54）。
     pub fn with_perf_open(mut self, path: Option<PathBuf>) -> Self {
         self.state.pending_perf_open = path;
         self
     }
 
+    pub(crate) fn with_watch_factory(mut self, factory: crate::watch_flow::WatchFactory) -> Self {
+        self.state.watch.set_factory(factory);
+        self
+    }
+
+    pub(crate) fn sync_watches(&mut self, win: &dyn Window) {
+        let st = &mut self.state;
+        if !st.watch.enabled() {
+            return;
+        }
+        let root = st
+            .ws
+            .workspace
+            .as_ref()
+            .filter(|ws| !ws.root_missing)
+            .map(|ws| (ws.tree.root_path(), &ws.rules));
+        if root.is_none()
+            && st.tabs.iter().all(|tab| tab.path.is_none())
+            && st.watch.watch.is_none()
+        {
+            return;
+        }
+        let workers = st
+            .workers
+            .get_or_insert_with(|| Workers::new(st.fs.clone(), st.recycle.clone(), win.waker()));
+        st.watch.sync(root, &st.tabs, &*st.paths, workers);
+        let errors = std::mem::take(&mut st.watch.registration_errors);
+        for (workspace, _) in errors {
+            self.watch_warning(win, workspace);
+        }
+    }
+
+    pub(crate) fn watch_warning(&mut self, win: &dyn Window, workspace: bool) {
+        let rev = if workspace {
+            self.state.ws.workspace.as_ref().map(|ws| ws.rev)
+        } else {
+            None
+        };
+        if self.state.watch.should_warn(rev) {
+            self.state.shell.show_warning(
+                win,
+                Notice {
+                    warning: true,
+                    id: messages::NOTICE_W201,
+                    text: messages::W201_TEXT.to_string(),
+                },
+            );
+        }
+    }
+
     /// 測定用：最初の描画の後に開くフォルダ（`ULIDE_PERF_WORKSPACE`。M-54：単位 #8）。
     pub fn with_perf_workspace(mut self, path: Option<PathBuf>) -> Self {
         self.state.ws.perf_workspace = path;
         self
+    }
+
+    pub(crate) fn with_perf_excludes(mut self, excludes: Vec<String>) -> Self {
+        self.state.ws.perf_excludes = excludes;
+        self
+    }
+
+    fn probe_tab_hash(&self, tab: &ulide_core::tabs::Tab) -> u64 {
+        let revision = tab.editor.buffer.revision();
+        let mut hashes = self.state.perf_hashes.borrow_mut();
+        let entry = hashes
+            .entry(tab.id)
+            .or_insert_with(|| (revision, tab.editor.buffer.content_hash()));
+        if entry.0 != revision {
+            *entry = (revision, tab.editor.buffer.content_hash());
+        }
+        entry.1
     }
 
     #[cfg(test)]
@@ -226,6 +380,8 @@ impl AppHandler {
                 .zip(self.state.tree_view.selected())
                 .is_some_and(|(w, id)| w.tree.kind(id) == ulide_core::workspace::NodeKind::File),
             tree_busy: tree_ops::busy(self),
+            active_conflict: t.active().is_some_and(|tab| tab.conflict && !tab.missing),
+            conflict_busy: t.active_id().is_some_and(|id| self.state.external.busy(id)),
             ..CommandContext::for_this_unit()
         }
     }
@@ -277,6 +433,7 @@ impl AppHandler {
                 ro: t.editor.read_only,
                 has_path: t.path.is_some(),
                 missing: t.missing,
+                conflict: t.conflict,
             })
             .collect();
         let active = st.tabs.active_id().map(|t| t.0);
@@ -296,6 +453,16 @@ impl AppHandler {
     /// `tabs_sync(win, true)`：変わったところだけ無効化する。
     pub(crate) fn tabs_changed(&mut self, win: &dyn Window) {
         self.tabs_sync(win, true);
+        let conflict = self
+            .state
+            .tabs
+            .active()
+            .filter(|tab| tab.conflict && !tab.missing)
+            .map(|tab| self.state.external.busy(tab.id));
+        if self.state.shell.set_conflict_bar(conflict) {
+            self.sync_view_rect();
+            win.invalidate(None);
+        }
     }
 
     /// `Shell` のエディタ領域に表示領域を合わせる（リサイズ・パネルの開閉・分割線のドラッグの後）。
@@ -386,7 +553,11 @@ impl AppHandler {
         let dirty_flipped = tab.is_dirty() != was_dirty;
         match res {
             Err(EditRejected::ReadOnly) if notify_ro => self.notify_read_only(win),
-            Ok(_) if after != key => st.tabs.on_edited(id),
+            // 内容が変わった編集だけ退避の対象（IME の変換中の更新・読み取り専用の拒否は来ない：A-013）
+            Ok(_) if after != key => {
+                st.tabs.on_edited(id);
+                st.recovery.on_edited(id, st.recovery.now(), win);
+            }
             _ => {}
         }
         // 未保存の印（タブの ●）が変わったときだけタブバーを求め直す。それ以外は状態バーの文書の値（改行・
@@ -404,6 +575,7 @@ impl AppHandler {
     /// 読み取り専用の編集の拒否：I-006 を 5 秒出す（FR-010、A-002）。
     fn notify_read_only(&mut self, win: &dyn Window) {
         let n = Notice {
+            warning: false,
             id: messages::NOTICE_I006,
             text: messages::I006_READ_ONLY.to_string(),
         };
@@ -413,7 +585,27 @@ impl AppHandler {
     /// コピー：選択があればクリップボードへ。失敗は無視する（FR-008）。タブが無ければ触れない。
     fn clip_copy(&self, win: &dyn Window) {
         if let Some(s) = self.state.tabs.active().and_then(|t| t.editor.copy_text()) {
-            let _ = win.clipboard().set_text(&s);
+            self.clip_set(win, &s);
+        }
+    }
+
+    /// クリップボードへ置く。成功したか。確保の失敗（`Internal`）だけ WARN で記録する（A-010、単位 #5）。
+    fn clip_set(&self, win: &dyn Window, s: &str) -> bool {
+        match win.clipboard().set_text(s) {
+            Ok(()) => true,
+            Err(e) => {
+                if e.kind == ErrorKind::Internal {
+                    self.state.log(
+                        Level::Warn,
+                        "clipboard",
+                        "alloc_failed",
+                        Some(e.kind),
+                        None,
+                        None,
+                    );
+                }
+                false
+            }
         }
     }
 
@@ -430,7 +622,7 @@ impl AppHandler {
         let Some(s) = t.editor.copy_text() else {
             return;
         };
-        if win.clipboard().set_text(&s).is_ok() {
+        if self.clip_set(win, &s) {
             self.edit_tab(id, win, |v, e, _| {
                 v.edit_with(e, win, |e| e.cut_commit(Instant::now()))
             });
@@ -456,7 +648,7 @@ impl AppHandler {
     /// タブのパスをクリップボードへ（新規タブ・閉じたタブは何もしない：FR-013）。
     fn clip_copy_path(&self, id: TabId, win: &dyn Window) {
         if let Some(p) = self.state.tabs.get(id).and_then(|t| t.path.as_deref()) {
-            let _ = win.clipboard().set_text(&p.to_string_lossy());
+            self.clip_set(win, &p.to_string_lossy());
         }
     }
 
@@ -470,6 +662,16 @@ impl AppHandler {
             Command::AppExit => self.close(win),
             Command::FileNew => self.flow_in(FlowIn::CmdNew, win),
             Command::FileOpen => self.flow_in(FlowIn::CmdOpen, win),
+            Command::ConflictKeep | Command::ConflictReload => {
+                if let Some(id) = self.state.tabs.active_id() {
+                    let effects = if cmd == Command::ConflictKeep {
+                        self.state.external.keep(&self.state.tabs, id)
+                    } else {
+                        self.state.external.reload_from_bar(&self.state.tabs, id)
+                    };
+                    self.apply_external(win, effects);
+                }
+            }
             Command::FileSave => {
                 if let Some(id) = active {
                     self.flow_in(FlowIn::CmdSave(id, AfterSave::Nothing), win);
@@ -531,7 +733,7 @@ impl AppHandler {
             Command::TreeCopyPath if cmd.is_enabled(&self.ctx()) => {
                 if let Some(path) = tree_ops::selected_path(self) {
                     let display = tree_ops::display_path(&path);
-                    if win.clipboard().set_text(&display).is_ok() {
+                    if self.clip_set(win, &display) {
                         self.state.clipboard_path_len = Some(display.chars().count());
                     }
                 }
@@ -558,10 +760,23 @@ impl AppHandler {
 
     /// ワーカーを止めてからウィンドウを閉じる（未保存の確認は単位 #14：この単位は出さない）。
     fn close(&mut self, win: &dyn Window) {
+        self.state.watch.shutdown();
+        // 退避の後始末を `shutdown` の前に Io へ（FIFO なので先に処理される：R-10、A-005）。
+        // ワーカーが無く未保存も無ければ何もしない。
+        let st = &mut self.state;
+        let (workers, now_ms) = (st.workers.is_some(), st.now_ms());
+        let jobs = st.recovery.before_close(&st.tabs, workers, now_ms);
+        for job in jobs {
+            self.submit(win, job);
+        }
         if let Some(w) = self.state.workers.as_mut() {
             w.shutdown();
         }
         win.close();
+        // ログのスレッドがあるときだけ、書き終えるのを待つ（data-model §3.3）
+        if self.state.errlog.stats().thread {
+            self.state.errlog.flush(Duration::from_millis(200));
+        }
     }
 
     // ---- タブの切り替え（単位 #4） -----------------------------------------------------------
@@ -674,6 +889,12 @@ impl AppHandler {
             return;
         };
         drop(closed); // 内容を解放する（R-13）
+        // 閉じたタブの退避内容を消す（RF09、R-10）
+        let out = self.state.recovery.on_tab_closed(id);
+        self.apply_recovery(out, win);
+        self.state.perf_hashes.get_mut().remove(&id);
+        self.state.external.close_tab(id);
+        self.sync_watches(win);
         // 閉じたタブの行の整形結果もキャッシュから捨てる（R-13 の代替案を採用：A-019）
         win.shaper()
             .forget_owner(ulide_platform::ui::layout_owner::text_owner(id.0));
@@ -754,6 +975,12 @@ impl AppHandler {
                     .map(|t| plan_save(t, target, check_external));
                 match decision {
                     Some(SaveDecision::Ready(job)) => self.submit(win, Job::Save { req, job }),
+                    Some(SaveDecision::NeedConfirmExternal) => {
+                        return self
+                            .state
+                            .flow
+                            .step(&self.state.tabs, FlowIn::SaveNeedsExternalConfirmation(req));
+                    }
                     // 想定外（保存先を選ばせる）・タブが無い：`SaveNeedsPath` を状態機械へ戻す
                     Some(SaveDecision::NeedPath) | None => {
                         return self
@@ -772,6 +999,7 @@ impl AppHandler {
             Effect::OpenLoadedTab(loaded, path) => {
                 self.save_active_view();
                 self.state.tabs.open_loaded(path, *loaded);
+                self.sync_watches(win);
                 self.after_active_changed(win);
             }
             Effect::ActivateTab(id) => self.switch_to(win, |t| t.activate(id)),
@@ -788,6 +1016,7 @@ impl AppHandler {
                     if let Some(path) = created {
                         // 別名保存・削除後の保存でできたファイルをツリーと名前一覧へ（単位 #9、FR-018）。
                         workspace_flow::note_created(self, win, &path);
+                        self.sync_watches(win);
                     }
                     // ● の消去・名前の変更（名前を付けて保存）。保存したタブがアクティブでなくても
                     // タブバーは更新する（タイトル・ステータスはアクティブのものだけ）
@@ -796,6 +1025,10 @@ impl AppHandler {
                     if hl_changed && self.state.tabs.active_id() == Some(tab) {
                         self.state.view.set_highlighter_changed(win);
                     }
+                    // 保存した内容と同じになったので、退避内容を消す（RF08、R-10）
+                    let st = &mut self.state;
+                    let out = st.recovery.on_saved(tab, &st.tabs);
+                    self.apply_recovery(out, win);
                 }
             }
             Effect::SaveFinished { tab, outcome } => self.on_save_finished(tab, outcome, win),
@@ -835,6 +1068,7 @@ impl AppHandler {
 
     /// E-101〜E-104・E-901 を要求する。同じ ID・同じ名前のエラーが要求中・表示中なら出さない（S-49）。
     fn show_error(&mut self, win: &dyn Window, op: FileOp, err: &CoreError, name: &str) {
+        self.state.log_file_error(op, err);
         let id = messages::error_id(op, err);
         if self
             .state
@@ -1081,6 +1315,9 @@ impl WindowHandler for AppHandler {
         // 最初の描画が終わってから測定用のフォルダ・ファイルを開く（M-54）
         workspace_flow::fire_perf_workspace(self, win);
         self.fire_perf_open(win);
+        // 退避の跡の確認も最初の描画の後に 1 回だけ（`stat` 1 回。あれば走査をワーカーへ：R-04）
+        let out = self.state.recovery.after_first_paint();
+        self.apply_recovery(out, win);
     }
 
     fn resized(&mut self, win: &dyn Window, size: SizeDip) {
@@ -1118,6 +1355,15 @@ impl WindowHandler for AppHandler {
             return true;
         }
         let ctx = self.ctx();
+        let mut ctx = ctx;
+        if self
+            .state
+            .find
+            .as_ref()
+            .is_some_and(|bar| bar.focus.is_some())
+        {
+            ctx.conflict_busy = true;
+        }
         let res = self.state.shell.on_key_down(&e, &ctx);
         let mut handled = self.apply_input(res, win);
         if !handled
@@ -1315,6 +1561,14 @@ impl WindowHandler for AppHandler {
             self.sync_ime(win);
             return;
         }
+        // 退避の期限（最後の編集から 5 秒：単位 #11）
+        if id == TIMER_SNAPSHOT {
+            let st = &mut self.state;
+            let (now, now_ms) = (st.recovery.now(), st.now_ms());
+            let out = st.recovery.on_timer(win, &st.tabs, now, now_ms);
+            self.apply_recovery(out, win);
+            return;
+        }
         // I-006 の 5 秒（`NOTICE_TIMER`）はシェルへ、それ以外（自動スクロール）はエディタへ
         if id == NOTICE_TIMER {
             self.state.shell.on_timer(win, id);
@@ -1427,7 +1681,7 @@ impl WindowHandler for AppHandler {
         };
         // 内容そのものは返さない（原則 V）。`dpi` は呼び出し側が埋める
         Some(EditorProbe {
-            hash: ed.buffer.content_hash(),
+            hash: self.probe_tab_hash(tab),
             len: ed.buffer.len(),
             lines: ed.buffer.line_count(),
             line: l + 1,
@@ -1454,6 +1708,14 @@ impl WindowHandler for AppHandler {
                 pending: v.syntax_pending().is_some(),
             },
         })
+    }
+
+    fn probe_recovery(&self) -> Option<ulide_platform::ui::RecoveryProbe> {
+        Some(self.state.recovery.probe(&self.state.tabs))
+    }
+
+    fn probe_errlog(&self) -> Option<ulide_platform::ui::ErrlogProbe> {
+        Some(self.state.errlog.stats())
     }
 
     fn probe_doc(&self) -> Option<DocProbe> {
@@ -1501,6 +1763,42 @@ impl WindowHandler for AppHandler {
         self.state.quick_open.as_ref().map(QuickOpen::probe)
     }
 
+    fn probe_watch(&self) -> Option<ulide_platform::ui::WatchProbe> {
+        let watch = &self.state.watch;
+        Some(ulide_platform::ui::WatchProbe {
+            thread: watch
+                .watch
+                .as_ref()
+                .is_some_and(|watch| watch.thread_running()),
+            targets: (watch.set.folders.len() + usize::from(watch.set.root.is_some())) as u32,
+            root_ok: watch.set.root.is_some(),
+            batches: watch.batches,
+            overflows: watch.overflows,
+            stat_jobs: watch.stat_jobs,
+            reloads: watch.reloads,
+            dir_reloads: watch.dir_reloads,
+        })
+    }
+
+    fn probe_conflict_bar(&self) -> Option<ulide_platform::ui::ConflictBarProbe> {
+        use ulide_platform::ui::ConflictBarProbe;
+        Some(
+            self.state
+                .shell
+                .conflict_bar()
+                .map_or_else(ConflictBarProbe::default, |bar| ConflictBarProbe {
+                    visible: true,
+                    busy: bar.busy,
+                    keep: bar.keep,
+                    reload: bar.reload,
+                }),
+        )
+    }
+
+    fn perf_force_overflow(&mut self) {
+        self.state.watch.force_overflow = true;
+    }
+
     fn probe_tabs(&self) -> Option<TabsProbe> {
         let st = &self.state;
         let bar = st.shell.tabbar_probe();
@@ -1512,6 +1810,9 @@ impl WindowHandler for AppHandler {
             .filter_map(|(t, name)| {
                 let rect = bar.tabs.iter().find(|(id, _)| *id == t.id.0)?.1;
                 Some(TabProbeItem {
+                    conflict: t.conflict,
+                    confirm_next: t.confirm_on_next_save,
+                    hash: Some(self.probe_tab_hash(t)),
                     id: t.id.0,
                     name,
                     dirty: t.is_dirty(),
@@ -1559,6 +1860,27 @@ impl WindowHandler for AppHandler {
         self.close(win);
     }
 
+    /// `WM_QUERYENDSESSION`（S-29、M-021）：ダイアログなしで、まだ退避していない未保存のタブを UI スレッドで
+    /// 同期に書く（ドキュメント済みの I/O の例外）。戻れば win32 が `TRUE` を返す。
+    fn session_ending(&mut self, win: &dyn Window) {
+        let st = &mut self.state;
+        let now = st.recovery.now();
+        let out = st.recovery.session_ending(&st.tabs, now, win, &*st.clock);
+        self.apply_recovery(out, win);
+    }
+
+    /// 測定時だけ（win32 が `ULIDE_PERF_READY` で絞る）：1＝UI スレッドでパニック、2＝ワーカーでパニック。
+    fn perf_fault(&mut self, win: &dyn Window, kind: u32) {
+        match kind {
+            1 => panic!("perf fault (expected in test)"),
+            2 => {
+                let job = self.state.recovery.perf_panic_job();
+                self.submit(win, job);
+            }
+            _ => {}
+        }
+    }
+
     fn dialog_done(&mut self, win: &dyn Window, tag: u32, result: DialogResult) {
         if let Some(i) = self.state.dialogs.iter().position(|p| p.tag == tag) {
             self.state.dialogs.remove(i);
@@ -1567,6 +1889,14 @@ impl WindowHandler for AppHandler {
         if tree_ops::dialog_done(self, win, tag, &result)
             || workspace_flow::dialog_done(self, win, tag, &result)
         {
+            self.sync_ime(win);
+            return;
+        }
+        // 復元確認（C-003）は `RecoveryFlow` の流れ
+        if tag == RECOVERY_TAG {
+            let st = &mut self.state;
+            let out = st.recovery.dialog_done(&result, &st.tabs, &*st.clock);
+            self.apply_recovery(out, win);
             self.sync_ime(win);
             return;
         }
@@ -1642,8 +1972,133 @@ impl WindowHandler for AppHandler {
 }
 
 impl AppHandler {
+    fn apply_external(&mut self, win: &dyn Window, effects: Vec<crate::external_flow::XEffect>) {
+        use crate::external_flow::XEffect;
+        let mut tabs_changed = false;
+        for effect in effects {
+            match effect {
+                XEffect::Job(job) => {
+                    if matches!(job, Job::StatTabs { .. }) {
+                        self.state.watch.stat_jobs += 1;
+                    }
+                    self.submit(win, job);
+                }
+                XEffect::ApplyReload(id, loaded) => {
+                    let active = self.state.tabs.active_id() == Some(id);
+                    if active {
+                        self.save_active_view();
+                    }
+                    if self.state.tabs.reload(id, *loaded).is_some() {
+                        self.state.watch.reloads += 1;
+                        win.mark_perf(PerfMark::FsApply);
+                        win.shaper()
+                            .forget_owner(ulide_platform::ui::layout_owner::text_owner(id.0));
+                        if active {
+                            self.after_active_changed(win);
+                            self.state.view.set_highlighter_changed(win);
+                        } else {
+                            tabs_changed = true;
+                        }
+                    }
+                }
+                XEffect::Conflict(id) => {
+                    self.state.tabs.mark_conflict(id);
+                    tabs_changed = true;
+                }
+                XEffect::Missing(id) => {
+                    self.state.tabs.mark_missing(&[id]);
+                    tabs_changed = true;
+                }
+                XEffect::ClearMissing(id) => {
+                    self.state.tabs.clear_missing(id);
+                    tabs_changed = true;
+                }
+                XEffect::SetBaselineOnly(id, baseline) => {
+                    self.state.tabs.set_baseline_only(id, baseline)
+                }
+                XEffect::KeepMine(id, baseline) => {
+                    self.state.tabs.keep_mine(id, baseline);
+                    tabs_changed = true;
+                }
+                XEffect::Notice(name) => self.state.shell.show_notice_timed(
+                    win,
+                    Notice {
+                        warning: false,
+                        id: messages::NOTICE_I001,
+                        text: messages::i001(&name),
+                    },
+                    NOTICE_MS,
+                ),
+                XEffect::Progress(name, percent) => {
+                    if let Some(rect) = self.state.shell.set_notice(Some(Notice {
+                        warning: false,
+                        id: messages::NOTICE_I002,
+                        text: messages::i002_loading(&name, percent),
+                    })) {
+                        win.invalidate(Some(rect));
+                    }
+                }
+                XEffect::ClearProgress => {
+                    if self.state.shell.notice_id() == Some(messages::NOTICE_I002)
+                        && let Some(rect) = self.state.shell.set_notice(None)
+                    {
+                        win.invalidate(Some(rect));
+                    }
+                }
+                XEffect::Error(name, err) => self.show_error(win, FileOp::Open, &err, &name),
+                // 競合の再読み込みでディスクと同じになった：退避内容を消す（M-014 §4.5）
+                XEffect::DiscardRecovery(tab) => {
+                    let st = &mut self.state;
+                    let out = st.recovery.on_saved(tab, &st.tabs);
+                    self.apply_recovery(out, win);
+                }
+                XEffect::Invalidate => tabs_changed = true,
+            }
+        }
+        if tabs_changed {
+            win.mark_perf(PerfMark::FsApply);
+            self.tabs_changed(win);
+        }
+    }
+
+    /// 復元の流れ（`RecoveryFlow`）が頼む作業を行う。C-003 は他のダイアログと同じ FIFO（`request_dialog`）に並ぶ。
+    fn apply_recovery(&mut self, out: Vec<Out>, win: &dyn Window) {
+        for o in out {
+            match o {
+                Out::Job(job) => self.submit(win, job),
+                Out::Dialog(spec) => {
+                    let req = DialogRequest::Task {
+                        spec,
+                        tag: RECOVERY_TAG,
+                    };
+                    self.request_dialog(win, req, Some("C-003"), None, "");
+                }
+                Out::Notice(n) => {
+                    if let Some(r) = self.state.shell.set_notice(Some(n)) {
+                        win.invalidate(Some(r));
+                    }
+                }
+                Out::Log(r) => self.state.errlog.record(r),
+                Out::TabAdded => {
+                    self.sync_watches(win);
+                    self.after_active_changed(win);
+                }
+                Out::Activate(id) => self.switch_to(win, |t| t.activate(id)),
+                Out::CloseTab(id) => self.close_tab(id, win),
+                // 自分が出した W-10x がまだ表示中のときだけ消す（他の通知に置き換わっていれば何もしない）
+                Out::ClearNotice(id) => {
+                    if self.state.shell.notice_id() == Some(id)
+                        && let Some(r) = self.state.shell.set_notice(None)
+                    {
+                        win.invalidate(Some(r));
+                    }
+                }
+            }
+        }
+    }
+
     /// ワーカーの結果を状態機械へ渡す。
-    fn on_notify(&mut self, n: Notify, win: &dyn Window) {
+    pub(crate) fn on_notify(&mut self, n: Notify, win: &dyn Window) {
         // ワークスペースの列挙・名前一覧・検索（単位 #8）
         let n = match n {
             Notify::DirListed {
@@ -1691,6 +2146,124 @@ impl AppHandler {
                 tree_ops::on_removed_verified(self, win, req, result);
                 return;
             }
+            Notify::FsChanged(event) => {
+                use ulide_platform::watch::WatchEvent;
+                let (id, changes, mut all): (_, &[_], _) = match &event {
+                    WatchEvent::Changed {
+                        id,
+                        changes,
+                        overflow,
+                    } => (*id, changes, *overflow),
+                    WatchEvent::Gone(id) => (*id, &[], true),
+                    WatchEvent::Failed(id, _) => {
+                        if let Some((_, workspace)) = self.state.watch.target_path(*id) {
+                            self.state.watch.retire(*id);
+                            self.watch_warning(win, workspace);
+                        }
+                        return;
+                    }
+                };
+                if let Some((root, workspace)) = self.state.watch.target_path(id) {
+                    if matches!(event, WatchEvent::Changed { .. }) {
+                        all |= std::mem::take(&mut self.state.watch.force_overflow);
+                        self.state.watch.batches += 1;
+                        self.state.watch.overflows += u64::from(all);
+                        if all {
+                            // 監視のあふれ（種類・コード・パスなし：重複は 1 分に 1 回）
+                            self.state.log(
+                                Level::Warn,
+                                "watch",
+                                "watch_overflow",
+                                None,
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                    if matches!(event, WatchEvent::Gone(_)) {
+                        self.state.watch.retire(id);
+                        if workspace {
+                            workspace_flow::watched_root_gone(self, win);
+                        }
+                    }
+                    let ids = crate::watch_flow::affected_tabs(
+                        &self.state.tabs,
+                        &*self.state.paths,
+                        &root,
+                        changes,
+                        all,
+                    );
+                    let effects = self.state.external.fs_tabs(&self.state.tabs, ids);
+                    self.apply_external(win, effects);
+                    if workspace && matches!(event, WatchEvent::Changed { .. }) {
+                        let names =
+                            self.state
+                                .watch
+                                .external_names(&*self.state.paths, &root, changes);
+                        workspace_flow::apply_watch_changes(self, win, &names, all);
+                    }
+                }
+                return;
+            }
+            Notify::TabsStat { req, results } => {
+                let effects = self
+                    .state
+                    .external
+                    .stat_done(&self.state.tabs, req, results);
+                self.apply_external(win, effects);
+                return;
+            }
+            Notify::Progress { req, done, total }
+                if crate::external_flow::ExternalFlow::owns_reload(req) =>
+            {
+                if let Some(effect) =
+                    self.state
+                        .external
+                        .progress(&self.state.tabs, req, done, total)
+                {
+                    self.apply_external(win, vec![effect]);
+                }
+                return;
+            }
+            Notify::Loaded { req, result }
+                if crate::external_flow::ExternalFlow::owns_reload(req) =>
+            {
+                let effects = self.state.external.loaded(&self.state.tabs, req, result);
+                self.apply_external(win, effects);
+                return;
+            }
+            Notify::Classified {
+                req,
+                rev,
+                files,
+                dirs,
+            } => {
+                workspace_flow::on_classified(self, win, req, rev, files, dirs);
+                return;
+            }
+            Notify::Recovery(RecoveryNote::Panicked) => {
+                // 試験用のワーカーのパニック（`WM_APP + 0x54`(2)）：他のジョブのパニックと同じく E-901
+                let err = CoreError::Platform(ulide_platform::PlatformError::new(
+                    ErrorKind::Internal,
+                    0,
+                    None,
+                ));
+                self.show_error(win, FileOp::Save, &err, "");
+                return;
+            }
+            Notify::Recovery(note) => {
+                // 復元のタブはアクティブになるので、先に今のタブの表示位置を書き戻す
+                if matches!(note, RecoveryNote::EntryRead { .. }) {
+                    self.save_active_view();
+                }
+                let st = &mut self.state;
+                let now = st.recovery.now();
+                let out = st
+                    .recovery
+                    .on_note(note, now, &mut st.tabs, win, &*st.clock);
+                self.apply_recovery(out, win);
+                return;
+            }
             n => n,
         };
         if let Notify::Found {
@@ -1719,6 +2292,674 @@ mod tests {
 
     use crate::file_flow::CLOSE_CONFIRM_TAG;
 
+    type FakeWatchSlot = std::rc::Rc<std::cell::RefCell<Option<ulide_platform::fake::FakeWatch>>>;
+
+    fn with_test_watcher(h: AppHandler) -> (AppHandler, FakeWatchSlot) {
+        test_watch_factory(h, false)
+    }
+
+    fn test_watch_factory(h: AppHandler, fail_first: bool) -> (AppHandler, FakeWatchSlot) {
+        let slot: FakeWatchSlot = Default::default();
+        let capture = slot.clone();
+        let handler = h.with_watch_factory(Box::new(move |sink, _| {
+            let watch = ulide_platform::fake::FakeWatch::new(sink);
+            if fail_first {
+                watch.fail_next(ulide_platform::ErrorKind::PermissionDenied);
+            }
+            *capture.borrow_mut() = Some(watch.clone());
+            Box::new(watch)
+        }));
+        (handler, slot)
+    }
+
+    fn open_test_workspace(h: &mut AppHandler, w: &FakeWindow, root: &str) {
+        workspace_flow::open_folder(h, w);
+        h.dialog_done(
+            w,
+            workspace_flow::WS_PICK_TAG,
+            DialogResult::Picked(PathBuf::from(root)),
+        );
+        wait(h, w, |h| {
+            h.state
+                .ws
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| ws.tree.root_path() == Path::new(root) && ws.pending.is_empty())
+        });
+    }
+
+    #[test]
+    fn ax01_startup_does_not_construct_a_watcher() {
+        let (h, w) = setup();
+        let (mut h, slot) = with_test_watcher(h);
+        h.sync_watches(&w);
+        assert!(h.state.watch.watch.is_none());
+        assert!(slot.borrow().is_none());
+    }
+
+    #[test]
+    fn ax02_opening_a_workspace_registers_one_filtered_recursive_watch() {
+        let (h, w, fs) = setup_fs();
+        let (mut h, slot) = with_test_watcher(h);
+        fs.put("C:/ws/main.rs", "");
+        open_test_workspace(&mut h, &w, "C:/ws");
+        let watch = slot.borrow().clone().unwrap();
+        let active = watch.active();
+        assert_eq!(watch.calls().len(), 1);
+        assert_eq!(active.len(), 1);
+        assert!(active[0].2);
+        assert!(!watch.accepts(active[0].0, Path::new(".git/HEAD")));
+        assert!(watch.accepts(active[0].0, Path::new("main.rs")));
+    }
+
+    #[test]
+    fn ax03_external_file_uses_its_parent_and_emits_a_worker_notice() {
+        use ulide_platform::watch::WatchEvent;
+        let (h, w, fs) = setup_fs();
+        let (mut h, slot) = with_test_watcher(h);
+        open_text(&mut h, &w, &fs, "C:/a/x.txt", "body");
+        let watch = slot.borrow().clone().unwrap();
+        let active = watch.active();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].1, Path::new("C:/a"));
+        assert!(!active[0].2);
+        let event = WatchEvent::Gone(active[0].0);
+        watch.emit(event.clone());
+        let Some(Notify::FsChanged(received)) = h.state.workers.as_mut().unwrap().try_recv() else {
+            panic!("expected watcher notification")
+        };
+        assert_eq!(received, event);
+    }
+
+    #[test]
+    fn ax04_last_tab_in_a_folder_releases_the_shared_watch() {
+        let (h, w, fs) = setup_fs();
+        let (mut h, slot) = with_test_watcher(h);
+        open_text(&mut h, &w, &fs, "C:/a/x.txt", "one");
+        let first = h.state.tabs.active_id().unwrap();
+        open_text(&mut h, &w, &fs, "C:/a/y.txt", "two");
+        let second = h.state.tabs.active_id().unwrap();
+        let watch = slot.borrow().clone().unwrap();
+        assert_eq!(watch.calls().len(), 1);
+        let id = watch.active()[0].0;
+        h.close_tab(first, &w);
+        assert!(watch.removed().is_empty());
+        h.close_tab(second, &w);
+        assert_eq!(watch.removed(), [id]);
+        assert!(watch.active().is_empty());
+    }
+
+    #[test]
+    fn ax05_replacing_the_workspace_keeps_tabs_under_the_old_root_watched() {
+        let (h, w, fs) = setup_fs();
+        let (mut h, slot) = with_test_watcher(h);
+        fs.put("C:/new/main.rs", "");
+        open_text(&mut h, &w, &fs, "C:/old/a.rs", "body");
+        open_test_workspace(&mut h, &w, "C:/old");
+        let watch = slot.borrow().clone().unwrap();
+        let old_root = watch.active()[0].0;
+        assert!(watch.active()[0].2);
+        open_test_workspace(&mut h, &w, "C:/new");
+        let active = watch.active();
+        assert!(watch.removed().contains(&old_root));
+        assert!(
+            active
+                .iter()
+                .any(|(_, path, recursive)| path == Path::new("C:/new") && *recursive)
+        );
+        assert!(
+            active
+                .iter()
+                .any(|(_, path, recursive)| path == Path::new("C:/old") && !*recursive)
+        );
+    }
+
+    #[test]
+    fn ax09_ide_save_echo_does_not_reload_the_document() {
+        use ulide_platform::watch::{Change, ChangeKind, WatchEvent};
+        let (h, w, fs) = setup_fs();
+        let (mut h, slot) = with_test_watcher(h);
+        open_text(&mut h, &w, &fs, "C:/a/a.txt", "before");
+        h.char_input(&w, "edit ");
+        h.dispatch(Command::FileSave, &w);
+        wait(&mut h, &w, |h| !h.state.tabs.active().unwrap().is_dirty());
+        let revision = h.state.tabs.active().unwrap().editor.buffer.revision();
+        let watch = slot.borrow().clone().unwrap();
+        let before = fs.stat_threads().len();
+        watch.emit(WatchEvent::Changed {
+            id: watch.active()[0].0,
+            changes: vec![Change {
+                rel: PathBuf::from("a.txt"),
+                kind: ChangeKind::RenamedTo,
+            }],
+            overflow: false,
+        });
+        wait(&mut h, &w, |_| fs.stat_threads().len() > before);
+        h.notified(&w);
+        let tab = h.state.tabs.active().unwrap();
+        assert_eq!(tab.editor.buffer.revision(), revision);
+        assert!(!tab.conflict);
+        assert_ne!(h.state.shell.notice_id(), Some(messages::NOTICE_I001));
+    }
+
+    fn watcher_event(
+        h: &mut AppHandler,
+        w: &FakeWindow,
+        slot: &FakeWatchSlot,
+        names: &[&str],
+        overflow: bool,
+    ) {
+        use ulide_platform::watch::{Change, ChangeKind, WatchEvent};
+        let root = slot
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .active()
+            .into_iter()
+            .find(|(_, _, recursive)| *recursive)
+            .unwrap()
+            .0;
+        let changes = names
+            .iter()
+            .map(|name| Change {
+                rel: PathBuf::from(name),
+                kind: ChangeKind::Added,
+            })
+            .collect();
+        h.on_notify(
+            Notify::FsChanged(WatchEvent::Changed {
+                id: root,
+                changes,
+                overflow,
+            }),
+            w,
+        );
+    }
+
+    fn setup_watched_source() -> (
+        AppHandler,
+        FakeWindow,
+        Arc<FakeFs>,
+        FakeWatchSlot,
+        ulide_core::workspace::NodeId,
+    ) {
+        let (h, w, fs) = setup_fs();
+        let (mut h, slot) = with_test_watcher(h);
+        fs.put("C:/ws/src/a.rs", "body");
+        open_test_workspace(&mut h, &w, "C:/ws");
+        let dir = h
+            .state
+            .ws
+            .workspace
+            .as_ref()
+            .unwrap()
+            .tree
+            .node_by_path(Path::new("C:/ws/src"))
+            .unwrap();
+        workspace_flow::expand(&mut h, &w, dir);
+        wait(&mut h, &w, |h| {
+            h.state.ws.workspace.as_ref().unwrap().pending.is_empty()
+        });
+        (h, w, fs, slot, dir)
+    }
+
+    #[test]
+    fn ax06_change_in_loaded_source_reloads_it_once() {
+        let (mut h, w, fs, slot, dir) = setup_watched_source();
+        let prior = h.state.ws.listings;
+        fs.put("C:/ws/src/b.rs", "");
+        watcher_event(&mut h, &w, &slot, &["src/b.rs"], false);
+        assert_eq!(h.state.ws.listings, prior + 1);
+        assert!(
+            h.state
+                .ws
+                .workspace
+                .as_ref()
+                .unwrap()
+                .pending
+                .values()
+                .any(|node| *node == dir)
+        );
+        wait(&mut h, &w, |h| {
+            h.state.ws.workspace.as_ref().unwrap().pending.is_empty()
+        });
+        assert!(
+            h.state
+                .ws
+                .workspace
+                .as_ref()
+                .unwrap()
+                .tree
+                .node_by_path(Path::new("C:/ws/src/b.rs"))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn ax07_notifications_during_reload_request_only_one_followup() {
+        let (mut h, w, fs, slot, _) = setup_watched_source();
+        let prior = h.state.ws.listings;
+        for name in ["b.rs", "c.rs", "d.rs"] {
+            fs.put(format!("C:/ws/src/{name}"), "");
+            let relative = format!("src/{name}");
+            watcher_event(&mut h, &w, &slot, &[&relative], false);
+        }
+        assert_eq!(h.state.ws.listings, prior + 1);
+        wait(&mut h, &w, |h| {
+            h.state.ws.workspace.as_ref().unwrap().pending.is_empty()
+        });
+        assert_eq!(h.state.ws.listings, prior + 2);
+    }
+
+    #[test]
+    fn ax08_ide_creation_echo_does_not_repeat_directory_listing() {
+        let (mut h, w, fs, slot, dir) = setup_watched_source();
+        let ws = h.state.ws.workspace.as_ref().unwrap();
+        h.state.tree_view.select(dir, &ws.tree);
+        h.state.shell.set_focus(Area::Tree);
+        let prior = h.state.ws.listings;
+        h.dispatch(Command::TreeNewFolder, &w);
+        h.char_input(&w, "local");
+        h.key_down(
+            &w,
+            KeyEvent {
+                vk: 0x0D,
+                ctrl: false,
+                shift: false,
+                alt: false,
+                repeat: false,
+                composing: false,
+            },
+        );
+        wait(&mut h, &w, |h| {
+            fs.file(Path::new("C:/ws/src/local")).is_some()
+                && h.state.tree_op.is_none()
+                && h.state.ws.workspace.as_ref().unwrap().pending.is_empty()
+        });
+        assert_eq!(h.state.ws.listings, prior + 1);
+        watcher_event(&mut h, &w, &slot, &["src/local"], false);
+        assert_eq!(h.state.ws.listings, prior + 1);
+    }
+
+    #[test]
+    fn ax11_overflow_refreshes_loaded_directories_and_discards_closed_index() {
+        let (mut h, w, fs, slot, _) = setup_watched_source();
+        open_file(&mut h, &w, "C:/ws/src/a.rs");
+        workspace_flow::toggle_quick_open(&mut h, &w);
+        wait(&mut h, &w, |h| {
+            h.state
+                .ws
+                .workspace
+                .as_ref()
+                .unwrap()
+                .index
+                .as_ref()
+                .is_some_and(|index| index.state() == ulide_core::workspace::IndexState::Complete)
+        });
+        workspace_flow::close_quick_open(&mut h, &w, true);
+        let prior = h.state.ws.listings;
+        let stats = fs.stat_threads().len();
+        watcher_event(&mut h, &w, &slot, &[], true);
+        assert_eq!(h.state.ws.listings, prior + 2);
+        assert!(h.state.ws.workspace.as_ref().unwrap().index.is_none());
+        wait(&mut h, &w, |_| fs.stat_threads().len() > stats);
+    }
+
+    #[test]
+    fn ax12_overflow_restarts_the_index_while_quick_open_is_visible() {
+        let (mut h, w, fs, slot, _) = setup_watched_source();
+        workspace_flow::toggle_quick_open(&mut h, &w);
+        wait(&mut h, &w, |h| {
+            h.state
+                .ws
+                .workspace
+                .as_ref()
+                .unwrap()
+                .index
+                .as_ref()
+                .is_some_and(|index| index.state() == ulide_core::workspace::IndexState::Complete)
+        });
+        fs.put("C:/ws/b.rs", "");
+        watcher_event(&mut h, &w, &slot, &[], true);
+        assert!(h.state.quick_open.is_some());
+        let current = |h: &AppHandler| {
+            h.state
+                .ws
+                .workspace
+                .as_ref()
+                .unwrap()
+                .index
+                .as_ref()
+                .unwrap()
+                .state()
+        };
+        assert_eq!(current(&h), ulide_core::workspace::IndexState::Building);
+        wait(&mut h, &w, |h| {
+            current(h) == ulide_core::workspace::IndexState::Complete
+        });
+        assert_eq!(
+            h.state
+                .ws
+                .workspace
+                .as_ref()
+                .unwrap()
+                .index
+                .as_ref()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn ax13_lost_workspace_marks_root_and_checks_open_tabs() {
+        use ulide_platform::watch::WatchEvent;
+        let (mut h, w, fs, slot, _) = setup_watched_source();
+        open_file(&mut h, &w, "C:/ws/src/a.rs");
+        let tab = h.state.tabs.active_id().unwrap();
+        let id = slot.borrow().as_ref().unwrap().active()[0].0;
+        assert!(fs.delete_permanent(Path::new("C:/ws")).is_ok());
+        h.on_notify(Notify::FsChanged(WatchEvent::Gone(id)), &w);
+        wait(&mut h, &w, |h| h.state.tabs.get(tab).unwrap().missing);
+        assert!(h.state.ws.workspace.as_ref().unwrap().root_missing);
+        assert!(
+            workspace_flow::probe_tree(&h)
+                .unwrap()
+                .root
+                .unwrap()
+                .contains(messages::ROOT_MISSING)
+        );
+        assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_W201));
+        assert!(slot.borrow().as_ref().unwrap().removed().contains(&id));
+    }
+
+    #[test]
+    fn ax10_deleted_directory_stats_all_descendant_tabs() {
+        use ulide_platform::watch::{Change, ChangeKind, WatchEvent};
+        let (h, w, fs) = setup_fs();
+        let (mut h, slot) = with_test_watcher(h);
+        open_text(&mut h, &w, &fs, "C:/ws/src/a.rs", "one");
+        let a = h.state.tabs.active_id().unwrap();
+        open_text(&mut h, &w, &fs, "C:/ws/src/b.rs", "two");
+        let b = h.state.tabs.active_id().unwrap();
+        open_test_workspace(&mut h, &w, "C:/ws");
+        let watch = slot.borrow().clone().unwrap();
+        let id = watch.active()[0].0;
+        assert!(watch.active()[0].2);
+        assert!(fs.delete_permanent(Path::new("C:/ws/src")).is_ok());
+        watch.emit(WatchEvent::Changed {
+            id,
+            changes: vec![Change {
+                rel: PathBuf::from("src"),
+                kind: ChangeKind::Removed,
+            }],
+            overflow: false,
+        });
+        wait(&mut h, &w, |h| {
+            [a, b]
+                .iter()
+                .all(|id| h.state.tabs.get(*id).unwrap().missing)
+        });
+        assert_eq!(tab_text(&h, a), "one");
+        assert_eq!(tab_text(&h, b), "two");
+    }
+
+    #[test]
+    fn ax14_lost_individual_folder_releases_watch_and_sets_missing() {
+        use ulide_platform::watch::WatchEvent;
+        let (h, w, fs) = setup_fs();
+        let (mut h, slot) = with_test_watcher(h);
+        let tab = open_conflict(&mut h, &w, &fs, &slot);
+        let local = tab_text(&h, tab);
+        let watch = slot.borrow().clone().unwrap();
+        let id = watch.active()[0].0;
+        assert!(fs.delete_permanent(Path::new("C:/a")).is_ok());
+        watch.emit(WatchEvent::Gone(id));
+        wait(&mut h, &w, |h| h.state.tabs.get(tab).unwrap().missing);
+        let tab_state = h.state.tabs.get(tab).unwrap();
+        assert!(!tab_state.conflict);
+        assert_eq!(tab_text(&h, tab), local);
+        assert!(h.state.shell.conflict_bar().is_none());
+        assert_ne!(h.state.shell.notice_id(), Some(messages::NOTICE_W201));
+        assert_eq!(watch.removed(), [id]);
+    }
+
+    #[test]
+    fn ax15_failed_root_watch_warns_but_keeps_workspace_open() {
+        let (h, w, fs) = setup_fs();
+        let (mut h, slot) = test_watch_factory(h, true);
+        fs.put("C:/ws/file.txt", "");
+        open_test_workspace(&mut h, &w, "C:/ws");
+        assert!(h.state.ws.workspace.is_some());
+        assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_W201));
+        let watch = slot.borrow().clone().unwrap();
+        assert!(watch.active().is_empty());
+        h.state.shell.set_notice(None);
+        watch.fail_next(ulide_platform::ErrorKind::PermissionDenied);
+        h.sync_watches(&w);
+        assert_eq!(h.state.shell.notice_id(), None);
+    }
+
+    #[test]
+    fn ax16_failure_on_another_workspace_warns_again() {
+        let (h, w, fs) = setup_fs();
+        let (mut h, slot) = test_watch_factory(h, true);
+        fs.put("C:/ws/file.txt", "");
+        fs.put("C:/other/file.txt", "");
+        open_test_workspace(&mut h, &w, "C:/ws");
+        h.state.shell.set_notice(None);
+        slot.borrow()
+            .as_ref()
+            .unwrap()
+            .fail_next(ulide_platform::ErrorKind::PermissionDenied);
+        open_test_workspace(&mut h, &w, "C:/other");
+        assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_W201));
+    }
+
+    #[test]
+    fn ax17_outside_watch_warns_only_once_per_run() {
+        let (h, w, fs) = setup_fs();
+        let (mut h, slot) = test_watch_factory(h, true);
+        open_text(&mut h, &w, &fs, "C:/a/a.txt", "body");
+        assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_W201));
+        h.state.shell.set_notice(None);
+        slot.borrow()
+            .as_ref()
+            .unwrap()
+            .fail_next(ulide_platform::ErrorKind::PermissionDenied);
+        open_text(&mut h, &w, &fs, "C:/b/b.txt", "body");
+        assert_eq!(h.state.shell.notice_id(), None);
+    }
+
+    #[test]
+    fn watch_failure_notification_releases_watch_and_preserves_tab() {
+        use ulide_platform::{ErrorKind, PlatformError, watch::WatchEvent};
+        let (h, w, fs) = setup_fs();
+        let (mut h, slot) = with_test_watcher(h);
+        open_text(&mut h, &w, &fs, "C:/a/a.txt", "body");
+        let watch = slot.borrow().clone().unwrap();
+        let id = watch.active()[0].0;
+        h.on_notify(
+            Notify::FsChanged(WatchEvent::Failed(
+                id,
+                PlatformError::new(ErrorKind::Io, 1, None),
+            )),
+            &w,
+        );
+        assert!(watch.active().is_empty());
+        assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_W201));
+        assert!(!h.state.tabs.active().unwrap().missing);
+    }
+
+    #[test]
+    fn ax23_idle_watch_has_no_timers_or_redraws_and_closes_cleanly() {
+        let (mut h, w, _, slot, _) = setup_watched_source();
+        let watch = slot.borrow().clone().unwrap();
+        w.timer_log.borrow_mut().clear();
+        w.invalidations.borrow_mut().clear();
+        let before = h.probe_watch().unwrap().batches;
+        std::thread::sleep(Duration::from_secs(5));
+        h.notified(&w);
+        assert_eq!(h.probe_watch().unwrap().batches, before);
+        assert!(w.timer_log.borrow().is_empty());
+        assert!(w.invalidations.borrow().is_empty());
+        h.close_requested(&w);
+        assert!(watch.active().is_empty());
+        assert!(!h.probe_watch().unwrap().thread);
+    }
+
+    #[test]
+    fn ax22_many_changes_submit_stat_off_the_ui_thread() {
+        use ulide_platform::watch::{Change, ChangeKind, WatchEvent};
+        let (h, w, fs) = setup_fs();
+        let (mut h, slot) = with_test_watcher(h);
+        for n in 0..50 {
+            let path = format!("C:/watch/file-{n}.txt");
+            fs.put(path.clone(), "text");
+            h.state.tabs.open_loaded(
+                PathBuf::from(&path),
+                ulide_core::fileio::Loaded {
+                    buffer: ulide_core::buffer::Buffer::from_text("text", Eol::Lf),
+                    baseline: ulide_platform::fs::Baseline::default(),
+                    final_path: PathBuf::from(path),
+                    read_only: false,
+                },
+            );
+        }
+        h.sync_watches(&w);
+        let watch = slot.borrow().clone().unwrap();
+        let changes = (0..2_000)
+            .map(|n| Change {
+                rel: PathBuf::from(format!("file-{n}.txt")),
+                kind: ChangeKind::Modified,
+            })
+            .collect();
+        let start = Instant::now();
+        h.on_notify(
+            Notify::FsChanged(WatchEvent::Changed {
+                id: watch.active()[0].0,
+                changes,
+                overflow: false,
+            }),
+            &w,
+        );
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed <= Duration::from_millis(8),
+            "UI work took {elapsed:?}"
+        );
+        wait(&mut h, &w, |_| fs.stat_threads().len() >= 50);
+        assert!(
+            fs.stat_threads()
+                .iter()
+                .all(|thread| *thread != std::thread::current().id())
+        );
+    }
+
+    #[test]
+    fn ax21_closing_the_window_shuts_down_the_watcher() {
+        let (h, w, fs) = setup_fs();
+        let (mut h, slot) = with_test_watcher(h);
+        open_text(&mut h, &w, &fs, "C:/a/x.txt", "body");
+        let watch = slot.borrow().clone().unwrap();
+        assert!(!watch.active().is_empty());
+        h.close_requested(&w);
+        assert!(watch.active().is_empty());
+        assert!(h.state.watch.watch.is_none());
+    }
+
+    fn open_conflict(
+        h: &mut AppHandler,
+        w: &FakeWindow,
+        fs: &FakeFs,
+        slot: &FakeWatchSlot,
+    ) -> TabId {
+        use ulide_platform::watch::{Change, ChangeKind, WatchEvent};
+        open_text(h, w, fs, "C:/a/a.txt", "original");
+        let id = h.state.tabs.active_id().unwrap();
+        h.char_input(w, "local ");
+        fs.put("C:/a/a.txt", "external");
+        let watch = slot.borrow().clone().unwrap();
+        watch.emit(WatchEvent::Changed {
+            id: watch.active()[0].0,
+            changes: vec![Change {
+                rel: PathBuf::from("a.txt"),
+                kind: ChangeKind::Modified,
+            }],
+            overflow: false,
+        });
+        wait(h, w, |h| h.state.tabs.get(id).unwrap().conflict);
+        id
+    }
+
+    #[test]
+    fn ax18_saving_a_conflict_prompts_before_writing_and_can_cancel() {
+        let (h, w, fs) = setup_fs();
+        let (mut h, slot) = with_test_watcher(h);
+        let id = open_conflict(&mut h, &w, &fs, &slot);
+        let local = tab_text(&h, id);
+        h.dispatch(Command::FileSave, &w);
+        assert_eq!(last_dialog_tag(&w), 6);
+        assert!(fs.writes().is_empty());
+        h.dialog_done(&w, 6, DialogResult::Cancelled);
+        assert!(h.state.tabs.get(id).unwrap().conflict);
+        assert_eq!(tab_text(&h, id), local);
+        assert!(fs.writes().is_empty());
+    }
+
+    #[test]
+    fn ax19_keep_then_confirm_overwrite_saves_the_local_edit() {
+        let (h, w, fs) = setup_fs();
+        let (mut h, slot) = with_test_watcher(h);
+        let id = open_conflict(&mut h, &w, &fs, &slot);
+        h.dispatch(Command::ConflictKeep, &w);
+        let tab = h.state.tabs.get(id).unwrap();
+        assert!(!tab.conflict && tab.confirm_on_next_save);
+        let local = tab_text(&h, id);
+        h.dispatch(Command::FileSave, &w);
+        assert_eq!(last_dialog_tag(&w), 6);
+        assert!(fs.writes().is_empty());
+        h.dialog_done(&w, 6, DialogResult::Button(messages::BTN_OVERWRITE));
+        wait(&mut h, &w, |h| !h.state.tabs.get(id).unwrap().is_dirty());
+        let tab = h.state.tabs.get(id).unwrap();
+        assert!(!tab.confirm_on_next_save && tab.ack.is_none());
+        assert_eq!(fs.writes()[0].bytes, local.as_bytes());
+    }
+
+    #[test]
+    fn ax20_canceling_overwrite_aborts_save_and_close() {
+        let (h, w, fs) = setup_fs();
+        let (mut h, slot) = with_test_watcher(h);
+        let id = open_conflict(&mut h, &w, &fs, &slot);
+        h.dispatch(Command::ConflictKeep, &w);
+        h.dispatch(Command::TabClose, &w);
+        assert_eq!(last_dialog_tag(&w), CLOSE_CONFIRM_TAG);
+        h.dialog_done(&w, CLOSE_CONFIRM_TAG, DialogResult::Button(BTN_SAVE_CLOSE));
+        assert_eq!(last_dialog_tag(&w), 6);
+        h.dialog_done(&w, 6, DialogResult::Cancelled);
+        assert!(h.state.tabs.get(id).is_some());
+        assert!(h.state.close_flow.is_none());
+        assert!(fs.writes().is_empty());
+    }
+
+    #[test]
+    fn ax24_bar_and_command_context_follow_the_active_tab() {
+        let (h, w, fs) = setup_fs();
+        let (mut h, slot) = with_test_watcher(h);
+        let conflict = open_conflict(&mut h, &w, &fs, &slot);
+        assert!(h.state.shell.conflict_bar().is_some() && h.ctx().active_conflict);
+        open_text(&mut h, &w, &fs, "C:/a/b.txt", "other");
+        assert!(h.state.shell.conflict_bar().is_none() && !h.ctx().active_conflict);
+        h.dispatch(Command::TabActivate(conflict.0), &w);
+        assert!(h.state.shell.conflict_bar().is_some() && h.ctx().active_conflict);
+        h.dispatch(Command::ConflictReload, &w);
+        wait(&mut h, &w, |h| {
+            !h.state.tabs.get(conflict).unwrap().conflict
+        });
+        assert_eq!(tab_text(&h, conflict), "external");
+        assert!(h.state.shell.conflict_bar().is_none());
+    }
+
     fn setup() -> (AppHandler, FakeWindow) {
         let (h, w, _fs) = setup_fs();
         (h, w)
@@ -1737,6 +2978,25 @@ mod tests {
 
     fn size() -> SizeDip {
         SizeDip { w: 800.0, h: 600.0 }
+    }
+
+    #[test]
+    fn close_without_errors_creates_no_log_thread() {
+        let fs = Arc::new(FakeFs::new());
+        let log = Arc::new(ErrLog::new(fs.clone(), || None));
+        let mut h = AppHandler::new(
+            &LIGHT,
+            fs.clone(),
+            Arc::new(FakePaths::new()),
+            Arc::new(FakeRecycle::new(fs.clone())),
+        )
+        .with_errlog(log.clone())
+        .with_clock(Arc::new(UtcClock));
+        let w = FakeWindow::default();
+        h.close(&w);
+        assert!(!log.stats().thread);
+        assert_eq!(log.stats().records, 0);
+        assert!(h.state.now_ms() > 0);
     }
 
     #[test]
@@ -2228,7 +3488,7 @@ mod tests {
         assert!(!w.captured.get());
         // capture_lost は通常の解放の後でも無害
         h.capture_lost(&w);
-        assert!(w.timers.borrow().is_empty());
+        assert!(w.timers.borrow().iter().all(|t| t.0 == TIMER_SNAPSHOT));
     }
 
     #[test]
@@ -3510,7 +4770,7 @@ c", 1, 1, false,
         h.dispatch(Command::FileNew, &w);
         assert!(!h.state().view.autoscroll_active());
         assert!(!h.state().view.is_dragging());
-        assert!(w.timers.borrow().is_empty());
+        assert!(w.timers.borrow().iter().all(|t| t.0 == TIMER_SNAPSHOT));
     }
 
     #[test]
@@ -4028,8 +5288,8 @@ c", 1, 1, false,
         h.ime(&w, ImeEvent::Commit("日本".to_string()));
         h.ime(&w, ImeEvent::End);
         assert_eq!(text(&h), "日本");
-        assert!(w.timer_log.borrow().is_empty());
-        assert!(w.timers.borrow().is_empty());
+        assert!(w.timer_log.borrow().iter().all(|t| t.0 == TIMER_SNAPSHOT));
+        assert!(w.timers.borrow().iter().all(|t| t.0 == TIMER_SNAPSHOT));
     }
 
     #[test]
@@ -4604,7 +5864,7 @@ c", 1, 1, false,
         let view = h.state().view.rect();
         assert!(w.invalidations.borrow().contains(&Some(view)));
         // 同期：タイマー・ワーカーは使わない
-        assert!(w.timers.borrow().is_empty());
+        assert!(w.timers.borrow().iter().all(|t| t.0 == TIMER_SNAPSHOT));
         assert!(h.state().workers.is_none());
     }
 
@@ -5229,5 +6489,263 @@ c", 1, 1, false,
         let (caret, _) = *w.ime.set_caret_calls.borrow().last().unwrap();
         assert!(!inside(caret), "{caret:?}");
         assert_eq!(h.ime_char_rect(0), h.state().view.ime_char_rect(0));
+    }
+
+    // ---- 単位 #11：エラーログの呼び出し（LG01〜LG10、A-010）と測定用の故障（T035） ----
+
+    /// ログ付きのハンドラー。ログは `FakeFs` に追記する（本物の `%LOCALAPPDATA%` には触れない）。
+    fn logged() -> (AppHandler, FakeWindow, Arc<FakeFs>, Arc<ErrLog>) {
+        let fs = Arc::new(FakeFs::new());
+        fs.put_dir("C:/d");
+        let log = Arc::new(ErrLog::new(fs.clone(), || {
+            Some(PathBuf::from("C:/d/UltraLightIDE/logs"))
+        }));
+        let mut h = AppHandler::new(
+            &LIGHT,
+            fs.clone(),
+            Arc::new(FakePaths::with_data_dir("C:/d/UltraLightIDE")),
+            Arc::new(FakeRecycle::new(fs.clone())),
+        )
+        .with_errlog(log.clone())
+        .with_clock(Arc::new(UtcClock));
+        let w = FakeWindow::default();
+        h.resized(&w, size());
+        (h, w, fs, log)
+    }
+
+    /// ログの全文（書き終えるまで待つ）。
+    fn log_text(fs: &FakeFs, log: &ErrLog) -> String {
+        log.flush(Duration::from_millis(500));
+        fs.appended().join("")
+    }
+
+    /// 記録が `n` 件になるまで待つ。
+    fn wait_records(h: &mut AppHandler, w: &FakeWindow, log: &ErrLog, n: u64) {
+        wait(h, w, |_| log.stats().records >= n);
+    }
+
+    /// Ctrl+O → 選択（結果は待たない）。
+    fn pick_open(h: &mut AppHandler, w: &FakeWindow, path: &str) {
+        assert!(h.key_down(w, key(0x4F, true, false)));
+        let tag = last_dialog_tag(w);
+        h.dialog_done(w, tag, DialogResult::Picked(PathBuf::from(path)));
+    }
+
+    fn error_dialogs(w: &FakeWindow) -> usize {
+        let tag = DialogTag::Error.to_u32();
+        w.dialogs.borrow().iter().filter(|d| d.tag() == tag).count()
+    }
+
+    /// LG01：保存の失敗 → `ERROR [fileio] save_failed kind=… code=0x… path="…"` が 1 行。内容は書かない（LG07）。
+    #[test]
+    fn lg01_save_failure_is_logged_with_kind_code_and_path() {
+        let (mut h, w, fs, log) = logged();
+        fs.put("C:/w/a.rs", "a");
+        open_file(&mut h, &w, "C:/w/a.rs");
+        h.char_input(&w, "SECRET-TEXT");
+        fs.inject_write_error("C:/w/a.rs", Some(ErrorKind::PermissionDenied));
+        h.dispatch(Command::FileSave, &w);
+        wait_records(&mut h, &w, &log, 1);
+        let text = log_text(&fs, &log);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "{text}");
+        assert!(
+            lines[0].contains(
+                r#" ERROR [fileio] save_failed kind=PermissionDenied code=0x00000005 path="C:/w/a.rs""#
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("SECRET"), "内容は書かない: {text}");
+        assert!(h.state().tabs.active().unwrap().is_dirty(), "未保存のまま");
+    }
+
+    /// LG02：読み込みの失敗 `Locked`（`PermissionDenied`・`Io` も同じ）→ `WARN [fileio] load_failed`。
+    #[test]
+    fn lg02_load_failure_is_logged_as_warn() {
+        let (mut h, w, fs, log) = logged();
+        fs.put("C:/w/b.rs", "b");
+        fs.inject_read_error("C:/w/b.rs", Some(ErrorKind::Locked));
+        pick_open(&mut h, &w, "C:/w/b.rs");
+        wait_records(&mut h, &w, &log, 1);
+        let text = log_text(&fs, &log);
+        assert!(
+            text.contains(
+                r#" WARN [fileio] load_failed kind=Locked code=0x00000020 path="C:/w/b.rs""#
+            ),
+            "{text}"
+        );
+        assert_eq!(text.lines().count(), 1, "{text}");
+        for (i, kind) in [ErrorKind::PermissionDenied, ErrorKind::Io]
+            .into_iter()
+            .enumerate()
+        {
+            let p = format!("C:/w/c{i}.rs");
+            fs.put(p.as_str(), "c");
+            fs.inject_read_error(p.as_str(), Some(kind));
+            pick_open(&mut h, &w, &p);
+            wait_records(&mut h, &w, &log, 2 + i as u64);
+        }
+        let text = log_text(&fs, &log);
+        assert!(
+            text.contains("WARN [fileio] load_failed kind=PermissionDenied"),
+            "{text}"
+        );
+        assert!(text.contains("WARN [fileio] load_failed kind=Io"), "{text}");
+    }
+
+    /// LG03：`InvalidEncoding`・`TooLarge`・`NotFound` の読み込みの失敗は記録しない（03 §10.1）。
+    #[test]
+    fn lg03_expected_load_failures_are_not_logged() {
+        let (mut h, w, fs, log) = logged();
+        fs.put("C:/w/bin.dat", vec![0xFF, 0xFE, 0xFD]); // UTF-8 でない
+        fs.put("C:/w/big.txt", "x");
+        fs.inject_read_error("C:/w/big.txt", Some(ErrorKind::TooLarge));
+        for (i, path) in ["C:/w/bin.dat", "C:/w/big.txt", "C:/w/none.txt"]
+            .into_iter()
+            .enumerate()
+        {
+            pick_open(&mut h, &w, path);
+            wait(&mut h, &w, |_| error_dialogs(&w) == i + 1);
+        }
+        assert_eq!(log.stats().records, 0);
+        assert!(!log.stats().thread, "スレッドも作らない");
+        assert!(fs.appended().is_empty());
+    }
+
+    /// LG05：同じ保存の失敗を 30 秒以内に 2 回 → 1 行（重複抑止）。
+    #[test]
+    fn lg05_the_same_save_failure_twice_is_logged_once() {
+        let (mut h, w, fs, log) = logged();
+        fs.put("C:/w/a.rs", "a");
+        open_file(&mut h, &w, "C:/w/a.rs");
+        h.char_input(&w, "x");
+        fs.inject_write_error("C:/w/a.rs", Some(ErrorKind::PermissionDenied));
+        h.dispatch(Command::FileSave, &w);
+        wait_records(&mut h, &w, &log, 1);
+        h.dispatch(Command::FileSave, &w);
+        wait_records(&mut h, &w, &log, 2);
+        let text = log_text(&fs, &log);
+        assert_eq!(
+            text.lines().filter(|l| l.contains("save_failed")).count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(log.stats().suppressed, 1);
+    }
+
+    /// LG07：秘密の文字列を含むタブで LG01・LG04（退避の失敗）→ `appended` のどこにも秘密が無い。
+    /// （LG06 のワーカーのパニックは `tests/panic_hook.rs`。）
+    #[test]
+    fn lg07_no_secret_text_reaches_the_log() {
+        let (mut h, w, fs, log) = logged();
+        fs.put("C:/w/a.rs", "a");
+        open_file(&mut h, &w, "C:/w/a.rs");
+        h.char_input(&w, "TOP-SECRET-xyz");
+        // LG04：退避の失敗
+        fs.fail_next(
+            ulide_platform::fake::FailOp::WriteParts,
+            ErrorKind::DiskFull,
+        );
+        h.state.recovery.skew += Duration::from_secs(5);
+        h.timer(&w, TIMER_SNAPSHOT);
+        wait_records(&mut h, &w, &log, 1);
+        // LG01：保存の失敗
+        fs.inject_write_error("C:/w/a.rs", Some(ErrorKind::PermissionDenied));
+        h.dispatch(Command::FileSave, &w);
+        wait_records(&mut h, &w, &log, 2);
+        let text = log_text(&fs, &log);
+        assert!(
+            text.contains("snapshot_failed") && text.contains("save_failed"),
+            "{text}"
+        );
+        assert!(!text.contains("SECRET") && !text.contains("xyz"), "{text}");
+        assert!(
+            text.lines()
+                .find(|l| l.contains("snapshot_failed"))
+                .is_some_and(|l| l.contains(r#"path="C:/w/a.rs""#) && !l.contains(".bin")),
+            "退避の失敗のパスはタブのパス: {text}"
+        );
+    }
+
+    /// LG08：クリップボードの確保の失敗（`Internal`）→ `WARN [clipboard] alloc_failed kind=Internal`。
+    /// `Locked`（他のアプリが開いている）は記録しない。
+    #[test]
+    fn lg08_clipboard_alloc_failure_is_logged() {
+        let (mut h, w, fs, log) = logged();
+        with_text(&mut h, &w, "abcd", (1, 3));
+        w.clipboard.set_err.set(Some(ErrorKind::Locked));
+        h.dispatch(Command::EditCopy, &w);
+        assert_eq!(log.stats().records, 0);
+        w.clipboard.set_err.set(Some(ErrorKind::Internal));
+        h.dispatch(Command::EditCopy, &w);
+        let logs = log_text(&fs, &log);
+        assert!(
+            logs.contains(" WARN [clipboard] alloc_failed kind=Internal"),
+            "{logs}"
+        );
+        assert!(!logs.contains("bc"), "コピーした内容は書かない: {logs}");
+        // 切り取りは失敗したので内容は変わらない
+        h.dispatch(Command::EditCut, &w);
+        assert_eq!(text(&h), "abcd");
+    }
+
+    /// LG09：エラー無しで終了 → ログのスレッド 0、`appended` 0。
+    #[test]
+    fn lg09_clean_exit_creates_no_log_thread_and_writes_nothing() {
+        let (mut h, w, fs, log) = logged();
+        h.char_input(&w, "hello");
+        h.close_requested(&w);
+        assert!(!log.stats().thread);
+        assert_eq!(log.stats().records, 0);
+        assert!(fs.appended().is_empty());
+    }
+
+    /// LG10：正常終了でログのスレッドがあるとき、書き終えるのを待ってから戻る（`flush`）。
+    #[test]
+    fn lg10_close_flushes_the_log_thread() {
+        let (mut h, w, fs, log) = logged();
+        with_text(&mut h, &w, "abcd", (1, 3));
+        w.clipboard.set_err.set(Some(ErrorKind::Internal));
+        h.dispatch(Command::EditCopy, &w);
+        assert!(log.stats().thread);
+        h.close_requested(&w);
+        // `close` が待つので、ここでは待たずに追記されている
+        assert!(
+            fs.appended().join("").contains("alloc_failed"),
+            "{:?}",
+            fs.appended()
+        );
+    }
+
+    /// 監視のあふれ（単位 #10）は `WARN [watch] watch_overflow` で記録する（種類・コード・パスなし）。
+    #[test]
+    fn watch_overflow_is_logged() {
+        let (mut h, w, _fs, slot, _) = setup_watched_source();
+        let log = Arc::new(ErrLog::new(Arc::new(FakeFs::new()), || None));
+        h.state.errlog = log.clone();
+        watcher_event(&mut h, &w, &slot, &[], true);
+        assert_eq!(log.stats().records, 1);
+    }
+
+    /// T035：`perf_fault(2)` → ワーカーでパニック（`Lane::Io`）しても IDE は続き、次のジョブも動く。
+    #[test]
+    fn perf_fault_2_panics_the_io_worker_and_the_app_continues() {
+        let (mut h, w, fs, _log) = logged();
+        assert!(h.state().workers.is_none());
+        h.perf_fault(&w, 2);
+        assert!(h.state().workers.as_ref().unwrap().is_started(Lane::Io));
+        fs.put("C:/w/a.rs", "a");
+        open_file(&mut h, &w, "C:/w/a.rs");
+        assert_eq!(h.state().tabs.len(), 1);
+    }
+
+    /// T035：`perf_fault(1)` → その場で `panic!`。未知の番号は何もしない。
+    #[test]
+    #[should_panic(expected = "perf fault")]
+    fn perf_fault_1_panics_on_the_ui_thread() {
+        let (mut h, w) = setup();
+        h.perf_fault(&w, 0);
+        h.perf_fault(&w, 3);
+        h.perf_fault(&w, 1);
     }
 }

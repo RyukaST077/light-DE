@@ -15,6 +15,8 @@ IF-002 のファイル変更通知を実装する（`FsWatch` トレイト）。
 
 ## 4. 公開メソッド/関数定義
 ### 4.1 `Win32FsWatch::new(tx, waker, filter)`
+
+製品の初期化は `Win32FsWatch::new(sink, filter)`（`tx`＋`waker` を `WatchSink` のクロージャに一般化：R-03）。親のディレクトリ名の補助監視も同じ完了ポートと監視スレッドに登録する（R-14）。
 | 引数名 | 型 | 必須 | 説明 |
 | -- | -- | -- | -- |
 | tx | `Sender<WatchEvent>` | 〇 | 結果の送り先（M-002 が `Notify::FsChanged` に包む） |
@@ -37,7 +39,8 @@ IF-002 のファイル変更通知を実装する（`FsWatch` トレイト）。
 ### 4.4 監視スレッドの処理
 1. `GetQueuedCompletionStatus(port, timeout)`：まとめ中の通知が無ければ `INFINITE`、あれば「最初の通知から 150 ms」までの残り時間（I-09）。
 2. 監視対象からの完了：
-   - 転送バイト数 > 0：バッファの `FILE_NOTIFY_INFORMATION` を読み、**先に次の `ReadDirectoryChangesW` を発行してから**（IF-002 §3）、`filter` を通った項目をまとめ表（相対パス → 最後の種類）へ入れる。`RENAMED_OLD_NAME`／`NEW_NAME` は組にする。
+   - 転送バイト数 > 0：バッファの `FILE_NOTIFY_INFORMATION` を読み、**先に次の `ReadDirectoryChangesW` を発行してから**（IF-002 §3）、`filter` を通った項目をまとめ表（相対パス → 最後の種類）へ入れる。
+     > 注記（単位 #10、A-026）：次の発行は完了から 50 ms 後（`REARM_DELAY`）。その間の変更は OS のバッファにたまり次の発行で返る。連続する変更の間に監視のスレッドが起きる回数を 50 ms に 1 回までにする（除外対象への 1,000 回の書き込みで CPU 約 14 ms → 約 0.8 ms）。`RENAMED_OLD_NAME`／`NEW_NAME` は組にする。
    - 転送バイト数 = 0、または `ERROR_NOTIFY_ENUM_DIR`(1022)：あふれ。まとめ表を捨て、`Overflow` の印を立てる。
    - `ERROR_ACCESS_DENIED`(5)、`ERROR_NOTIFY_CLEANUP`：監視対象のフォルダが消えた。`Gone(id)` を送って監視を外す。
 3. 150 ms が経ったら、まとめ表を `WatchEvent::Changed { id, changes, overflow }` として `tx` に送り、`waker.wake()`。

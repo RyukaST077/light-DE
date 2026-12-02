@@ -202,9 +202,10 @@ ADR は本書内で管理する（設計書の出力先を `docs/01_Project_Desi
 #### ADR-009: 保存は一時ファイル＋置換による原子的書き込み
 - **ステータス**: Accepted（2026-11-27 ゲート1）
 - **コンテキスト**: 保存の失敗・中断でもディスク上は保存前か保存後の完全な内容（BRL-003、FR-035、AC-044）。この要件は例外承認の対象外（ASM-055）。
-- **検討した選択肢**: 案A 対象と同じフォルダに一時ファイルを書き、`FlushFileBuffers` 後に `ReplaceFileW`（既存ファイル）／`MoveFileExW(MOVEFILE_WRITE_THROUGH)`（新規）で置換／案B 直接上書き＋事前バックアップ／案C トランザクション NTFS（非推奨 API）
-- **決定**: 案A。`ReplaceFileW` は元ファイルの属性・ACL を引き継ぐ。一時ファイルを作れない場合（フォルダに書き込み権限がない等）は直接上書きにフォールバック **しない**（保存失敗として EX-011 を表示する）。設定ファイル・退避内容の書き込みも同じ方式を使う。
-- **結果（トレードオフ）**: 得るもの＝電源断・強制終了でも破損しない。失うもの＝ハードリンクが切れる、フォルダの作成権限がない場所で保存できない（TBD-005 で詳細設計時に扱いを決める）。
+- **検討した選択肢**: 案A 対象と同じフォルダに一時ファイルを書き、`FlushFileBuffers` 後に単一の名前変更 `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`（既存ファイル）／`MoveFileExW(MOVEFILE_WRITE_THROUGH)`（新規）で置換（当初は既存ファイルに `ReplaceFileW` を使う想定だったが、2026-11-29 の実測で却下）／案B 直接上書き＋事前バックアップ／案C トランザクション NTFS（非推奨 API）
+- **決定**: 案A（既存ファイルの置換は `MoveFileExW` の単一の名前変更。バックアップファイルは作らない）。元ファイルの作成日時・属性（HIDDEN・SYSTEM・ARCHIVE・NOT_CONTENT_INDEXED・OFFLINE）・DACL（保護された DACL または明示的な ACE を持つときだけ）は、IDE が名前変更の直前に最善努力で一時ファイルへ写す（失敗しても保存は成功）。所有者・SACL・代替データストリーム・圧縮／暗号化／スパース属性は引き継がない。一時ファイルを作れない場合（フォルダに書き込み権限がない等）は直接上書きにフォールバック **しない**（保存失敗として EX-011 を表示する）。設定ファイル・退避内容の書き込みも同じ方式を使う。
+- **改訂の理由（2026-11-29、PO 判断）**: `ReplaceFileW` は内部で 2 回の名前変更（元 → バックアップ名、一時 → 元の名前）を行い、その間の強制終了で保存先の名前が無くなった。単位 #3 の `ulide-perf savekill`（Ctrl+S の 0〜20 ms 後に強制終了、基準機 Windows 11 26200・NTFS）の実測で、`ReplaceFileW` はバックアップ名ありで 5/120 回（AC-044 違反）、バックアップ名なしで 2/120 回（元の内容も失う）、単一の名前変更 `MoveFileExW` は 0/120 回。実測で却下し、`MoveFileExW` に改める。
+- **結果（トレードオフ）**: 得るもの＝電源断・強制終了でも破損しない。失うもの＝ハードリンクが切れる、所有者・SACL・代替データストリームなどの一部のメタデータが引き継がれない、フォルダの作成権限がない場所で保存できない（TBD-005 で詳細設計時に扱いを決める）。
 
 #### ADR-010: 外部変更の検知に ReadDirectoryChangesW
 - **ステータス**: Accepted（2026-11-27 ゲート1）
@@ -402,7 +403,7 @@ graph TB
         CORE["core（OS非依存）<br/>buffer / editor / syntax / fileio規則 / workspace規則<br/>settings / recovery / errlog"]
         TERM["term（OS非依存）<br/>VT解釈(vte) / グリッド / スクロールバック"]
         PLAT["platform（trait）<br/>Window / Renderer / Ime / Clipboard / Dialogs<br/>Pty / FsWatch / FsOps / Paths / Process"]
-        WIN["platform-win32<br/>Win32 / DWrite / GDI / IMM32 / ConPTY / Job Object<br/>ReadDirectoryChangesW / ReplaceFileW / IFileOperation"]
+        WIN["platform-win32<br/>Win32 / DWrite / GDI / IMM32 / ConPTY / Job Object<br/>ReadDirectoryChangesW / MoveFileExW / IFileOperation"]
     end
     subgraph "開発用（配布物外）"
         PERF["perf<br/>測定ハーネス"]
@@ -739,3 +740,4 @@ HTTP は使わないため、利用者への提示方法（02 §4.4）で分類�
 | 1.3 | 2026-11-27 | Phase 0 第 3 回の結果を反映。TBD-002 を解決（ASM-082）。ADR-019 に帯状のメモリ DC を追記し、§6.2 のメモリ予算（描画基盤 5 MB、予備 13 MB）と入力経路を改訂 | PO |
 | 1.4 | 2026-11-27 | TBD-003 を解決（基準機は Phase 0 の計測に使った PC、01 DEP-001）。ランナーとの兼用は TBD-007 に移した。リポジトリは非公開に決定（§2.4、§11.1、TBD-007）。2026-11-28 追記：リポジトリを作成し push 済み（ADR-016、§2.4、TBD-007） | PO |
 | 1.5 | 2026-11-28 | Phase 0 第 4 回（日本語 IME）の結果を ADR-004 と §6.2 のメモリ予算（予備）に追記 | PO |
+| 1.6 | 2026-11-29 | ADR-009 を改訂：既存ファイルの置換を `ReplaceFileW` から単一の名前変更 `MoveFileExW` に変更（強制終了で保存先の名前が無くなる実測 5/120 回：単位 #3）。バックアップは作らない。作成日時・属性・DACL は IDE が最善努力で写す（PO 判断 2026-11-29） | PO |

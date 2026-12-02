@@ -76,6 +76,8 @@ IF-002 の `FsChanged` のうちフォルダ構成の変化（BRL-005 C4）を�
 pub struct Workspace {
     root: PathBuf,
     nodes: Vec<Node>,              // 0 がルート。NodeId = 添字
+
+折りたたみを含む読み込み済みのフォルダを対象とし、再列挙はフォルダごとに実行中 1 件・追加 1 件までとする。名前一覧は冪等な差分を適用し、あふれ、2,000 件超、構築中の構成変更では再構築する（A-004・A-009・A-018）。
     exclude: ExcludeRules,
     index: Option<NameIndex>,      // 初回検索時に作成
     revision: u64,                 // 古い列挙結果を捨てるための版（00_Module_Common §1.4）

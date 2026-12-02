@@ -132,10 +132,12 @@ impl Span {
     }
 }
 
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+/// FNV-1a 64 ビットの初期値（`fnv1a_update` の最初の `h`）。
+pub const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
-fn fnv_update(mut h: u64, bytes: &[u8]) -> u64 {
+/// FNV-1a 64 ビットの逐次更新。`FNV_OFFSET` から断片を順に畳み込むと `fnv1a(全体)` に等しい。
+pub fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
         h ^= u64::from(b);
         h = h.wrapping_mul(FNV_PRIME);
@@ -145,7 +147,7 @@ fn fnv_update(mut h: u64, bytes: &[u8]) -> u64 {
 
 /// FNV-1a 64 ビット（測定の `EditorProbe` 用：data-model §9）。
 pub fn fnv1a(bytes: &[u8]) -> u64 {
-    fnv_update(FNV_OFFSET, bytes)
+    fnv1a_update(FNV_OFFSET, bytes)
 }
 
 /// 複数の断片をつなげたときの (CR を伴わない LF, CRLF) の数。断片の先頭の LF の直前は「CR ではない」とみなす。
@@ -255,6 +257,19 @@ impl Buffer {
             std::cmp::Ordering::Less => Eol::CrLf,
             std::cmp::Ordering::Equal => new_file_eol,
         };
+        Buffer {
+            rope: Rope::from_str(&text),
+            bom,
+            new_eol,
+            lf_count: lf,
+            crlf_count: crlf,
+            revision: 0,
+        }
+    }
+
+    /// 復元した内容から作る（単位 #11：A-019）。改行の集計は `text` から数え直し、`new_eol` は呼び出し側の値をそのまま持つ。
+    pub fn from_restored(text: String, bom: bool, new_eol: Eol) -> Buffer {
+        let (lf, crlf) = count_eols(&[text.as_bytes()]);
         Buffer {
             rope: Rope::from_str(&text),
             bom,
@@ -693,7 +708,7 @@ impl Buffer {
         let slice = self.line_text(line);
         let h = slice
             .chunks()
-            .fold(FNV_OFFSET, |h, c| fnv_update(h, c.as_bytes()));
+            .fold(FNV_OFFSET, |h, c| fnv1a_update(h, c.as_bytes()));
         (slice.len_bytes(), h)
     }
 
@@ -701,7 +716,7 @@ impl Buffer {
     pub fn content_hash(&self) -> u64 {
         self.rope
             .chunks()
-            .fold(FNV_OFFSET, |h, c| fnv_update(h, c.as_bytes()))
+            .fold(FNV_OFFSET, |h, c| fnv1a_update(h, c.as_bytes()))
     }
 
     /// 新しく入れる改行コード（Enter・貼り付けの正規化：BRL-002）。
@@ -720,6 +735,11 @@ impl Buffer {
     /// 編集・Undo・Redo のたびに増える（data-model §1）。
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// 同じタブの本文を入れ替えたとき、描画・検索の古い結果を識別できる版にする。
+    pub(crate) fn advance_from(&mut self, previous: u64) {
+        self.revision = previous.wrapping_add(1);
     }
 
     /// BOM 付きで読み込んだか。
@@ -763,6 +783,39 @@ mod tests {
     fn recount(b: &Buffer) -> EolSummary {
         let (lf, crlf) = count_eols(&[all(b).as_bytes()]);
         EolSummary { lf, crlf }
+    }
+
+    /// 逐次のハッシュは全体のハッシュと一致する
+    #[test]
+    fn fnv1a_update_chunked_equals_whole() {
+        let data = "hello, 世界\r\nline2\n".as_bytes();
+        let whole = fnv1a(data);
+        for cut in 0..=data.len() {
+            let h = fnv1a_update(fnv1a_update(FNV_OFFSET, &data[..cut]), &data[cut..]);
+            assert_eq!(h, whole, "cut={cut}");
+        }
+        assert_eq!(fnv1a_update(FNV_OFFSET, b""), fnv1a(b""));
+        let h = data.chunks(3).fold(FNV_OFFSET, fnv1a_update);
+        assert_eq!(h, whole);
+    }
+
+    /// from_restored：改行は数え直し、new_eol と BOM は引き継ぐ
+    #[test]
+    fn from_restored_counts_and_carries() {
+        let b = Buffer::from_restored("a\r\nb\r\nc\nd".to_owned(), true, Eol::Lf);
+        assert_eq!(b.eol_summary(), EolSummary { lf: 1, crlf: 2 });
+        assert_eq!(
+            b.new_eol(),
+            Eol::Lf,
+            "集計が CRLF 優勢でも new_eol は渡した値"
+        );
+        assert!(b.bom());
+        assert_eq!(all(&b), "a\r\nb\r\nc\nd");
+        assert_eq!(b.revision(), 0);
+        let e = Buffer::from_restored(String::new(), false, Eol::CrLf);
+        assert_eq!(e.eol_summary(), EolSummary { lf: 0, crlf: 0 });
+        assert_eq!(e.new_eol(), Eol::CrLf);
+        assert!(!e.bom());
     }
 
     /// B01：from_loaded の new_eol（BRL-002）

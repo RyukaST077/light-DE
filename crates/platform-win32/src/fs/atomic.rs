@@ -50,7 +50,7 @@ pub(crate) trait AtomicSteps {
 /// `<名前>.tmp-<8 桁>`（同じフォルダ）。
 fn sibling_name(target: &Path, hex: &str) -> PathBuf {
     let mut name = target.file_name().map(OsString::from).unwrap_or_default();
-    name.push(".tmp-");
+    name.push(ulide_platform::fs::ATOMIC_TEMP_INFIX);
     name.push(hex);
     target.with_file_name(name)
 }
@@ -61,14 +61,25 @@ fn discard_temp<S: AtomicSteps + ?Sized>(steps: &mut S, temp: &Path) {
     let _ = steps.delete(temp);
 }
 
-/// 原子的に保存する（IF-009 §3.3・§5）。
-///
-/// どの段階で失敗しても保存先は保存前か保存後の完全な内容のまま（BRL-003）。
-/// 一時ファイルを作れなくても直接上書きにはフォールバックしない。
+/// 原子的に保存する（IF-009 §3.3・§5）。1 部分の `atomic_save_parts`。
 pub(crate) fn atomic_save<S: AtomicSteps + ?Sized>(
     steps: &mut S,
     p: &Path,
     bytes: &[u8],
+    expected: Option<Baseline>,
+) -> Result<SaveOutcome, PlatformError> {
+    atomic_save_parts(steps, p, &[bytes], expected)
+}
+
+/// 部分の列を連結した内容を原子的に保存する（IF-009 §3.3・§5、単位 #11 の R-07）。
+/// 連結はせず、`write_all` を部分ごとに呼ぶ（空の部分も 1 回）。
+///
+/// どの段階で失敗しても保存先は保存前か保存後の完全な内容のまま（BRL-003）。
+/// 一時ファイルを作れなくても直接上書きにはフォールバックしない。
+pub(crate) fn atomic_save_parts<S: AtomicSteps + ?Sized>(
+    steps: &mut S,
+    p: &Path,
+    parts: &[&[u8]],
     expected: Option<Baseline>,
 ) -> Result<SaveOutcome, PlatformError> {
     // 1. 保存先の解決（存在すればリンク先のフォルダで置換する）
@@ -118,8 +129,9 @@ pub(crate) fn atomic_save<S: AtomicSteps + ?Sized>(
     };
 
     // 4. 全量を書いて、フラッシュして、閉じる
-    let written = steps
-        .write_all(bytes)
+    let written = parts
+        .iter()
+        .try_for_each(|part| steps.write_all(part))
         .and_then(|()| steps.flush())
         .and_then(|()| steps.close());
     if let Err(e) = written {
@@ -149,6 +161,62 @@ pub(crate) fn atomic_save<S: AtomicSteps + ?Sized>(
         return Err(PlatformError::new(ErrorKind::Io, 0, Some(target)));
     }
     Ok(SaveOutcome::Saved(after.baseline()))
+}
+
+/// 退避内容・目録の原子的な書き込み（`FsOps::write_atomic_parts`、単位 #11 R-07）。
+///
+/// 利用者のファイルの保存（`atomic_save_parts`）と同じく「一時ファイルに全量 → フラッシュ → 単一の
+/// リネーム（`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`）」で、名前は常に前か後の完全な内容を指す。
+/// 書き先は IDE のデータ領域の中だけなので、保存の前後の手順（リンクの解決・外部の変更の確認・作成日時・
+/// 属性・ACL の複写・保存後の基準値）は行わない（既定の ACL のまま：plan 原則 V。100 KB の退避で
+/// 固定の費用がワーカーの時間の大半を占めていた：RP5）。
+pub(crate) fn atomic_replace_parts<S: AtomicSteps + ?Sized>(
+    steps: &mut S,
+    p: &Path,
+    parts: &mut dyn Iterator<Item = &[u8]>,
+) -> Result<(), PlatformError> {
+    let mut temp = None;
+    let mut last = None;
+    for _ in 0..TEMP_ATTEMPTS {
+        let cand = sibling_name(p, &steps.random8()?);
+        match steps.create_temp(&cand) {
+            Ok(()) => {
+                temp = Some(cand);
+                break;
+            }
+            Err(e) if e.kind == ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    let Some(temp) = temp else {
+        return Err(last.unwrap_or_else(|| {
+            PlatformError::new(
+                ErrorKind::AlreadyExists,
+                ERROR_ALREADY_EXISTS,
+                Some(p.to_path_buf()),
+            )
+        }));
+    };
+    let written = (|| {
+        for part in parts {
+            steps.write_all(part)?;
+        }
+        steps.flush()?;
+        steps.close()
+    })();
+    if let Err(e) = written {
+        discard_temp(steps, &temp);
+        return Err(e);
+    }
+    if let Err(e) = steps.replace(p, &temp) {
+        discard_temp(steps, &temp);
+        return Err(PlatformError::new(
+            e.kind,
+            e.code,
+            e.path.or(Some(p.to_path_buf())),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -376,14 +444,19 @@ mod tests {
                 if !self.dead {
                     // 失敗の前に半分だけ書けていた
                     let name = self.open_temp.clone().unwrap();
-                    self.files.get_mut(&name).unwrap().content = bytes[..bytes.len() / 2].to_vec();
+                    self.files
+                        .get_mut(&name)
+                        .unwrap()
+                        .content
+                        .extend_from_slice(&bytes[..bytes.len() / 2]);
                 }
                 return Err(e);
             }
             let name = self.open_temp.clone().unwrap();
             let mtime = self.tick();
             let f = self.files.get_mut(&name).unwrap();
-            f.content = bytes.to_vec();
+            // `WriteFile` と同じく続けて書く（部分の列：`write_atomic_parts`）
+            f.content.extend_from_slice(bytes);
             f.mtime = mtime;
             self.effect_done();
             Ok(())
@@ -503,6 +576,41 @@ mod tests {
             None => assert!(before.is_none(), "existing target must never be missing"),
         }
         assert!(s.names_with(".bak-").is_empty(), "no backup file");
+    }
+
+    // ---- atomic_replace_parts（単位 #11 の退避）-------------------------------------------
+
+    #[test]
+    fn replace_parts_writes_all_parts_and_skips_the_save_only_steps() {
+        for mut s in [existing(), ScriptedSteps::new()] {
+            let p = s.path("a.txt");
+            atomic_replace_parts(&mut s, &p, &mut [&b"AF"[..], b"T", b"ER"].into_iter()).unwrap();
+            assert_eq!(s.content("a.txt"), Some(&b"AFTER"[..]));
+            assert_eq!(s.names(), vec!["a.txt"], "no temp file left");
+            assert_eq!(s.count(Step::Flush), 1);
+            assert_eq!(s.count(Step::Replace), 1);
+            for skipped in [
+                Step::ResolveFinal,
+                Step::Stat,
+                Step::CopyMetadata,
+                Step::MoveNew,
+            ] {
+                assert_eq!(s.count(skipped), 0, "{skipped:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn replace_parts_failure_keeps_the_old_content_and_removes_the_temp() {
+        for step in [Step::Write, Step::Flush, Step::Replace] {
+            let mut s = existing();
+            s.fail.push((step, 1, 112)); // ERROR_DISK_FULL
+            let p = s.path("a.txt");
+            let e = atomic_replace_parts(&mut s, &p, &mut std::iter::once(AFTER)).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::DiskFull, "{step:?}");
+            assert_eq!(s.content("a.txt"), Some(BEFORE), "{step:?}");
+            assert_eq!(s.names(), vec!["a.txt"], "{step:?}: temp removed");
+        }
     }
 
     // ---- S01〜S17 ---------------------------------------------------------------------

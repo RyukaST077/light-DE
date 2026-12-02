@@ -4,10 +4,12 @@
 use std::fmt;
 use std::path::PathBuf;
 
+pub mod clock;
 #[cfg(feature = "fake")]
 pub mod fake;
 pub mod fs;
 pub mod ui;
+pub mod watch;
 
 /// エラーの種類（TBL-004 §2.1、M-020 §5）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

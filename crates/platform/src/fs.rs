@@ -3,10 +3,23 @@
 //! この単位で使う 3 メソッド（`read_file`・`stat`・`write_atomic`）と、パスの正規化・比較だけを持つ。
 //! 実装は `ulide-platform-win32::fs`（M-028、IF-009）、テストは `fake::FakeFs`。
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::PlatformError;
+
+/// 原子的な保存が作るファイル名の末尾（IF-009 §3.3、R-10）。
+pub const ATOMIC_TEMP_INFIX: &str = ".tmp-";
+
+/// 原子的な保存の一時ファイル名か（IF-002）。元の名前は非 UTF-8 でもよい。
+pub fn is_atomic_temp_name(name: &OsStr) -> bool {
+    let bytes = name.as_encoded_bytes();
+    let tail_len = ATOMIC_TEMP_INFIX.len() + 8;
+    bytes.len() > tail_len
+        && bytes[bytes.len() - tail_len..bytes.len() - 8]
+            .eq_ignore_ascii_case(ATOMIC_TEMP_INFIX.as_bytes())
+        && bytes[bytes.len() - 8..].iter().all(u8::is_ascii_hexdigit)
+}
 
 /// 外部変更の判定に使う基準値（IF-009 §3.3 手順 2）。等しいかだけを比べる。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -123,6 +136,88 @@ pub trait FsOps: Send + Sync {
     fn delete_permanent(&self, p: &Path) -> Result<(), PlatformError> {
         Err(unsupported(p))
     }
+
+    // ---- 単位 #11 の追加（M-020 §5、M-028 §4.5〜4.7、specs/011-recovery-errlog/data-model.md §1.1） ----
+    // 既定の実装は未対応（`Io`、ERROR_NOT_SUPPORTED）で、`write_atomic_parts` だけ `write_atomic` に落とす。
+
+    /// ファイルを 1 つ消す（`DeleteFileW`）。無ければ `NotFound`。
+    fn delete_file(&self, p: &Path) -> Result<(), PlatformError> {
+        Err(unsupported(p))
+    }
+    /// 空のフォルダを消す（`RemoveDirectoryW`）。空でなければ `Io`（ERROR_DIR_NOT_EMPTY）で残す。
+    fn remove_dir(&self, p: &Path) -> Result<(), PlatformError> {
+        Err(unsupported(p))
+    }
+    /// 部分の列を連結した内容を原子的に保存する（`expected` なし。R-07）。`write_atomic_stream` に渡すだけ
+    /// （実装は `write_atomic_stream` の側で行う）。
+    fn write_atomic_parts(&self, p: &Path, parts: &[&[u8]]) -> Result<(), PlatformError> {
+        self.write_atomic_stream(p, &mut parts.iter().copied())
+    }
+    /// `write_atomic_parts` の本体：部分を順に 1 回だけ取り出して書く。退避では rope のチャンクを
+    /// 配列に集めずに渡す（10 MB で約 1 万個。配列の確保がヒープに残り PWS を押し上げていた：RP6）。
+    /// 既定は連結して `write_atomic(p, &all, None)`。
+    fn write_atomic_stream(
+        &self,
+        p: &Path,
+        parts: &mut dyn Iterator<Item = &[u8]>,
+    ) -> Result<(), PlatformError> {
+        let mut all = Vec::new();
+        for s in parts {
+            all.extend_from_slice(s);
+        }
+        self.write_atomic(p, &all, None).map(|_| ())
+    }
+    /// 名前付きミューテックス `mutex` を `wait_ms` まで待って取り、`p` の大きさで `rotate(size)` が真なら
+    /// `rotated` へ名前を変えてから、`line` を 1 回の書き込みで追記する（R-14）。取れなければ `Locked`。
+    fn append_locked(
+        &self,
+        p: &Path,
+        rotate: &dyn Fn(u64) -> bool,
+        rotated: &Path,
+        line: &[u8],
+        mutex: &str,
+        wait_ms: u32,
+    ) -> Result<(), PlatformError> {
+        let _ = (rotate, rotated, line, mutex, wait_ms);
+        Err(unsupported(p))
+    }
+    /// 共有なしで新しく作り、`content` を書いて開いたままにする（`CREATE_NEW`）。既にあれば `AlreadyExists`。
+    /// 返した [`LockHandle`] を drop すると閉じる。
+    fn create_lock(&self, p: &Path, content: &[u8]) -> Result<LockHandle, PlatformError> {
+        let _ = content;
+        Err(unsupported(p))
+    }
+    /// 既にあるロックを共有なしで開いて確保する。無ければ作らずに `Missing`（作るかは呼び出し側が決める）。
+    fn try_claim_lock(&self, p: &Path) -> Result<LockClaim, PlatformError> {
+        Err(unsupported(p))
+    }
+}
+
+/// 開いたままのロックファイル（共有なし）。drop で閉じる（Win32 は `CloseHandle`、フェイクは登録の解除）。
+pub struct LockHandle(#[allow(dead_code)] Box<dyn Send + Sync>); // 持つだけ。drop が閉じる
+
+impl LockHandle {
+    /// `guard` の drop が「ロックを閉じる」ことになる値を包む。
+    pub fn new<T: Send + Sync + 'static>(guard: T) -> Self {
+        Self(Box::new(guard))
+    }
+}
+
+impl std::fmt::Debug for LockHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LockHandle")
+    }
+}
+
+/// `try_claim_lock` の結果。
+#[derive(Debug)]
+pub enum LockClaim {
+    /// 確保した（保持している間、他は `InUse` になる）
+    Claimed(LockHandle),
+    /// 他が開いている（共有違反）
+    InUse,
+    /// ロックのファイルが無い（作っていない）
+    Missing,
 }
 
 /// `FsOps` の追加メソッドの既定の結果（ERROR_NOT_SUPPORTED＝50）。
@@ -150,4 +245,8 @@ pub trait Paths: Send + Sync {
     fn normalize(&self, p: &Path) -> Result<PathBuf, PlatformError>;
     /// 大文字小文字を区別しない比較（`CompareStringOrdinal(…, TRUE)`）。
     fn same_path(&self, a: &Path, b: &Path) -> bool;
+    /// データ領域（`%LOCALAPPDATA%\UltraLightIDE`）。作成はしない（単位 #11：R-05）。既定は `None`。
+    fn data_dir(&self) -> Option<PathBuf> {
+        None
+    }
 }

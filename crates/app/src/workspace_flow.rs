@@ -9,9 +9,11 @@
 //! - 結果は版（`rev`）と依頼番号（`req`）が今のものと合うときだけ反映する（FR-005）。
 //! - パス・検索語・内容はログ・probe・ディスクに出さない（原則 V）。
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ulide_core::workspace::fs_apply::{plan_index, plan_tree};
 use ulide_core::workspace::index::{CANDIDATE_LIMIT, INDEX_CAP, SYNC_QUERY_MAX};
 use ulide_core::workspace::{
     Candidate, DirState, ExcludeRules, IndexCursor, IndexState, NameIndex, NodeId, NodeKind,
@@ -23,6 +25,7 @@ use ulide_platform::ui::{
     DialogRequest, DialogResult, ImeEvent, KeyEvent, MouseEvent, PerfMark, PickKind, PickSpec,
     RectDip, TreeProbe, Window,
 };
+use ulide_platform::watch::Change;
 use ulide_ui::messages::{self, NOTICE_I007};
 use ulide_ui::{
     Area, Command, NOTICE_MS, Notice, QoRefresh, QuickOpen, QuickOpenAction, TreeAction, TreeSel,
@@ -54,12 +57,16 @@ pub struct WorkspaceState {
     opening: Option<(u64, u64, PathBuf)>,
     /// 実行中の名前一覧の区切り（依頼番号）
     index_req: Option<u64>,
+    watch_classify_req: Option<u64>,
+    watch_index_req: Option<u64>,
+    watch_index_dirs: VecDeque<String>,
     /// 最新の `QueryIndex` の依頼番号と、その結果の扱い
     query_req: Option<(u64, QoRefresh)>,
     /// このワークスペースで出した列挙の回数（probe の `listings`）
     pub listings: u64,
     /// 測定用：最初の描画の後に開くフォルダ（`ULIDE_PERF_WORKSPACE`：M-54）
     pub(crate) perf_workspace: Option<PathBuf>,
+    pub(crate) perf_excludes: Vec<String>,
     /// 測定用のワークスペースのルートの列挙を待っているか（`ULIDE_PERF_OPEN` を後に回す：AW22）
     pub(crate) perf_waiting_root: bool,
 }
@@ -202,6 +209,9 @@ fn cancel_all(h: &mut AppHandler) {
         .map(|w| w.pending.keys().copied().collect())
         .unwrap_or_default();
     reqs.extend(h.state.ws.index_req.take());
+    reqs.extend(h.state.ws.watch_index_req.take());
+    h.state.ws.watch_classify_req = None;
+    h.state.ws.watch_index_dirs.clear();
     h.state.ws.query_req = None;
     for r in reqs {
         cancel(h, r);
@@ -213,7 +223,8 @@ fn cancel_all(h: &mut AppHandler) {
 fn replace_workspace(h: &mut AppHandler, win: &dyn Window, req: u64, rev: u64, path: PathBuf) {
     cancel_all(h);
     close_quick_open(h, win, false);
-    let mut w = Workspace::new(path, Arc::new(ExcludeRules::default()), rev);
+    let rules = Arc::new(ExcludeRules::from_list(&h.state.ws.perf_excludes));
+    let mut w = Workspace::new(path, rules, rev);
     w.pending.insert(req, ROOT);
     let st = &mut h.state;
     st.ws.workspace = Some(w);
@@ -231,6 +242,7 @@ fn replace_workspace(h: &mut AppHandler, win: &dyn Window, req: u64, rev: u64, p
         st.tree_view.select(ROOT, &w.tree);
     }
     tree_ops::on_workspace_replaced(h, win);
+    h.sync_watches(win);
     find_flow::after_focus_change(h, win);
     win.invalidate(None);
 }
@@ -273,10 +285,18 @@ pub(crate) fn on_dir_listed(
         w.tree.append_sorted(node, chunk);
     }
     let mut remapped = None;
+    let mut again = false;
+    let mut watched_reload = false;
+    let mut selection = None;
     if last {
+        let selected = st.tree_view.selected();
+        selection = selected.map(|id| (id, w.tree.sibling_after_removal(id).unwrap_or(node)));
         w.pending.remove(&req);
+        watched_reload = w.dir_reload.is_running(node);
+        again = w.dir_reload.finish(node);
         remapped = w.tree.finish_load(node, result.map_err(|e| e.kind));
     }
+    let mut again_node = again.then_some(node);
     match remapped {
         Some(map) => {
             w.pending.retain(|_, id| {
@@ -286,14 +306,29 @@ pub(crate) fn on_dir_listed(
                 *id = mapped;
                 true
             });
+            w.dir_reload.remap(&map);
+            let mapped = |id: NodeId| map.get(id as usize).copied().filter(|&id| id != u32::MAX);
+            again_node = again_node.and_then(mapped);
             st.tree_view.remap(&map, &w.tree);
+            if let Some((old, next)) = selection
+                && mapped(old).is_none()
+                && let Some(new) = mapped(next).or_else(|| mapped(node))
+            {
+                st.tree_view.select(new, &w.tree);
+            }
         }
         None => st.tree_view.rebuild_range(&w.tree, node),
     }
     win.mark_perf(PerfMark::TreeListed);
+    if watched_reload {
+        win.mark_perf(PerfMark::FsApply);
+    }
     invalidate_tree(h, win); // 無効化はツリー領域だけ（R-04）
     if last {
         tree_ops::on_listed(h, win); // 作成先の読み込み待ち・操作の後の選択（単位 #9：A-008、R-04）
+    }
+    if let Some(node) = again_node {
+        request_watch_reload(h, win, node);
     }
     if last && node == ROOT {
         perf_root_done(h, win);
@@ -490,6 +525,7 @@ pub(crate) fn toggle_quick_open(h: &mut AppHandler, win: &dyn Window) {
     }
     if h.state.ws.workspace.is_none() {
         let n = Notice {
+            warning: false,
             id: NOTICE_I007,
             text: messages::I007_NO_WORKSPACE.to_string(),
         };
@@ -574,6 +610,28 @@ pub(crate) fn on_index_chunk(
     cursor: Option<IndexCursor>,
     truncated: bool,
 ) {
+    if h.state.ws.watch_index_req == Some(req) {
+        h.state.ws.watch_index_req = None;
+        let continuation =
+            if let Some(ws) = h.state.ws.workspace.as_mut().filter(|ws| ws.accept(rev)) {
+                if let Some(index) = ws.index.as_mut() {
+                    index.merge_missing(chunk);
+                    if truncated {
+                        index.finish(true);
+                    }
+                    cursor
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        submit_watched_subtree(h, win, continuation);
+        if h.state.quick_open.is_some() {
+            run_query(h, win, QoRefresh::IndexGrew);
+        }
+        return;
+    }
     if h.state.ws.index_req != Some(req) {
         return;
     }
@@ -601,11 +659,199 @@ pub(crate) fn on_index_chunk(
     };
     match next {
         Some((rev, rules, c, cap)) => submit_slice(h, win, rev, rules, c, cap),
-        None => win.mark_perf(PerfMark::IndexDone),
+        None => {
+            if h.state
+                .ws
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| ws.index_stale_after_build)
+            {
+                invalidate_watched_index(h, win);
+            } else {
+                win.mark_perf(PerfMark::IndexDone);
+            }
+        }
     }
     if h.state.quick_open.is_some() {
         run_query(h, win, QoRefresh::IndexGrew);
     }
+}
+
+/// ワークスペース内の外部変更をツリーと名前一覧に反映する（M-011 §4.8）。
+pub(crate) fn apply_watch_changes(
+    h: &mut AppHandler,
+    win: &dyn Window,
+    changes: &[Change],
+    overflow: bool,
+) {
+    let Some(ws) = h.state.ws.workspace.as_ref().filter(|ws| !ws.root_missing) else {
+        return;
+    };
+    let tree = plan_tree(&ws.tree, changes, overflow);
+    let mut index = plan_index(ws.index.as_ref().map(NameIndex::state), changes, overflow);
+    if h.state.ws.watch_classify_req.is_some() || h.state.ws.watch_index_req.is_some() {
+        index.rebuild |= !index.remove.is_empty() || !index.classify.is_empty();
+    }
+    for dir in tree.reload {
+        request_watch_reload(h, win, dir);
+    }
+    if index.rebuild {
+        invalidate_watched_index(h, win);
+        return;
+    }
+    if let Some(ws) = h.state.ws.workspace.as_mut() {
+        ws.index_stale_after_build |= index.stale_after_build;
+        let mut changed = false;
+        if let Some(names) = ws.index.as_mut() {
+            for (dir, name) in index.remove {
+                changed |= names.remove(&dir, &name);
+            }
+            for dir in index.remove_dirs {
+                changed |= names.remove_dir(&dir) != 0;
+            }
+        }
+        if !index.classify.is_empty() {
+            let rev = ws.rev;
+            let root = ws.tree.root_path().to_path_buf();
+            let req = h.state.ws.next_req();
+            h.state.ws.watch_classify_req = Some(req);
+            submit_scan(
+                h,
+                win,
+                Job::ClassifyPaths {
+                    req,
+                    rev,
+                    root,
+                    rels: index.classify,
+                },
+            );
+        }
+        if changed && h.state.quick_open.is_some() {
+            run_query(h, win, QoRefresh::IndexGrew);
+        }
+    }
+}
+
+fn request_watch_reload(h: &mut AppHandler, win: &dyn Window, node: NodeId) {
+    let Some(ws) = h.state.ws.workspace.as_mut() else {
+        return;
+    };
+    let loading = ws.tree.state(node) == DirState::Loading;
+    if ws.dir_reload.request(node, loading) {
+        if reload_dir(h, win, node) {
+            h.state.watch.dir_reloads += 1;
+        } else if let Some(ws) = h.state.ws.workspace.as_mut() {
+            ws.dir_reload.finish(node);
+        }
+    }
+}
+
+fn invalidate_watched_index(h: &mut AppHandler, win: &dyn Window) {
+    let st = &mut h.state;
+    let pending = [
+        st.ws.index_req.take(),
+        st.ws.watch_index_req.take(),
+        st.ws.query_req.take().map(|pair| pair.0),
+    ];
+    st.ws.watch_classify_req = None;
+    st.ws.watch_index_dirs.clear();
+    let Some(ws) = st.ws.workspace.as_mut() else {
+        return;
+    };
+    ws.index_stale_after_build = false;
+    let start = (st.quick_open.is_some() && !ws.root_missing).then(|| {
+        (
+            ws.rev,
+            ws.rules.clone(),
+            IndexCursor::new(ws.tree.root_path().to_path_buf()),
+        )
+    });
+    ws.index = start.as_ref().map(|_| NameIndex::new());
+    for req in pending.into_iter().flatten() {
+        cancel(h, req);
+    }
+    if let Some((rev, rules, cursor)) = start {
+        submit_slice(h, win, rev, rules, cursor, INDEX_CAP);
+        run_query(h, win, QoRefresh::IndexGrew);
+    }
+}
+
+/// 監視中のワークスペースを開いたまま、ルートの消失を示す（R-14）。
+pub(crate) fn watched_root_gone(h: &mut AppHandler, win: &dyn Window) {
+    if let Some(ws) = h.state.ws.workspace.as_mut() {
+        ws.root_missing = true;
+    }
+    h.state.tree_view.set_root_missing();
+    close_quick_open(h, win, true);
+    invalidate_watched_index(h, win);
+    h.watch_warning(win, true);
+    invalidate_tree(h, win);
+}
+
+pub(crate) fn on_classified(
+    h: &mut AppHandler,
+    win: &dyn Window,
+    req: u64,
+    rev: u64,
+    files: Vec<(String, String)>,
+    dirs: Vec<String>,
+) {
+    let st = &mut h.state;
+    if st.ws.watch_classify_req != Some(req) {
+        return;
+    }
+    st.ws.watch_classify_req = None;
+    let Some(ws) = st.ws.workspace.as_mut().filter(|ws| ws.accept(rev)) else {
+        return;
+    };
+    let Some(index) = ws.index.as_mut() else {
+        return;
+    };
+    for (dir, name) in files {
+        index.insert_if_absent(&dir, &name);
+    }
+    st.ws.watch_index_dirs.extend(dirs);
+    submit_watched_subtree(h, win, None);
+    if h.state.quick_open.is_some() {
+        run_query(h, win, QoRefresh::IndexGrew);
+    }
+}
+
+fn submit_watched_subtree(h: &mut AppHandler, win: &dyn Window, continuation: Option<IndexCursor>) {
+    let st = &mut h.state;
+    let Some(ws) = st.ws.workspace.as_ref() else {
+        return;
+    };
+    let Some(index) = ws.index.as_ref() else {
+        return;
+    };
+    let cap = INDEX_CAP.saturating_sub(index.len());
+    if cap == 0 {
+        st.ws.watch_index_dirs.clear();
+        return;
+    }
+    let Some(cursor) = continuation.or_else(|| {
+        st.ws
+            .watch_index_dirs
+            .pop_front()
+            .map(|relative| IndexCursor::for_subtree(ws.tree.root_path(), relative))
+    }) else {
+        return;
+    };
+    let (rev, rules) = (ws.rev, ws.rules.clone());
+    let req = st.ws.next_req();
+    st.ws.watch_index_req = Some(req);
+    submit_scan(
+        h,
+        win,
+        Job::IndexSlice {
+            req,
+            rev,
+            rules,
+            cursor,
+            cap,
+        },
+    );
 }
 
 /// 候補を求め直す。10 万件以下は同期、超えたらワーカー（S-32、FR-029a：前の候補を表示したまま）。
@@ -830,6 +1076,9 @@ pub(crate) fn reload_dir(h: &mut AppHandler, win: &dyn Window, node: NodeId) -> 
 
 /// 名前を付けて保存でファイルを作った：親が読み込み済みなら読み込み直し、名前一覧があれば追加する。
 pub(crate) fn note_created(h: &mut AppHandler, win: &dyn Window, path: &Path) {
+    h.state
+        .watch
+        .record(path, ulide_core::external_change::SelfKind::Created);
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return;
     };

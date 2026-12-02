@@ -104,7 +104,7 @@ C4Context
 | ADR-006 | テキストバッファに ropey | Accepted | 改行コードを行ごとに保持 | NFR-007、FR-036 |
 | ADR-007 | 手書き字句解析器のハイライト | Accepted | 行頭状態キャッシュ、表示行のみ色分け | FR-027、NFR-003 |
 | ADR-008 | ConPTY 直接＋vte＋Job Object | Accepted | 子プロセスを Job で一括管理 | FR-052〜060、NFR-018 |
-| ADR-009 | 原子的保存 | Accepted | 一時ファイル＋ReplaceFileW、フォールバックなし | FR-035、BRL-003 |
+| ADR-009 | 原子的保存 | Accepted | 一時ファイル＋MoveFileExW（単一の名前変更）、フォールバックなし | FR-035、BRL-003 |
 | ADR-010 | ReadDirectoryChangesW で外部変更を検知 | Accepted | 監視スレッド、まとめて通知、保存前の再確認 | FR-048〜051 |
 | ADR-011 | 退避のロックファイル方式 | Accepted | プロセスごとのフォルダ、ワンショットタイマー | FR-006〜008、NFR-011 |
 | ADR-012 | TOML 設定、項目単位の検証 | Accepted | 不正項目だけ既定値、ファイルは書き換えない | FR-064〜067 |
@@ -248,7 +248,7 @@ sequenceDiagram
     end
     C->>C: BOM・改行コードを維持してバイト列を生成
     C->>P: 原子的書き込み（一時ファイル→フラッシュ→置換）
-    P->>FS: 同じフォルダに一時ファイル作成・書き込み・ReplaceFileW
+    P->>FS: 同じフォルダに一時ファイル作成・書き込み・MoveFileExW（単一の名前変更）
     alt 成功
         P-->>C: 成功（新しい更新日時）
         C-->>UI: 保存済みに遷移、退避内容を削除

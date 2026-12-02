@@ -58,13 +58,13 @@ pub(super) fn rename(from: &Path, to: &Path) -> Result<(), PlatformError> {
         .map_err(|e| from_windows_error(&e, Some(from)))
 }
 
-fn delete_file(p: &Path) -> Result<(), PlatformError> {
+pub(super) fn delete_file(p: &Path) -> Result<(), PlatformError> {
     let w = wide(p);
     // SAFETY: `w` は NUL 終端。読み取り専用の属性は外さない（`ERROR_ACCESS_DENIED` のまま返す）。
     unsafe { DeleteFileW(PCWSTR(w.as_ptr())) }.map_err(|e| from_windows_error(&e, Some(p)))
 }
 
-fn remove_dir(p: &Path) -> Result<(), PlatformError> {
+pub(super) fn remove_dir(p: &Path) -> Result<(), PlatformError> {
     let w = wide(p);
     // SAFETY: `w` は NUL 終端。再解析ポイントはリンク自体だけを消す（リンク先は触らない）。
     unsafe { RemoveDirectoryW(PCWSTR(w.as_ptr())) }.map_err(|e| from_windows_error(&e, Some(p)))

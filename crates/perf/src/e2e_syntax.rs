@@ -1220,6 +1220,15 @@ fn e114(ed: &mut Ed, st: &mut St) -> R {
     if st.doc != "s3" || !f0.is_active("s3_10mb.rs") {
         return Err("the s3_10mb.rs tab of E113 is not active".into());
     }
+    // 単位 #11：E113 の編集の 5 秒後に 1 回だけ退避される（ADR-011）。それが終わってから測る
+    let t = Instant::now();
+    while !full_retry(ed, "E114 recovery")?.recovery_settled() {
+        if t.elapsed() > Duration::from_secs(15) {
+            return Err("the unsaved 10 MB tab was not backed up within 15 s".into());
+        }
+        sleep(Duration::from_millis(100));
+    }
+    sleep(Duration::from_millis(500));
     let cpu0 = ed.ide.cpu_100ns().ok_or("cannot read the IDE CPU time")?;
     sleep(Duration::from_secs(IDLE_SECS));
     let cpu1 = ed.ide.cpu_100ns().ok_or("cannot read the IDE CPU time")?;

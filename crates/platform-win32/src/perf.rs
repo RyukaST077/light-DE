@@ -12,8 +12,9 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStrExt;
 
 use ulide_platform::ui::{
-    DocProbe, EditorProbe, FindProbe, NameEditProbe, PerfMark, PopupProbe, QuickOpenProbe, RectDip,
-    SyntaxProbe, TabsProbe, TreeProbe,
+    ConflictBarProbe, DocProbe, EditorProbe, ErrlogProbe, FindProbe, NameEditProbe, PerfMark,
+    PopupProbe, QuickOpenProbe, RecoveryProbe, RectDip, SyntaxProbe, TabsProbe, TreeProbe,
+    WatchProbe,
 };
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::GdiFlush;
@@ -38,6 +39,9 @@ pub(crate) const WM_SIM_DPI: u32 = 0x8000 + 0x51;
 /// perf からの IME オン／元に戻す（`WM_APP + 0x52`、測定時だけ：単位 #5 A-017）。
 /// 契約の案では `WM_APP + 0x51` だったが、単位 #2 の `WM_SIM_DPI` が既に使っているため別の番号にした（A-019）。
 pub(crate) const WM_IME_OPEN: u32 = 0x8000 + 0x52;
+pub(crate) const WM_FORCE_WATCH_OVERFLOW: u32 = 0x8000 + 0x53;
+/// perf からの故障の注入（`WM_APP + 0x54`、測定時だけ：単位 #11 A-011。wParam＝種類）。
+pub(crate) const WM_PERF_FAULT: u32 = 0x8000 + 0x54;
 
 /// `WM_IME_OPEN` の `wParam`：1＝オン（元の状態を保存）、0＝元に戻す。測定時でない・それ以外の値なら None。
 pub(crate) fn ime_open_arg(enabled: bool, wp: usize) -> Option<bool> {
@@ -260,12 +264,85 @@ pub(crate) fn probe_json_full(
     j.push_str(&quick_open_json_field(unit8.quick_open));
     // 単位 #9：ポップアップメニューの要約は `quick_open` の後、時刻の印（`treeop` を追加）は最後
     j.push_str(&popup_json_field(unit8.popup));
+    if let Some(watch) = unit8.watch {
+        j.push_str(&format!(
+            ",\"watch\":{{\"thread\":{},\"targets\":{},\"root_ok\":{},\"batches\":{},\"overflows\":{},\"stat_jobs\":{},\"reloads\":{},\"dir_reloads\":{}}}",
+            watch.thread, watch.targets, watch.root_ok, watch.batches, watch.overflows,
+            watch.stat_jobs, watch.reloads, watch.dir_reloads,
+        ));
+    }
+    if let Some(bar) = unit8.conflict_bar {
+        j.push_str(&format!(
+            ",\"conflict_bar\":{{\"visible\":{},\"busy\":{},\"keep\":{},\"reload\":{}}}",
+            bar.visible,
+            bar.busy,
+            rect_px(bar.keep, p.dpi),
+            rect_px(bar.reload, p.dpi),
+        ));
+    }
+    // 単位 #11：退避・エラーログの要約（`Some` のときだけ。パス・内容は含めない：FR-035）
+    if let Some(r) = unit8.recovery {
+        j.push_str(&recovery_json_field(r));
+    }
+    if let Some(e) = unit8.errlog {
+        j.push_str(&errlog_json_field(e));
+    }
+    let watch_mark = unit8
+        .watch
+        .map_or_else(String::new, |_| format!(",\"fsapply\":{}", unit8.marks[4]));
     j.push_str(&format!(
-        ",\"marks\":{{\"tree\":{},\"index\":{},\"cands\":{},\"treeop\":{}}}",
+        ",\"marks\":{{\"tree\":{},\"index\":{},\"cands\":{},\"treeop\":{}{watch_mark}}}",
         unit8.marks[0], unit8.marks[1], unit8.marks[2], unit8.marks[3]
     ));
     j.push('}');
     j
+}
+
+/// ミリ秒などの小数（有限でなければ null）。
+fn json_f32(v: f32) -> String {
+    if v.is_finite() {
+        v.to_string()
+    } else {
+        "null".to_string()
+    }
+}
+
+/// `,"recovery":{…}`（単位 #11、contracts/platform-recovery.md §4）。
+fn recovery_json_field(r: RecoveryProbe) -> String {
+    format!(
+        ",\"recovery\":{{\"enabled\":{},\"dir\":{},\"entries\":{},\"armed\":{},\"timer_fires\":{},\"writes\":{},\"removes\":{},\"failures\":{},\"pending\":{},\"in_flight\":{},\"ui_us_last\":{},\"worker_ms_last\":{},\"key_to_done_ms_last\":{},\"candidates\":{},\"scan_done\":{}}}",
+        r.enabled,
+        r.dir,
+        r.entries,
+        r.armed,
+        r.timer_fires,
+        r.writes,
+        r.removes,
+        r.failures,
+        r.pending,
+        r.in_flight,
+        r.ui_us_last,
+        json_f32(r.worker_ms_last),
+        json_f32(r.key_to_done_ms_last),
+        r.candidates,
+        r.scan_done,
+    )
+}
+
+/// `,"errlog":{…}`。
+fn errlog_json_field(e: ErrlogProbe) -> String {
+    format!(
+        ",\"errlog\":{{\"thread\":{},\"records\":{},\"written\":{},\"dropped\":{},\"suppressed\":{},\"record_us_max\":{},\"record_us_p95\":{},\"write_ms_max\":{},\"write_ms_last\":{}}}",
+        e.thread,
+        e.records,
+        e.written,
+        e.dropped,
+        e.suppressed,
+        e.record_us_max,
+        e.record_us_p95,
+        json_f32(e.write_ms_max),
+        json_f32(e.write_ms_last),
+    )
 }
 
 /// `,"syntax":{"lang":"rust"|"plain","pending":bool}`（トークン・内容は含めない）。
@@ -312,12 +389,18 @@ pub(crate) struct Unit8Probe<'a> {
     pub quick_open: Option<&'a QuickOpenProbe>,
     /// 単位 #9：表示中のポップアップメニュー
     pub popup: Option<&'a PopupProbe>,
+    pub watch: Option<WatchProbe>,
+    pub conflict_bar: Option<ConflictBarProbe>,
+    /// 単位 #11：退避・復元の要約
+    pub recovery: Option<RecoveryProbe>,
+    /// 単位 #11：エラーログの要約
+    pub errlog: Option<ErrlogProbe>,
     /// `[TreeListed, IndexDone, Candidates, TreeOp]` の順
     pub marks: [i64; MARK_KINDS],
 }
 
 /// `PerfMark` の種類の数。
-const MARK_KINDS: usize = 4;
+const MARK_KINDS: usize = 5;
 
 /// 単位 #9 の文書側のフィールド `dialog_folder`・`dialog_unsaved`・`dialog_reason`・`clipboard_len`
 /// （無ければ null。文言・パス・クリップボードの中身は含めない：原則 V）。
@@ -382,6 +465,7 @@ impl PerfMarks {
             PerfMark::IndexDone => 1,
             PerfMark::Candidates => 2,
             PerfMark::TreeOp => 3,
+            PerfMark::FsApply => 4,
         }
     }
 
@@ -525,15 +609,18 @@ fn tabs_json_fields(t: &TabsProbe, dpi: u32) -> String {
         .tabs
         .iter()
         .map(|i| {
+            let hash = i.hash.map_or_else(String::new, |hash| format!(",\"hash\":\"{hash:016x}\""));
             format!(
-                "{{\"id\":{},\"name\":{},\"dirty\":{},\"ro\":{},\"rect\":{},\"missing\":{},\"tooltip_dir\":{}}}",
+                "{{\"id\":{},\"name\":{},\"dirty\":{},\"ro\":{},\"rect\":{},\"missing\":{},\"tooltip_dir\":{},\"conflict\":{},\"confirm_next\":{}{hash}}}",
                 i.id,
                 json_str(&i.name),
                 i.dirty,
                 i.ro,
                 rect_px(i.rect, dpi),
                 i.missing,
-                json_str(&i.tooltip_dir)
+                json_str(&i.tooltip_dir),
+                i.conflict,
+                i.confirm_next,
             )
         })
         .collect();
@@ -1399,7 +1486,8 @@ mod tests {
             tree: Some(&tree_probe()),
             quick_open: Some(&quick_open_probe()),
             popup: None,
-            marks: [123_456_789, 0, 123_456_790, 0],
+            marks: [123_456_789, 0, 123_456_790, 0, 0],
+            ..Unit8Probe::default()
         };
         let j = probe_json_full(&probe(), None, None, Some(&find_probe()), 0, &u);
         let pos = |k: &str| j.find(k).unwrap_or_else(|| panic!("{k} missing"));
@@ -1485,7 +1573,8 @@ mod tests {
             tree: Some(&t),
             quick_open: None,
             popup: Some(&popup),
-            marks: [0, 0, 0, 123_456_789],
+            marks: [0, 0, 0, 123_456_789, 0],
+            ..Unit8Probe::default()
         };
         let j = probe_json_full(&probe(), Some(&d), Some(&tabs), None, 0, &u);
         assert!(j.contains(concat!(
@@ -1493,8 +1582,10 @@ mod tests {
             "\"dialog_folder\":true,\"dialog_unsaved\":1,\"dialog_reason\":\"Reserved\",",
             "\"clipboard_len\":23,\"load_done_qpc\":null,"
         )));
-        assert!(j.contains("],\"missing\":true,\"tooltip_dir\":\"source\"},{\"id\":2,"));
-        assert!(j.contains("\"missing\":false,\"tooltip_dir\":\"\"}],"));
+        assert!(j.contains("],\"missing\":true,\"tooltip_dir\":\"source\",\"conflict\":false,\"confirm_next\":false},{\"id\":2,"));
+        assert!(j.contains(
+            "\"missing\":false,\"tooltip_dir\":\"\",\"conflict\":false,\"confirm_next\":false}],"
+        ));
         assert!(j.contains(",\"quick_open\":null,\"popup\":{\"owner\":\"tree\","));
         assert!(
             j.ends_with(",\"marks\":{\"tree\":0,\"index\":0,\"cands\":0,\"treeop\":123456789}}")
@@ -1532,24 +1623,24 @@ mod tests {
     #[test]
     fn perf_marks_record_the_next_paint_per_kind() {
         let m = PerfMarks::default();
-        assert_eq!(m.values(), [0, 0, 0, 0]);
+        assert_eq!(m.values(), [0, 0, 0, 0, 0]);
         // 要求が無ければ now() は呼ばれない
         m.on_painted(|| panic!("no pending mark"));
         m.request(PerfMark::TreeListed);
         m.request(PerfMark::Candidates);
         m.on_painted(|| 100);
-        assert_eq!(m.values(), [100, 0, 100, 0]);
+        assert_eq!(m.values(), [100, 0, 100, 0, 0]);
         // 次の描画では（要求が無いので）変わらない
         m.on_painted(|| panic!("consumed"));
         // 上書き
         m.request(PerfMark::TreeListed);
         m.request(PerfMark::IndexDone);
         m.on_painted(|| 250);
-        assert_eq!(m.values(), [250, 250, 100, 0]);
+        assert_eq!(m.values(), [250, 250, 100, 0, 0]);
         // 単位 #9：ツリーの操作の印は 4 番目（`marks.treeop`）
         m.request(PerfMark::TreeOp);
         m.on_painted(|| 300);
-        assert_eq!(m.values(), [250, 250, 100, 300]);
+        assert_eq!(m.values(), [250, 250, 100, 300, 0]);
     }
     #[test]
     fn perf_theme_parses_only_light_or_dark() {
@@ -1580,6 +1671,9 @@ mod tests {
         TabsProbe {
             tabs: vec![
                 TabProbeItem {
+                    conflict: false,
+                    confirm_next: false,
+                    hash: None,
                     id: 1,
                     name: "a\"b.txt".into(),
                     dirty: true,
@@ -1589,6 +1683,9 @@ mod tests {
                     tooltip_dir: "src".into(),
                 },
                 TabProbeItem {
+                    conflict: false,
+                    confirm_next: false,
+                    hash: None,
                     id: 2,
                     name: "無題-2".into(),
                     dirty: false,
@@ -1627,9 +1724,9 @@ mod tests {
         assert!(j.ends_with(concat!(
             ",\"tabs\":[",
             "{\"id\":1,\"name\":\"a\\\"b.txt\",\"dirty\":true,\"ro\":false,\"rect\":[0,48,201,64],",
-            "\"missing\":false,\"tooltip_dir\":\"src\"},",
+            "\"missing\":false,\"tooltip_dir\":\"src\",\"conflict\":false,\"confirm_next\":false},",
             "{\"id\":2,\"name\":\"無題-2\",\"dirty\":false,\"ro\":true,\"rect\":[201,48,160,64],",
-            "\"missing\":false,\"tooltip_dir\":\"\"}],",
+            "\"missing\":false,\"tooltip_dir\":\"\",\"conflict\":false,\"confirm_next\":false}],",
             "\"active\":2,",
             "\"tabbar\":{\"scroll\":12.0,\"max_scroll\":40.5,\"arrows\":true,\"view\":[0,48,1200,64],",
             "\"arrow_left\":[1200,48,40,64],\"arrow_right\":[1240,48,40,64]},",
@@ -1687,6 +1784,49 @@ mod tests {
     }
 
     #[test]
+    fn recovery_and_errlog_fields_use_the_data_model_names_only_when_present() {
+        let none = probe_json_full(&probe(), None, None, None, 0, &Unit8Probe::default());
+        assert!(
+            !none.contains("recovery") && !none.contains("errlog"),
+            "{none}"
+        );
+        let u = Unit8Probe {
+            recovery: Some(RecoveryProbe {
+                enabled: true,
+                dir: true,
+                entries: 2,
+                armed: true,
+                timer_fires: 7,
+                writes: 3,
+                removes: 1,
+                failures: 0,
+                pending: 1,
+                in_flight: 0,
+                ui_us_last: 12,
+                worker_ms_last: 1.5,
+                key_to_done_ms_last: f32::NAN,
+                candidates: 4,
+                scan_done: true,
+            }),
+            errlog: Some(ErrlogProbe {
+                thread: true,
+                records: 9,
+                written: 8,
+                dropped: 1,
+                suppressed: 2,
+                record_us_max: 30,
+                record_us_p95: 20,
+                write_ms_max: 0.25,
+                write_ms_last: 0.5,
+            }),
+            ..Unit8Probe::default()
+        };
+        let j = probe_json_full(&probe(), None, None, None, 0, &u);
+        assert!(j.contains("\"recovery\":{\"enabled\":true,\"dir\":true,\"entries\":2,\"armed\":true,\"timer_fires\":7,\"writes\":3,\"removes\":1,\"failures\":0,\"pending\":1,\"in_flight\":0,\"ui_us_last\":12,\"worker_ms_last\":1.5,\"key_to_done_ms_last\":null,\"candidates\":4,\"scan_done\":true}"), "{j}");
+        assert!(j.contains("\"errlog\":{\"thread\":true,\"records\":9,\"written\":8,\"dropped\":1,\"suppressed\":2,\"record_us_max\":30,\"record_us_p95\":20,\"write_ms_max\":0.25,\"write_ms_last\":0.5}"), "{j}");
+    }
+
+    #[test]
     fn opened_event_name_appends_suffix_with_nul() {
         let w = opened_event_name(std::ffi::OsStr::new("X1"));
         assert_eq!(String::from_utf16(&w[..w.len() - 1]).unwrap(), "X1.opened");
@@ -1697,6 +1837,9 @@ mod tests {
     fn probe_message_number_is_app_plus_0x50() {
         assert_eq!(WM_PROBE, 0x8050);
         assert_eq!(WM_SIM_DPI, 0x8051);
+        assert_eq!(WM_IME_OPEN, 0x8052);
+        assert_eq!(WM_FORCE_WATCH_OVERFLOW, 0x8053);
+        assert_eq!(WM_PERF_FAULT, 0x8054);
         let pack = |l: i16, t: i16, r: i16, b: i16| {
             (l as u16 as u64
                 | (t as u16 as u64) << 16

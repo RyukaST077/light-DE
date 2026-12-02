@@ -15,4 +15,9 @@ fn main() {
         println!("cargo:rustc-link-arg-examples=/DELAYLOAD:{dll}");
     }
     println!("cargo:rustc-link-arg-examples=delayimp.lib");
+
+    // 単位 #11（PW14）：テストの exe でも shell32 を遅延ロードにして、`data_dir` が
+    // 環境変数だけで求まるときに shell32 を読み込まないことを確かめられるようにする（R-05）。
+    println!("cargo:rustc-link-arg=/DELAYLOAD:shell32.dll");
+    println!("cargo:rustc-link-arg=delayimp.lib");
 }

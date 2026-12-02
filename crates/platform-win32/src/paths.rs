@@ -3,11 +3,14 @@
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use ulide_platform::fs::Paths;
 use ulide_platform::{ErrorKind, PlatformError};
 use windows::Win32::Globalization::CompareStringOrdinal;
 use windows::Win32::Storage::FileSystem::GetFullPathNameW;
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows_core::PCWSTR;
 
 use crate::error::{ERROR_BAD_PATHNAME, ERROR_INVALID_NAME, last_error};
@@ -32,6 +35,38 @@ impl Paths for Win32Paths {
         let b: Vec<u16> = strip_extended(b.as_os_str().encode_wide().collect());
         // SAFETY: 長さ付きのスライスを渡すだけ（NUL 終端は不要）。
         unsafe { CompareStringOrdinal(&a, &b, true) }.0 == 2 // CSTR_EQUAL
+    }
+
+    /// `%LOCALAPPDATA%\UltraLightIDE`（単位 #11：R-05、A-023）。作成はしない。プロセスで 1 回だけ求める。
+    fn data_dir(&self) -> Option<PathBuf> {
+        static DATA_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+        DATA_DIR
+            .get_or_init(|| data_dir_from(std::env::var_os("LOCALAPPDATA")))
+            .clone()
+    }
+}
+
+/// データ領域のフォルダ名（ADR-013）。
+const DATA_DIR_NAME: &str = "UltraLightIDE";
+
+/// `local_app_data` が絶対パスならそれを、無い・相対なら既知のフォルダ（`SHGetKnownFolderPath`）を使う。
+/// 環境変数がある通常の起動では shell32 を呼ばない（遅延ロードの DLL を読み込まない：R-05）。
+pub(crate) fn data_dir_from(local_app_data: Option<OsString>) -> Option<PathBuf> {
+    let base = match local_app_data.map(PathBuf::from) {
+        Some(p) if p.is_absolute() => p,
+        _ => known_local_app_data()?,
+    };
+    Some(base.join(DATA_DIR_NAME))
+}
+
+/// `SHGetKnownFolderPath(FOLDERID_LocalAppData)`（環境変数が使えないときだけ呼ぶ）。
+fn known_local_app_data() -> Option<PathBuf> {
+    // SAFETY: 既知のフォルダ ID と既定のフラグ。返る文字列は `CoTaskMemFree` で 1 回だけ解放する。
+    unsafe {
+        let s = SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None).ok()?;
+        let path = OsString::from_wide(s.as_wide());
+        CoTaskMemFree(Some(s.0.cast_const().cast()));
+        Some(PathBuf::from(path))
     }
 }
 

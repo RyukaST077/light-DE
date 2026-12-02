@@ -528,6 +528,7 @@ pub(crate) fn replace_all(h: &mut AppHandler, win: &dyn Window) {
         bar.clear_history(); // A-010
     }
     let notice = Notice {
+        warning: false,
         id: NOTICE_I008,
         text: messages::i008_replaced(n),
     };

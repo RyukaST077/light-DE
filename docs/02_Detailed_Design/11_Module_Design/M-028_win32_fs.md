@@ -21,6 +21,8 @@ IF-009（ファイルシステム入出力）と IF-004（ゴミ箱）、パス�
 | `normalize(p)` | `GetFullPathNameW` → デバイスパス（`\\.\`、予約名を含む要素）なら `InvalidName` → 260 文字以上なら `\\?\`（UNC は `\\?\UNC\`）を付けた API 用のパスを作る（I-05）。表示用はプレフィックスなし |
 | `same_path(a, b)` | `CompareStringOrdinal(..., TRUE)`（08 共通 §2.4） |
 
+- 単位 #11 の注記（specs/011-recovery-errlog、R-05、A-018、A-023）：`data_dir()` は環境変数 `LOCALAPPDATA`（`std::env::var_os`。**絶対パスのときだけ**）に `\UltraLightIDE` を付けた値を**先に**使い、無い・相対なら `SHGetKnownFolderPath(FOLDERID_LocalAppData)`（上表の方法）にフォールバックする。結果は `OnceLock` に保持してプロセスで 1 回だけ求め、フォルダは作らない。環境変数がある通常の起動では遅延ロードの shell32 を読み込まない（最初の描画の後の `recovery\` の確認：M-001 §4.1）。`LOCALAPPDATA` は OS がサインイン時に同じ既知フォルダから設定する値なので場所は ADR-013 のまま。測定・試験は起動する IDE にだけ別の `LOCALAPPDATA` を渡して利用者のデータ領域から分ける（00_Module_Common M-56 の注記）。`write_atomic`（§4.3）の手順を使う `write_atomic_parts(p, parts)` を `FsOps` に足した（`expected` なし。各部分を順に書く以外は同じ手順で、rope のチャンクを連結しない：M-020 §5）。**実装での変更（単位 #11、deviations.md #24・25）**：データ領域の中に書く退避・目録のための経路なので、`atomic_save` をそのまま使わず専用の `atomic_replace_parts`（一時ファイル → 全部分を `write_all` → `flush` → 閉じる → `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`、失敗したら一時ファイルを消す）にした。リンクの解決・保存前後の `stat`・作成日時・属性・ACL の複写といった保存専用の手順は行わない（100 KB の退避のワーカーの中央値 16.7 ms → 9.8 ms。原子性は変わらない）。利用者のファイルの保存（`write_atomic`・`atomic_save`）は変えない。入り口は `FsOps::write_atomic_stream`（イテレータ）で、`write_atomic_parts` はこれを呼ぶ。
+
 ### 4.2 `read_file(path, limit, progress)`
 #### 処理フロー（IF-009 §3.2）
 1. `CreateFileW(GENERIC_READ, 共有すべて, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN)`。フォルダなら `InvalidName`（`ERROR_ACCESS_DENIED` が返るため `GetFileAttributesW` で判別）。
@@ -35,9 +37,11 @@ IF-009（ファイルシステム入出力）と IF-004（ゴミ箱）、パス�
 2. `expected` があれば現在の更新日時・サイズと比べ、違えば書かずに `ExternallyModified(stat)`。
 3. 一時ファイル `<名前>.tmp-<乱数 8 桁>`（乱数は `BCryptGenRandom` 4 バイトの 16 進：00_Data_Common §3.4）を `CREATE_NEW` で作る。`ERROR_FILE_EXISTS` なら乱数を変えて最大 3 回。作れなければそのエラー（フォールバックしない）。
 4. `WriteFile`（全量、短い書き込みは続きを書く）→ `FlushFileBuffers` → `CloseHandle`。
-5. 既存あり：`ReplaceFileW(最終パス, 一時, <名前>.bak-<乱数 8 桁>, REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS)` → 成功ならバックアップを `DeleteFileW`（失敗は WARN のみ）。既存なし：`MoveFileExW(一時, パス, MOVEFILE_WRITE_THROUGH)`。
+5. 既存あり：元のファイルのメタデータを一時ファイルへ写し（`copy_metadata`、最善努力で失敗は WARN のみ：作成日時＝`GetFileAttributesExW` → `SetFileTime`、属性＝HIDDEN・SYSTEM・ARCHIVE・NOT_CONTENT_INDEXED・OFFLINE を `SetFileAttributesW`（READONLY は写さない）、DACL＝元が保護された DACL または明示的な ACE を持つときだけ `GetNamedSecurityInfoW` → `SetNamedSecurityInfoW`。所有者・SACL・代替データストリーム・圧縮／暗号化／スパース属性は写さない）、単一の名前変更 `MoveFileExW(一時, 最終パス, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`。バックアップは作らない（PO 判断 2026-11-29：`ReplaceFileW` は強制終了で保存先の名前が無くなる実測 5/120 回）。既存なし：`MoveFileExW(一時, パス, MOVEFILE_WRITE_THROUGH)`。
 6. 保存後の `Baseline` を返す。
-7. 失敗時の後始末は IF-009 §5（1175／1176／1177 の扱い、一時ファイルの削除）。1177 でバックアップを戻せなかった場合は `PlatformError` に加えてバックアップのパスを返す（E-104 の補足用）。
+7. 失敗時の後始末は IF-009 §5（`MoveFileExW` の失敗の分類、一時ファイルの削除）。`PlatformError.backup` は常に `None`（バックアップを作らなくなったため。型には残す）。
+
+- 実装の注記（単位 #3）：保存先がフォルダなら、一時ファイルを作る前に `AlreadyExists` を返す。`MoveFileExW`（置換）の失敗は、共有違反 → `Locked`、アクセス拒否（保存先が読み取り専用など）→ `PermissionDenied`、その他 → `Io`。いずれも一時ファイルを削除し、元のファイルは保存前のまま（PO 判断 2026-11-29。旧版の 1175／1176／1177 の扱いとバックアップの戻しは廃止）。
 
 - データ領域の設定・退避（TBL-001〜003）にも同じ関数を使う。データ領域のファイルの `expected` は常に `None`。
 
@@ -65,6 +69,7 @@ IF-009（ファイルシステム入出力）と IF-004（ゴミ箱）、パス�
 | メソッド | 実装 |
 | -- | -- |
 | `create_lock(path, content)` | `CreateFileW(GENERIC_WRITE, 0, CREATE_NEW)` → 診断情報（`pid= started=`）を書き、ハンドルを `LockHandle` として返す（プロセス終了まで保持） |
+- 単位 #11 の注記（R-14）：親フォルダを作るのは、追記のために開いたときに `ERROR_PATH_NOT_FOUND` が返ったときだけで、**1 段だけ**（`logs\` まで。データ領域が無ければ作れずに失敗＝記録を捨てる）。作った後（または競合で既にあった後）にもう一度開く。手順 2 の世代の切り替えの `MoveFileExW` が失敗したときは、**そのエラーを返して追記しない**（大きくなった `error.log` に書き続けない）。手順 3 の書き込みは 1 回の `WriteFile` で、全量が書けなければ `Io`。ミューテックスは `WAIT_ABANDONED` も取得できたものとして続け、時間切れは `Locked`。
 | `try_claim_lock(path)` | `CreateFileW(GENERIC_READ, 0, OPEN_EXISTING)`：成功 → `Claimed`（そのまま保持して他ウィンドウからの二重復元を防ぐ：SCR-007）、`ERROR_SHARING_VIOLATION` → `InUse`、`ERROR_FILE_NOT_FOUND` → `CREATE_NEW` で作って `Claimed` |
 
 ### 4.8 `move_to_recycle(path)`（IF-004）
@@ -72,6 +77,8 @@ IF-009（ファイルシステム入出力）と IF-004（ゴミ箱）、パス�
 1. `SHQueryRecycleBinW(ドライブのルート)` が失敗なら `CannotRecycle`（I-12 の 1 段目）。
 2. 呼び出し元のワーカーではなく、専用の STA スレッドを作り（`CoInitializeEx(COINIT_APARTMENTTHREADED)`）、そこで `IFileOperation` を作って IF-004 §3 のフラグを設定、`ProgressSink` を `Advise`、`DeleteItem` → `PerformOperations`。
 3. `ProgressSink::PreDeleteItem(dwFlags, item)`：`dwFlags & TSF_DELETE_RECYCLE_IF_POSSIBLE == 0` なら `cannot_recycle = true` にして `HRESULT_FROM_WIN32(ERROR_CANCELLED)` を返す（I-12 の 2 段目）。それ以外は `S_OK`。
+- 単位 #11 の注記（R-03、R-09、A-027）：`try_claim_lock` は、ファイルが無い（`ERROR_FILE_NOT_FOUND`・`ERROR_PATH_NOT_FOUND`）とき**作らずに `LockClaim::Missing` を返す**（上表の「作って `Claimed`」は採らない）。作成の途中の他のウィンドウのフォルダにロックを作ると、そのウィンドウの `create_lock`（`CREATE_NEW`）を妨げるため。目録があるときだけ、呼び出し側（M-014 §4.7）が `create_lock` で確保する。`create_lock` は内容（`pid=<PID> started=<UTC>`）の書き込みに失敗したとき、ハンドルを閉じてファイルを**削除**してからそのエラーを返す（空のロックを残さない）。`LockHandle` は Drop で `CloseHandle`（プロセスの終了でも外れる）。
+
 4. `cannot_recycle` なら `CannotRecycle`、`PerformOperations` 成功かつ `GetAnyOperationsAborted` が偽なら `Recycled`、その他は `map_error`。スレッドを終了し、結果を返す。
 
 ### 4.9 `stat(path)`
@@ -100,3 +107,10 @@ fn backup_name(target: &Path) -> PathBuf;  // <名前>.bak-<rand8>
 - すべて `map_error` で `PlatformError` にして返す。画面との対応は IF-009 §4 のエラー系の表。
 - 保存の失敗時は、どの段階でも元のファイルを保存前の内容のまま残す（BRL-003。IF-009 §5 の後始末）。後始末自体の失敗はエラーログに WARN を記録し、呼び出し元には元の失敗を返す。
 - STA スレッド内のパニックは捕捉して `Internal` を返す（E-901）。
+
+## 改訂履歴
+| バージョン | 日付 | 変更内容 | 承認者 |
+| -- | -- | -- | -- |
+| 1.1 | 2026-11-28 | 単位 #3（003-file-open-save）の実装に合わせて注記（保存先がフォルダなら AlreadyExists、ReplaceFileW の 1175・1176・1177 の扱い） | — |
+| 1.2 | 2026-11-29 | 既存ファイルの置換を `ReplaceFileW` から単一の名前変更 `MoveFileExW` に変更（PO 判断 2026-11-29）。§4.3 の 5・7 と単位 #3 の注記を改め、バックアップ関連（`backup_name`、1175／1176／1177）を削除、メタデータの引き継ぎ（`copy_metadata`）を追加 | PO |
+| 1.3 | 2026-12-03 | 単位 #11（specs/011-recovery-errlog）の実装に合わせて注記（§4.1：`data_dir` は `LOCALAPPDATA` を先に使い `OnceLock` に保持 A-023、`write_atomic_parts` A-021・専用の `atomic_replace_parts` と `write_atomic_stream` deviations.md #24・25、§4.6：親フォルダは `ERROR_PATH_NOT_FOUND` のときだけ 1 段作る・世代切り替えの失敗は追記しない、§4.7：`try_claim_lock` は無ければ `Missing` A-027・`create_lock` の書き込み失敗でファイルを削除） | — |

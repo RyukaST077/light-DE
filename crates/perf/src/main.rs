@@ -3,7 +3,7 @@
 //! ```text
 //! ulide-perf startup [--runs 20] [--rammap <path>] [--exe <path>]
 //! ulide-perf idle    [--tabs <n> [--dirty <k>] | --s2] [--exe <path>]
-//! ulide-perf e2e     [--only shell|edit|file|tab|clip|ime|syntax|find|tree|ops|repaint] [--exe <path>] [--shots <dir>]
+//! ulide-perf e2e     [--only shell|edit|file|tab|clip|ime|syntax|find|tree|ops|repaint|watch|recovery] [--exe <path>] [--shots <dir>]
 //! ulide-perf latency [--samples 100] [--lines 1000] [--during-open <path> | --tab-switch | --page [--two-tabs] | --file [<path>] | --s2] [--warm none|pin|sibling|other] [--exe <path>]
 //! ulide-perf tabmem  [--exe <path>]
 //! ulide-perf synmem  [--exe <path>]
@@ -14,6 +14,9 @@
 //! ulide-perf findperf [--samples 100] [--warm none|pin|sibling|other] [--exe <path>]
 //! ulide-perf treeperf [--rammap <path>] [--exe <path>]
 //! ulide-perf treeopperf [--warm none|pin|sibling|other] [--exe <path>]
+//! ulide-perf watchperf [--exe <path>]
+//! ulide-perf recoveryperf [--exe <path>]
+//! ulide-perf recoverykill [--runs 20] [--exe <path>]
 //! ulide-perf paintprof --scenario find|page|tab [--samples 100] [--gap <ms>] [--warm none|pin|sibling|other] [--no-dup] [--exe <path>]
 //! ```
 //!
@@ -33,10 +36,12 @@ mod e2e_file;
 mod e2e_find;
 mod e2e_ime;
 mod e2e_ops;
+mod e2e_recovery;
 mod e2e_repaint;
 mod e2e_syntax;
 mod e2e_tab;
 mod e2e_tree;
+mod e2e_watch;
 mod findperf;
 mod fixtures;
 mod ime;
@@ -47,6 +52,7 @@ mod open;
 mod paintprof;
 mod probe;
 mod proc;
+mod recoveryperf;
 mod recyclebin;
 mod report;
 mod savekill;
@@ -54,6 +60,7 @@ mod synmem;
 mod tabmem;
 mod treeopperf;
 mod treeperf;
+mod watchperf;
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -69,7 +76,7 @@ use windows::Win32::UI::HiDpi::{
 const USAGE: &str = "usage:
   ulide-perf startup [--runs N] [--rammap <path>] [--exe <path>]
   ulide-perf idle    [--tabs N [--dirty K] | --s2] [--exe <path>]
-  ulide-perf e2e     [--only shell|edit|file|tab|clip|ime|syntax|find|tree|ops|repaint] [--exe <path>] [--shots <dir>]
+  ulide-perf e2e     [--only shell|edit|file|tab|clip|ime|syntax|find|tree|ops|repaint|watch|recovery] [--exe <path>] [--shots <dir>]
   ulide-perf latency [--samples N] [--lines N] [--during-open <path> | --tab-switch | --page [--two-tabs] | --file [<path>] | --s2] [--warm none|pin|sibling|other] [--exe <path>]
   ulide-perf tabmem  [--exe <path>]
   ulide-perf synmem  [--exe <path>]
@@ -80,6 +87,9 @@ const USAGE: &str = "usage:
   ulide-perf findperf [--samples N] [--warm none|pin|sibling|other] [--exe <path>]
   ulide-perf treeperf [--rammap <path>] [--exe <path>]
   ulide-perf treeopperf [--warm none|pin|sibling|other] [--exe <path>]
+  ulide-perf watchperf [--exe <path>]
+  ulide-perf recoveryperf [--exe <path>]
+  ulide-perf recoverykill [--runs N] [--exe <path>]
   ulide-perf paintprof --scenario find|page|tab [--samples N] [--gap <ms>] [--warm none|pin|sibling|other] [--no-dup] [--exe <path>]
 exit: 0 = pass, 1 = failure, 2 = could not measure";
 
@@ -95,7 +105,7 @@ const MB: f64 = 1024.0 * 1024.0;
 /// ワークスペース・ツリー・ファイル名検索（E134〜E158）・ツリーのファイル操作（E159〜E183）
 #[derive(Debug, PartialEq, Clone, Copy)]
 enum Only {
-    /// 指定なし：E01〜E183 すべて
+    /// 指定なし：E01〜E208 すべて
     Both,
     Shell,
     Edit,
@@ -112,6 +122,10 @@ enum Only {
     Ops,
     /// 全画面の描き直し（E233〜E242：単位 #16）
     Repaint,
+    /// 外部変更の検知・反映（E184〜E208：単位 #10）
+    Watch,
+    /// 未保存内容の退避・復元とエラーログ（E209〜E232：単位 #11）
+    Recovery,
 }
 
 #[derive(Debug, PartialEq)]
@@ -203,6 +217,19 @@ enum Cmd {
     },
     /// 描き直しの段階別の測定（単位 #16：specs/012-fast-full-repaint/contracts/perf-cli.md §2）
     Paintprof(paintprof::Args),
+    /// 外部変更の反映の時間・大量の変更・echo・アイドル・メモリ・スレッド・除外（単位 #10：specs/010-external-change/contracts/perf-cli.md §3）
+    Watchperf {
+        exe: Option<PathBuf>,
+    },
+    /// 退避・復元・ログの時間・入力の遅延・メモリ・大きさ（単位 #11：specs/011-recovery-errlog/contracts/perf-cli.md §3）
+    Recoveryperf {
+        exe: Option<PathBuf>,
+    },
+    /// 強制終了からの復元（AC-096、SC-002：specs/011-recovery-errlog/contracts/perf-cli.md §4）
+    Recoverykill {
+        runs: usize,
+        exe: Option<PathBuf>,
+    },
     Help,
 }
 
@@ -238,7 +265,7 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
             ("latency", "--during-open") => {
                 during_open = Some(PathBuf::from(value("--during-open")?))
             }
-            ("startup" | "open" | "savekill", "--runs") => {
+            ("startup" | "open" | "savekill" | "recoverykill", "--runs") => {
                 let v = value("--runs")?;
                 runs = v
                     .parse()
@@ -289,9 +316,11 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
                     "tree" => Only::Tree,
                     "ops" => Only::Ops,
                     "repaint" => Only::Repaint,
+                    "watch" => Only::Watch,
+                    "recovery" => Only::Recovery,
                     other => {
                         return Err(format!(
-                            "--only: shell, edit, file, tab, clip, ime, syntax, find, repaint, tree or ops expected: {other}"
+                            "--only: shell, edit, file, tab, clip, ime, syntax, find, repaint, tree, ops, watch or recovery expected: {other}"
                         ));
                     }
                 }
@@ -309,7 +338,8 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
             }
             (
                 "startup" | "idle" | "e2e" | "latency" | "dpi" | "open" | "savekill" | "tabmem"
-                | "ime" | "synmem" | "findperf" | "treeperf" | "treeopperf",
+                | "ime" | "synmem" | "findperf" | "treeperf" | "treeopperf" | "watchperf"
+                | "recoveryperf" | "recoverykill",
                 "--exe",
             ) => exe = Some(PathBuf::from(value("--exe")?)),
             ("e2e" | "ime", "--shots") => shots = Some(PathBuf::from(value("--shots")?)),
@@ -378,6 +408,9 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
         "findperf" => Ok(Cmd::Findperf { samples, warm, exe }),
         "treeperf" => Ok(Cmd::Treeperf { rammap, exe }),
         "treeopperf" => Ok(Cmd::Treeopperf { warm, exe }),
+        "watchperf" => Ok(Cmd::Watchperf { exe }),
+        "recoveryperf" => Ok(Cmd::Recoveryperf { exe }),
+        "recoverykill" => Ok(Cmd::Recoverykill { runs, exe }),
         "--help" | "-h" | "help" => Ok(Cmd::Help),
         other => Err(format!("unknown subcommand: {other}")),
     }
@@ -704,6 +737,18 @@ fn e2e(exe: PathBuf, shots: Option<PathBuf>, only: Only) -> i32 {
             Err(e) => return cannot_measure("e2e", &format!("phase {}: {e}", steps.len())),
         }
     }
+    if both || only == Only::Watch {
+        match e2e_watch::run(&exe, shots.as_deref()) {
+            Ok(s) => steps.extend(s),
+            Err(e) => return cannot_measure("e2e", &format!("phase {}: {e}", steps.len())),
+        }
+    }
+    if both || only == Only::Recovery {
+        match e2e_recovery::run(&exe, shots.as_deref()) {
+            Ok(s) => steps.extend(s),
+            Err(e) => return cannot_measure("e2e", &format!("phase {}: {e}", steps.len())),
+        }
+    }
     let all = steps.iter().all(|s| s.pass);
     let items: Vec<String> = steps
         .iter()
@@ -885,6 +930,42 @@ fn treeperf_cmd(exe: PathBuf, rammap: Option<PathBuf>) -> i32 {
             if r.pass() { 0 } else { 1 }
         }
         Err(e) => cannot_measure("treeperf", &e),
+    }
+}
+
+/// `watchperf`：SC-001・SC-002・SC-005〜SC-009（specs/010-external-change/contracts/perf-cli.md §3）。1 行の JSON、合格 0／不合格 1／測定失敗 2
+fn watchperf_cmd(exe: PathBuf) -> i32 {
+    match watchperf::run(&exe) {
+        Ok(r) => {
+            println!("{}", r.json());
+            eprintln!("{}", r.summary());
+            if r.pass() { 0 } else { 1 }
+        }
+        Err(e) => cannot_measure("watchperf", &e),
+    }
+}
+
+/// `recoveryperf`：SC-008〜SC-015（specs/011-recovery-errlog/contracts/perf-cli.md §3）。1 行の JSON、合格 0／不合格 1／測定失敗 2
+fn recoveryperf_cmd(exe: PathBuf) -> i32 {
+    match recoveryperf::run(&exe) {
+        Ok(r) => {
+            println!("{}", r.json);
+            eprintln!("{}", r.summary);
+            if r.pass { 0 } else { 1 }
+        }
+        Err(e) => cannot_measure("recoveryperf", &e),
+    }
+}
+
+/// `recoverykill`：AC-096・SC-002（同 §4）。1 行の JSON、合格 0／不合格 1／測定失敗 2
+fn recoverykill_cmd(exe: PathBuf, runs: usize) -> i32 {
+    match recoveryperf::run_kill(&exe, runs) {
+        Ok(r) => {
+            println!("{}", r.json);
+            eprintln!("{}", r.summary);
+            if r.pass { 0 } else { 1 }
+        }
+        Err(e) => cannot_measure("recoverykill", &e),
     }
 }
 
@@ -1095,6 +1176,9 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // 前回の異常終了で残った子プロセス用の使い捨て AppData（data\appdata-*）を消す
+    fixtures::cleanup_stale_appdata();
+    fixtures::cleanup_stale_rc();
     // 画面座標を物理ピクセルで扱う（SendInput・BitBlt・GetClientRect を揃える）
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1112,6 +1196,9 @@ fn main() {
         Cmd::LatencyS2 { samples, exe } => latency_s2(exe.unwrap_or_else(default_exe), samples),
         Cmd::Treeperf { rammap, exe } => treeperf_cmd(exe.unwrap_or_else(default_exe), rammap),
         Cmd::Treeopperf { warm, exe } => treeopperf_cmd(exe.unwrap_or_else(default_exe), warm),
+        Cmd::Watchperf { exe } => watchperf_cmd(exe.unwrap_or_else(default_exe)),
+        Cmd::Recoveryperf { exe } => recoveryperf_cmd(exe.unwrap_or_else(default_exe)),
+        Cmd::Recoverykill { runs, exe } => recoverykill_cmd(exe.unwrap_or_else(default_exe), runs),
         Cmd::Tabmem { exe } => tabmem_cmd(exe.unwrap_or_else(default_exe)),
         Cmd::Synmem { exe } => synmem_cmd(exe.unwrap_or_else(default_exe)),
         Cmd::E2e { exe, shots, only } => e2e(exe.unwrap_or_else(default_exe), shots, only),
@@ -1628,7 +1715,7 @@ mod tests {
         assert!(parse_args(&a(&["e2e", "--only", "op"])).is_err());
         assert!(parse_args(&a(&["idle", "--only", "ops"])).is_err());
         let err = parse_args(&a(&["e2e", "--only", "x"])).unwrap_err();
-        assert!(err.contains("tree or ops"), "{err}");
+        assert!(err.contains("watch or recovery"), "{err}");
         assert!(USAGE.contains("syntax|find|tree|ops"));
     }
 
@@ -1642,12 +1729,41 @@ mod tests {
                 only: Only::Repaint
             })
         );
-        assert!(USAGE.contains("|repaint]"));
+        assert!(USAGE.contains("|repaint|watch|recovery]"));
         assert!(matches!(
             parse_args(&a(&["paintprof", "--scenario", "page"])),
             Ok(Cmd::Paintprof(_))
         ));
         assert!(parse_args(&a(&["paintprof"])).is_err());
+    }
+
+    #[test]
+    fn parses_e2e_only_watch_and_watchperf() {
+        assert_eq!(
+            parse_args(&a(&["e2e", "--only", "watch"])),
+            Ok(Cmd::E2e {
+                exe: None,
+                shots: None,
+                only: Only::Watch
+            })
+        );
+        assert!(parse_args(&a(&["e2e", "--only", "Watch"])).is_err());
+        assert!(USAGE.contains("|repaint|watch|recovery]"));
+        assert_eq!(
+            parse_args(&a(&["watchperf"])),
+            Ok(Cmd::Watchperf { exe: None })
+        );
+        assert_eq!(
+            parse_args(&a(&["watchperf", "--exe", "u.exe"])),
+            Ok(Cmd::Watchperf {
+                exe: Some("u.exe".into())
+            })
+        );
+        assert!(parse_args(&a(&["watchperf", "--exe"])).is_err());
+        assert!(parse_args(&a(&["watchperf", "--warm", "pin"])).is_err());
+        assert!(parse_args(&a(&["watchperf", "--only", "watch"])).is_err());
+        assert_eq!(parse_args(&a(&["watchperf", "--help"])), Ok(Cmd::Help));
+        assert!(USAGE.contains("ulide-perf watchperf [--exe <path>]"));
     }
 
     #[test]
@@ -1878,5 +1994,80 @@ mod tests {
         assert!(parse_args(&a(&["startup", "--runs", "0"])).is_err());
         assert!(parse_args(&a(&["idle", "--runs", "3"])).is_err());
         assert!(parse_args(&a(&["e2e", "--rammap", "x"])).is_err());
+    }
+
+    #[test]
+    fn parses_e2e_only_recovery() {
+        assert_eq!(
+            parse_args(&a(&["e2e", "--only", "recovery"])),
+            Ok(Cmd::E2e {
+                exe: None,
+                shots: None,
+                only: Only::Recovery
+            })
+        );
+        assert_eq!(
+            parse_args(&a(&[
+                "e2e", "--only", "recovery", "--exe", "u.exe", "--shots", "out"
+            ])),
+            Ok(Cmd::E2e {
+                exe: Some("u.exe".into()),
+                shots: Some("out".into()),
+                only: Only::Recovery
+            })
+        );
+        assert!(parse_args(&a(&["e2e", "--only", "Recovery"])).is_err());
+        assert!(parse_args(&a(&["e2e", "--only"])).is_err());
+        assert!(USAGE.contains("repaint|watch|recovery]"));
+    }
+
+    #[test]
+    fn parses_recoveryperf() {
+        assert_eq!(
+            parse_args(&a(&["recoveryperf"])),
+            Ok(Cmd::Recoveryperf { exe: None })
+        );
+        assert_eq!(
+            parse_args(&a(&["recoveryperf", "--exe", "u.exe"])),
+            Ok(Cmd::Recoveryperf {
+                exe: Some("u.exe".into())
+            })
+        );
+        assert!(parse_args(&a(&["recoveryperf", "--exe"])).is_err());
+        assert!(parse_args(&a(&["recoveryperf", "--runs", "3"])).is_err());
+        assert!(parse_args(&a(&["recoveryperf", "--warm", "pin"])).is_err());
+        assert!(parse_args(&a(&["recoveryperf", "--only", "recovery"])).is_err());
+        assert_eq!(parse_args(&a(&["recoveryperf", "--help"])), Ok(Cmd::Help));
+        assert!(USAGE.contains("ulide-perf recoveryperf [--exe <path>]"));
+    }
+
+    #[test]
+    fn parses_recoverykill() {
+        assert_eq!(
+            parse_args(&a(&["recoverykill"])),
+            Ok(Cmd::Recoverykill {
+                runs: 20,
+                exe: None
+            })
+        );
+        assert_eq!(
+            parse_args(&a(&["recoverykill", "--runs", "5", "--exe", "u.exe"])),
+            Ok(Cmd::Recoverykill {
+                runs: 5,
+                exe: Some("u.exe".into())
+            })
+        );
+        assert!(parse_args(&a(&["recoverykill", "--runs", "0"])).is_err());
+        assert!(parse_args(&a(&["recoverykill", "--runs", "x"])).is_err());
+        assert!(parse_args(&a(&["recoverykill", "--runs"])).is_err());
+        assert!(parse_args(&a(&["recoverykill", "--file", "x"])).is_err());
+        assert!(parse_args(&a(&["recoverykill", "--only", "recovery"])).is_err());
+        assert_eq!(parse_args(&a(&["recoverykill", "--help"])), Ok(Cmd::Help));
+        assert!(USAGE.contains("ulide-perf recoverykill [--runs N] [--exe <path>]"));
+        // 単位 #4 の savekill は変わらない
+        assert_eq!(
+            parse_args(&a(&["savekill", "--runs", "5"])),
+            Ok(Cmd::Savekill { runs: 5, exe: None })
+        );
     }
 }

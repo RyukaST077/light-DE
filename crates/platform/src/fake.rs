@@ -1,20 +1,106 @@
 //! テスト用の偽実装（feature "fake"）。
 
 use crate::fs::{
-    Baseline, DirEntry, FileRead, FileStat, FsOps, LIST_CHUNK, Paths, Recycle, RecycleOutcome,
-    SaveOutcome,
+    Baseline, DirEntry, FileRead, FileStat, FsOps, LIST_CHUNK, LockClaim, LockHandle, Paths,
+    Recycle, RecycleOutcome, SaveOutcome,
 };
 use crate::ui::{
     Clipboard, Color, ColorRun, CursorShape, DialogRequest, FontMetrics, FontRole, ImeControl,
     LayoutHandle, LayoutKey, MenuStyle, PerfMark, PointDip, PopupMenu, RectDip, Renderer,
     ShapedLine, SizeDip, TextShaper, TimerId, UiWaker, Window,
 };
+use crate::watch::{FsWatch, WatchEvent, WatchFilter, WatchId, WatchSink};
 use crate::{ErrorKind, PlatformError};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+
+#[derive(Default)]
+struct FakeWatchState {
+    next: u32,
+    active: Vec<(WatchId, PathBuf, bool)>,
+    calls: Vec<(String, bool)>,
+    removed: Vec<WatchId>,
+    failure: Option<ErrorKind>,
+    filter: Option<WatchFilter>,
+}
+
+/// 外部変更を手動で配信する監視の偽実装（M-020 §4）。
+#[derive(Clone)]
+pub struct FakeWatch {
+    state: Arc<Mutex<FakeWatchState>>,
+    sink: WatchSink,
+}
+
+impl FakeWatch {
+    pub fn new(sink: WatchSink) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(FakeWatchState::default())),
+            sink,
+        }
+    }
+
+    pub fn active(&self) -> Vec<(WatchId, PathBuf, bool)> {
+        self.state.lock().unwrap().active.clone()
+    }
+
+    pub fn calls(&self) -> Vec<(String, bool)> {
+        self.state.lock().unwrap().calls.clone()
+    }
+
+    pub fn removed(&self) -> Vec<WatchId> {
+        self.state.lock().unwrap().removed.clone()
+    }
+
+    pub fn fail_next(&self, kind: ErrorKind) {
+        self.state.lock().unwrap().failure = Some(kind);
+    }
+
+    pub fn emit(&self, event: WatchEvent) {
+        (self.sink)(event);
+    }
+
+    pub fn accepts(&self, id: WatchId, relative: &Path) -> bool {
+        let filter = self.state.lock().unwrap().filter.clone();
+        filter.is_none_or(|filter| filter(id, relative))
+    }
+}
+
+impl FsWatch for FakeWatch {
+    fn watch(&mut self, dir: &Path, recursive: bool) -> Result<WatchId, PlatformError> {
+        let mut state = self.state.lock().unwrap();
+        state
+            .calls
+            .push((dir.to_string_lossy().into_owned(), recursive));
+        if let Some(kind) = state.failure.take() {
+            return Err(PlatformError::new(kind, 0, Some(dir.to_path_buf())));
+        }
+        state.next += 1;
+        let id = WatchId(state.next);
+        state.active.push((id, dir.to_path_buf(), recursive));
+        Ok(id)
+    }
+
+    fn unwatch(&mut self, id: WatchId) {
+        let mut state = self.state.lock().unwrap();
+        state.removed.push(id);
+        state.active.retain(|(active, _, _)| *active != id);
+    }
+
+    fn set_filter(&mut self, filter: WatchFilter) {
+        self.state.lock().unwrap().filter = Some(filter);
+    }
+
+    fn shutdown(&mut self) {
+        self.state.lock().unwrap().active.clear();
+    }
+
+    fn thread_running(&self) -> bool {
+        !self.state.lock().unwrap().active.is_empty()
+    }
+}
 
 /// `UiWaker` の偽実装：`wake` の回数を数える（contracts/platform-fs-dialogs.md §2）。
 #[derive(Debug, Default)]
@@ -280,6 +366,7 @@ struct FsState {
     files: HashMap<PathBuf, FakeFile>,
     read_err: HashMap<PathBuf, ErrorKind>,
     stat_err: HashMap<PathBuf, ErrorKind>,
+    stat_threads: Vec<std::thread::ThreadId>,
     write_err: HashMap<PathBuf, ErrorKind>,
     writes: Vec<FakeWrite>,
     clock: u64,
@@ -295,6 +382,14 @@ struct FsState {
     fail_ops: HashMap<(PathBuf, FakeOp), ErrorKind>,
     /// 単位 #9：作成・名前変更・完全削除の呼び出しの記録（古い順）
     op_calls: Vec<FakeOpCall>,
+    /// 単位 #11：書き込みを拒否するフォルダ（配下すべて：`deny_write`）
+    deny_write_dirs: HashSet<PathBuf>,
+    /// 単位 #11：次の 1 回だけ失敗させる台本（`fail_next`、古い順に 1 件ずつ消費）
+    next_fail: Vec<(FailOp, ErrorKind)>,
+    /// 単位 #11：`append_locked` が追記した行（成功したものだけ、古い順）
+    appended: Vec<Vec<u8>>,
+    /// 単位 #11：成功した `write_atomic_parts` の（パス, 部分の数）
+    part_counts: Vec<(PathBuf, usize)>,
 }
 
 impl FsState {
@@ -340,6 +435,22 @@ impl FsState {
             ),
             _ => Ok(()),
         }
+    }
+
+    /// `fail_next` の台本を 1 件消費する（`op` の最初の 1 件）。
+    fn take_next_fail(&mut self, op: FailOp, p: &Path) -> Result<(), PlatformError> {
+        match self.next_fail.iter().position(|&(o, _)| o == op) {
+            Some(i) => Err(err(self.next_fail.remove(i).1, p)),
+            None => Ok(()),
+        }
+    }
+
+    /// `deny_write` のフォルダの配下なら `PermissionDenied`。
+    fn check_write_denied(&self, p: &Path) -> Result<(), PlatformError> {
+        if self.deny_write_dirs.iter().any(|d| p.starts_with(d)) {
+            return Err(err(ErrorKind::PermissionDenied, p));
+        }
+        Ok(())
     }
 
     /// `fail_op` の台本。
@@ -445,6 +556,38 @@ pub enum FakeOp {
     DeletePermanent,
 }
 
+/// `FakeFs::fail_next` の対象（単位 #11）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FailOp {
+    /// `append_locked`
+    Append,
+    /// `write_atomic_parts`
+    WriteParts,
+    /// `create_lock`
+    CreateLock,
+    /// `try_claim_lock`
+    ClaimLock,
+    /// `delete_file`
+    DeleteFile,
+    /// `remove_dir`
+    RemoveDir,
+}
+
+/// `create_lock`・`try_claim_lock` が返す `LockHandle` の中身。drop で `locked` を戻す（ファイルは残る）。
+struct FakeLockGuard {
+    state: Arc<Mutex<FsState>>,
+    path: PathBuf,
+}
+
+impl Drop for FakeLockGuard {
+    fn drop(&mut self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = st.files.get_mut(&self.path) {
+            f.locked = false;
+        }
+    }
+}
+
 /// `FakeFs` の作成・名前変更・完全削除の 1 回の呼び出し（失敗したものも含む）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FakeOpCall {
@@ -487,12 +630,16 @@ fn set_err(m: &mut HashMap<PathBuf, ErrorKind>, p: PathBuf, kind: Option<ErrorKi
 /// ファイルはキーのパスの完全一致で引く（大小文字は区別する）。
 #[derive(Default)]
 pub struct FakeFs {
-    state: Mutex<FsState>,
+    state: Arc<Mutex<FsState>>,
 }
 
 impl FakeFs {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn stat_threads(&self) -> Vec<std::thread::ThreadId> {
+        self.st().stat_threads.clone()
     }
 
     fn st(&self) -> MutexGuard<'_, FsState> {
@@ -659,6 +806,54 @@ impl FakeFs {
         self.st().remove_tree(p);
     }
 
+    // ---- 単位 #11 の追加（specs/011-recovery-errlog/data-model.md §1.1、contracts/platform-recovery.md §1.1） ----
+
+    /// `dir` の配下への書き込み（`write_atomic`・`write_atomic_parts`・`append_locked`・`create_lock`）を
+    /// `PermissionDenied` にする（ACL の `deny (W)` の模擬）。
+    pub fn deny_write(&self, dir: impl Into<PathBuf>) {
+        self.st().deny_write_dirs.insert(dir.into());
+    }
+
+    /// `deny_write` を解く。
+    pub fn allow_write(&self, dir: &Path) {
+        self.st().deny_write_dirs.remove(dir);
+    }
+
+    /// 次の `op` を 1 回だけ `kind` で失敗させる（何も変えない）。複数回呼ぶと呼んだ順に 1 回ずつ消費する。
+    pub fn fail_next(&self, op: FailOp, kind: ErrorKind) {
+        self.st().next_fail.push((op, kind));
+    }
+
+    /// `append_locked` が追記した行（成功したものだけ、古い順。渡されたバイト列のまま UTF-8 として読む）。
+    pub fn appended(&self) -> Vec<String> {
+        self.st()
+            .appended
+            .iter()
+            .map(|l| String::from_utf8_lossy(l).into_owned())
+            .collect()
+    }
+
+    /// 成功した `write_atomic_parts` の（パス, 部分の数）（古い順）。
+    pub fn part_counts(&self) -> Vec<(PathBuf, usize)> {
+        self.st().part_counts.clone()
+    }
+
+    /// `p` のロック（`create_lock`・`try_claim_lock`・`set_locked`）が開かれている。
+    pub fn is_locked(&self, p: &Path) -> bool {
+        self.st().files.get(p).is_some_and(|f| f.locked)
+    }
+
+    /// 共有なしでロックを確保する（`locked` を立て、drop で戻すガードを返す）。
+    fn lock_guard(&self, st: &mut FsState, p: &Path) -> LockHandle {
+        if let Some(f) = st.files.get_mut(p) {
+            f.locked = true;
+        }
+        LockHandle::new(FakeLockGuard {
+            state: Arc::clone(&self.state),
+            path: p.to_path_buf(),
+        })
+    }
+
     fn record(st: &mut FsState, op: FakeOp, path: &Path, to: Option<&Path>) {
         st.op_calls.push(FakeOpCall {
             op,
@@ -752,7 +947,8 @@ impl FsOps for FakeFs {
     }
 
     fn stat(&self, p: &Path) -> Result<FileStat, PlatformError> {
-        let st = self.st();
+        let mut st = self.st();
+        st.stat_threads.push(std::thread::current().id());
         if let Some(&k) = st.stat_err.get(p) {
             return Err(err(k, p));
         }
@@ -769,6 +965,7 @@ impl FsOps for FakeFs {
         if let Some(&k) = st.write_err.get(p) {
             return Err(err(k, p));
         }
+        st.check_write_denied(p)?;
         if let Some(f) = st.files.get(p) {
             if f.is_dir {
                 return Err(err(ErrorKind::InvalidName, p));
@@ -935,6 +1132,164 @@ impl FsOps for FakeFs {
             st.delete_tree(p)
         }
     }
+
+    /// ファイル 1 つ。無ければ `NotFound`、フォルダは `PermissionDenied`（`DeleteFileW`）、読み取り専用は
+    /// `PermissionDenied`、共有違反（ロック）は `Locked`。
+    fn delete_file(&self, p: &Path) -> Result<(), PlatformError> {
+        let mut st = self.st();
+        st.take_next_fail(FailOp::DeleteFile, p)?;
+        if !st.exists(p) {
+            return Err(err(ErrorKind::NotFound, p));
+        }
+        if st.is_dir(p) {
+            return Err(err(ErrorKind::PermissionDenied, p));
+        }
+        let f = st.files.get(p).cloned().unwrap_or_default();
+        if f.locked {
+            return Err(err(ErrorKind::Locked, p));
+        }
+        if f.readonly_attr {
+            return Err(err(ErrorKind::PermissionDenied, p));
+        }
+        st.files.remove(p);
+        Ok(())
+    }
+
+    /// 空のフォルダだけ。無ければ `NotFound`、ファイルは `InvalidName`、中身があれば `Io`（コード 145、
+    /// ERROR_DIR_NOT_EMPTY）で残す。
+    fn remove_dir(&self, p: &Path) -> Result<(), PlatformError> {
+        let mut st = self.st();
+        st.take_next_fail(FailOp::RemoveDir, p)?;
+        if !st.exists(p) {
+            return Err(err(ErrorKind::NotFound, p));
+        }
+        if st.files.get(p).is_some_and(|f| !f.is_dir) {
+            return Err(err(ErrorKind::InvalidName, p));
+        }
+        if st.keys().any(|k| k != p && k.starts_with(p)) {
+            return Err(PlatformError::new(
+                ErrorKind::Io,
+                145,
+                Some(p.to_path_buf()),
+            ));
+        }
+        st.files.remove(p);
+        st.link_dirs.remove(p);
+        st.deny_dirs.remove(p);
+        st.fail_dirs.remove(p);
+        Ok(())
+    }
+
+    /// `write_atomic(p, 連結, None)` と同じ（`deny_write`・`fail_next(WriteParts)` を含む）。部分の数は
+    /// `part_counts()` に残る。
+    fn write_atomic_stream(
+        &self,
+        p: &Path,
+        parts: &mut dyn Iterator<Item = &[u8]>,
+    ) -> Result<(), PlatformError> {
+        self.st().take_next_fail(FailOp::WriteParts, p)?;
+        let mut all: Vec<u8> = Vec::new();
+        let mut n = 0;
+        for s in parts {
+            all.extend_from_slice(s);
+            n += 1;
+        }
+        self.write_atomic(p, &all, None)?;
+        self.st().part_counts.push((p.to_path_buf(), n));
+        Ok(())
+    }
+
+    /// 1 回の追記を不可分に扱う。`rotate(現在の大きさ)` が真で `p` があれば `rotated` へ置き換えて名前を
+    /// 変え、親フォルダが無ければ作り、`line` を追記する。`mutex`・`wait_ms` は使わない
+    /// （取れない状況は `fail_next(Append, Locked)` で作る）。
+    fn append_locked(
+        &self,
+        p: &Path,
+        rotate: &dyn Fn(u64) -> bool,
+        rotated: &Path,
+        line: &[u8],
+        _mutex: &str,
+        _wait_ms: u32,
+    ) -> Result<(), PlatformError> {
+        let mut st = self.st();
+        st.take_next_fail(FailOp::Append, p)?;
+        st.check_write_denied(p)?;
+        if let Some(f) = st.files.get(p) {
+            if f.is_dir {
+                return Err(err(ErrorKind::InvalidName, p));
+            }
+            if f.deny_write || f.readonly_attr {
+                return Err(err(ErrorKind::PermissionDenied, p));
+            }
+            if rotate(f.bytes.len() as u64) {
+                st.check_write_denied(rotated)?;
+                if let Some(f) = st.files.remove(p) {
+                    st.files.insert(rotated.to_path_buf(), f);
+                }
+            }
+        }
+        let parent = p.parent().filter(|d| !d.as_os_str().is_empty());
+        if let Some(parent) = parent
+            && !st.is_dir(parent)
+        {
+            let mtime = st.tick();
+            st.files.insert(
+                parent.to_path_buf(),
+                FakeFile {
+                    is_dir: true,
+                    mtime,
+                    ..FakeFile::default()
+                },
+            );
+        }
+        let mtime = st.tick();
+        let entry = st.files.entry(p.to_path_buf()).or_default();
+        entry.bytes.extend_from_slice(line);
+        entry.mtime = mtime;
+        st.appended.push(line.to_vec());
+        Ok(())
+    }
+
+    /// 共有なし：既にあれば（大小文字を区別しない）`AlreadyExists`。保持している間、他の読み書き・削除・
+    /// 名前変更・`try_claim_lock` は共有違反（`Locked`／`InUse`）。drop で開放（ファイルは残る）。
+    fn create_lock(&self, p: &Path, content: &[u8]) -> Result<LockHandle, PlatformError> {
+        let mut st = self.st();
+        st.take_next_fail(FailOp::CreateLock, p)?;
+        st.check_write_denied(p)?;
+        if st.exists_ci(p, None) {
+            return Err(err(ErrorKind::AlreadyExists, p));
+        }
+        let mtime = st.tick();
+        st.files.insert(
+            p.to_path_buf(),
+            FakeFile {
+                bytes: content.to_vec(),
+                mtime,
+                ..FakeFile::default()
+            },
+        );
+        Ok(self.lock_guard(&mut st, p))
+    }
+
+    /// 無ければ作らずに `Missing`、共有違反なら `InUse`、読めなければ `PermissionDenied`、
+    /// それ以外は確保して `Claimed`（保持している間は他が `InUse`）。
+    fn try_claim_lock(&self, p: &Path) -> Result<LockClaim, PlatformError> {
+        let mut st = self.st();
+        st.take_next_fail(FailOp::ClaimLock, p)?;
+        let Some(f) = st.files.get(p) else {
+            return Ok(LockClaim::Missing);
+        };
+        if f.is_dir {
+            return Err(err(ErrorKind::InvalidName, p));
+        }
+        if f.locked {
+            return Ok(LockClaim::InUse);
+        }
+        if f.deny_read {
+            return Err(err(ErrorKind::PermissionDenied, p));
+        }
+        Ok(LockClaim::Claimed(self.lock_guard(&mut st, p)))
+    }
 }
 
 /// `Recycle` の偽実装（contracts/platform-fileops-recycle.md §2 の RB01〜RB03、data-model §1.2）。
@@ -1024,6 +1379,8 @@ impl Recycle for FakeRecycle {
 #[derive(Default)]
 pub struct FakePaths {
     fail: Mutex<HashMap<PathBuf, ErrorKind>>,
+    /// `data_dir` の値（既定は `None`：単位 #11）
+    data: Mutex<Option<PathBuf>>,
 }
 
 impl FakePaths {
@@ -1041,7 +1398,25 @@ impl FakePaths {
     }
 }
 
+impl FakePaths {
+    /// `data_dir()` の値を決める（None で解除）。
+    pub fn set_data_dir(&self, dir: Option<PathBuf>) {
+        *self.data.lock().unwrap_or_else(|e| e.into_inner()) = dir;
+    }
+
+    /// `data_dir()` が `dir` を返す `FakePaths`。
+    pub fn with_data_dir(dir: impl Into<PathBuf>) -> Self {
+        let p = Self::new();
+        p.set_data_dir(Some(dir.into()));
+        p
+    }
+}
+
 impl Paths for FakePaths {
+    fn data_dir(&self) -> Option<PathBuf> {
+        self.data.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     fn normalize(&self, p: &Path) -> Result<PathBuf, PlatformError> {
         let m = self.fail.lock().unwrap_or_else(|e| e.into_inner());
         match m.get(p) {
@@ -1225,6 +1600,78 @@ impl Renderer for RecordingRenderer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fw01_fake_watch_tracks_calls_and_live_ids() {
+        let mut watch = super::FakeWatch::new(std::sync::Arc::new(|_| {}));
+        use crate::watch::FsWatch;
+        use std::path::{Path, PathBuf};
+        let root = watch.watch(Path::new("C:/ws"), true).unwrap();
+        let folder = watch.watch(Path::new("C:/a"), false).unwrap();
+        assert_ne!(root, folder);
+        assert_eq!(
+            watch.calls(),
+            [("C:/ws".into(), true), ("C:/a".into(), false)]
+        );
+        assert_eq!(
+            watch.active(),
+            [
+                (root, PathBuf::from("C:/ws"), true),
+                (folder, PathBuf::from("C:/a"), false)
+            ]
+        );
+        watch.unwatch(root);
+        assert_eq!(watch.removed(), [root]);
+        assert!(watch.thread_running());
+        watch.shutdown();
+        assert!(!watch.thread_running());
+    }
+
+    #[test]
+    fn fw02_fake_watch_failure_does_not_register_a_target() {
+        use crate::{ErrorKind, watch::FsWatch};
+        let mut watch = super::FakeWatch::new(std::sync::Arc::new(|_| {}));
+        watch.fail_next(ErrorKind::PermissionDenied);
+        let dir = std::path::Path::new("C:/ws");
+        assert_eq!(
+            watch.watch(dir, true).unwrap_err().kind,
+            ErrorKind::PermissionDenied
+        );
+        assert!(watch.active().is_empty());
+        assert!(watch.watch(dir, true).is_ok());
+    }
+
+    #[test]
+    fn fw03_fake_watch_emits_one_event() {
+        use crate::watch::{WatchEvent, WatchId};
+        let (send, receive) = std::sync::mpsc::channel();
+        let watch =
+            super::FakeWatch::new(std::sync::Arc::new(move |event| send.send(event).unwrap()));
+        let event = WatchEvent::Changed {
+            id: WatchId(1),
+            changes: Vec::new(),
+            overflow: true,
+        };
+        watch.emit(event.clone());
+        assert_eq!(receive.try_recv(), Ok(event));
+        assert!(receive.try_recv().is_err());
+    }
+
+    #[test]
+    fn fw04_atomic_temp_names_use_the_save_suffix() {
+        use crate::fs::is_atomic_temp_name;
+        use std::ffi::OsStr;
+        for (name, expected) in [
+            ("a.rs.tmp-12345678", true),
+            ("a.rs.tmp-1234567", false),
+            ("a.tmp-1234567x", false),
+            ("x.tmp-00000000", true),
+            ("x.tmp-0123abcd", true),
+            ("a.tmp-12345678.rs", false),
+        ] {
+            assert_eq!(is_atomic_temp_name(OsStr::new(name)), expected, "{name}");
+        }
+    }
+
     use super::*;
     use crate::ui::PopupEntry;
 
@@ -1967,5 +2414,252 @@ mod ops_tests {
         fn assert_ss<T: Send + Sync>() {}
         assert_ss::<FakeRecycle>();
         let _: &dyn Recycle = &FakeRecycle::new(Arc::new(FakeFs::new()));
+    }
+}
+
+/// 単位 #11（contracts/platform-recovery.md §1.1 の PF01〜PF10）。
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    #[test]
+    fn pf01_create_lock_twice_is_already_exists() {
+        let fs = FakeFs::new();
+        let x = p(r"C:\d\r\a\lock");
+        let _h = fs.create_lock(&x, b"pid=1").unwrap();
+        let e = fs.create_lock(&x, b"pid=2").unwrap_err();
+        assert_eq!(e.kind, ErrorKind::AlreadyExists);
+        // 内容は 1 回目のまま
+        assert_eq!(fs.get(&x).unwrap(), b"pid=1");
+    }
+
+    #[test]
+    fn pf02_held_lock_is_in_use() {
+        let fs = FakeFs::new();
+        let x = p(r"C:\d\r\a\lock");
+        let _h = fs.create_lock(&x, b"pid=1").unwrap();
+        assert!(matches!(fs.try_claim_lock(&x), Ok(LockClaim::InUse)));
+        // 共有なし：読み取り・削除も共有違反
+        assert_eq!(
+            fs.read_file(&x, 100, &|_, _| {}).unwrap_err().kind,
+            ErrorKind::Locked
+        );
+        assert_eq!(fs.delete_file(&x).unwrap_err().kind, ErrorKind::Locked);
+    }
+
+    #[test]
+    fn pf03_drop_releases_the_lock() {
+        let fs = FakeFs::new();
+        let x = p(r"C:\d\r\a\lock");
+        let h = fs.create_lock(&x, b"pid=1").unwrap();
+        drop(h);
+        let Ok(LockClaim::Claimed(c)) = fs.try_claim_lock(&x) else {
+            panic!("expected Claimed");
+        };
+        // 確保している間は他が InUse（二重の確保をしない）
+        assert!(matches!(fs.try_claim_lock(&x), Ok(LockClaim::InUse)));
+        drop(c);
+        assert!(matches!(fs.try_claim_lock(&x), Ok(LockClaim::Claimed(_))));
+        // ファイルは残る
+        assert_eq!(fs.get(&x).unwrap(), b"pid=1");
+    }
+
+    #[test]
+    fn pf04_missing_lock_is_not_created() {
+        let fs = FakeFs::new();
+        let x = p(r"C:\d\r\a\lock");
+        assert!(matches!(fs.try_claim_lock(&x), Ok(LockClaim::Missing)));
+        assert!(!fs.exists(&x));
+    }
+
+    #[test]
+    fn pf05_append_rotates_when_asked() {
+        let fs = FakeFs::new();
+        let log = p(r"C:\d\logs\error.log");
+        let old = p(r"C:\d\logs\error.1.log");
+        fs.put(&log, b"old1\nold2\n".to_vec());
+        fs.put(&old, b"older\n".to_vec());
+        fs.append_locked(&log, &|size| size >= 5, &old, b"new\n", "m", 200)
+            .unwrap();
+        assert_eq!(fs.get(&old).unwrap(), b"old1\nold2\n");
+        assert_eq!(fs.get(&log).unwrap(), b"new\n");
+        // 回転しないときはそのまま追記
+        fs.append_locked(&log, &|_| false, &old, b"more\n", "m", 200)
+            .unwrap();
+        assert_eq!(fs.get(&log).unwrap(), b"new\nmore\n");
+        assert_eq!(fs.get(&old).unwrap(), b"old1\nold2\n");
+        assert_eq!(fs.appended(), ["new\n", "more\n"]);
+    }
+
+    #[test]
+    fn pf05b_append_creates_the_missing_parent_and_file() {
+        let fs = FakeFs::new();
+        let log = p(r"C:\d\UltraLightIDE\logs\error.log");
+        let old = p(r"C:\d\UltraLightIDE\logs\error.1.log");
+        fs.append_locked(&log, &|_| true, &old, b"a\n", "m", 1)
+            .unwrap();
+        assert_eq!(fs.get(&log).unwrap(), b"a\n");
+        assert!(!fs.exists(&old));
+        assert!(fs.stat(&p(r"C:\d\UltraLightIDE\logs")).unwrap().is_dir);
+    }
+
+    #[test]
+    fn pf06_deny_write_blocks_parts_and_changes_nothing() {
+        let fs = FakeFs::new();
+        let f = p(r"C:\d\recovery\a\tab-1.bin");
+        fs.put(&f, b"keep".to_vec());
+        fs.deny_write(r"C:\d\recovery\a");
+        let e = fs.write_atomic_parts(&f, &[b"x", b"y"]).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::PermissionDenied);
+        assert_eq!(fs.get(&f).unwrap(), b"keep");
+        assert!(fs.writes().is_empty());
+        let e = fs
+            .append_locked(&p(r"C:\d\recovery\a\l"), &|_| false, &p("r"), b"l", "m", 1)
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::PermissionDenied);
+        assert_eq!(
+            fs.create_lock(&p(r"C:\d\recovery\a\lock"), b"")
+                .unwrap_err()
+                .kind,
+            ErrorKind::PermissionDenied
+        );
+        // 他のフォルダは書ける。解除で書ける
+        fs.write_atomic_parts(&p(r"C:\d\recovery\b\m"), &[b"z"])
+            .unwrap();
+        fs.allow_write(Path::new(r"C:\d\recovery\a"));
+        fs.write_atomic_parts(&f, &[b"x"]).unwrap();
+        assert_eq!(fs.get(&f).unwrap(), b"x");
+    }
+
+    #[test]
+    fn pf07_parts_are_concatenated() {
+        let fs = FakeFs::new();
+        let f = p(r"C:\d\m.toml");
+        fs.write_atomic_parts(&f, &[b"ab", b"", b"cd", b"e"])
+            .unwrap();
+        assert_eq!(fs.get(&f).unwrap(), b"abcde");
+        assert_eq!(fs.part_counts(), [(f.clone(), 4)]);
+    }
+
+    #[test]
+    fn pf07b_default_methods_fall_back_or_report_unsupported() {
+        struct Plain(FakeFs);
+        impl FsOps for Plain {
+            fn read_file(
+                &self,
+                p: &Path,
+                l: u64,
+                f: &dyn Fn(u64, u64),
+            ) -> Result<FileRead, PlatformError> {
+                self.0.read_file(p, l, f)
+            }
+            fn stat(&self, p: &Path) -> Result<FileStat, PlatformError> {
+                self.0.stat(p)
+            }
+            fn write_atomic(
+                &self,
+                p: &Path,
+                b: &[u8],
+                e: Option<Baseline>,
+            ) -> Result<SaveOutcome, PlatformError> {
+                self.0.write_atomic(p, b, e)
+            }
+            fn list_dir(
+                &self,
+                p: &Path,
+                c: &mut dyn FnMut(Vec<DirEntry>),
+            ) -> Result<(), PlatformError> {
+                self.0.list_dir(p, c)
+            }
+        }
+        let f = p(r"C:\d\m.toml");
+        let plain = Plain(FakeFs::new());
+        plain.write_atomic_parts(&f, &[b"ab", b"cd"]).unwrap();
+        assert_eq!(plain.0.get(&f).unwrap(), b"abcd");
+        // 他の追加メソッドは既定で未対応（Io、50）
+        let e = plain.try_claim_lock(&f).unwrap_err();
+        assert_eq!((e.kind, e.code), (ErrorKind::Io, 50));
+        assert_eq!(plain.create_lock(&f, b"").unwrap_err().kind, ErrorKind::Io);
+        assert_eq!(plain.delete_file(&f).unwrap_err().kind, ErrorKind::Io);
+        assert_eq!(plain.remove_dir(&f).unwrap_err().kind, ErrorKind::Io);
+        let e = plain
+            .append_locked(&f, &|_| false, &f, b"x", "m", 1)
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Io);
+        assert!(FakePaths::new().data_dir().is_none());
+    }
+
+    #[test]
+    fn pf08_fail_next_fails_exactly_once() {
+        let fs = FakeFs::new();
+        let log = p(r"C:\d\logs\error.log");
+        fs.fail_next(FailOp::Append, ErrorKind::Locked);
+        let e = fs
+            .append_locked(&log, &|_| false, &p("r"), b"a\n", "m", 200)
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Locked);
+        assert!(fs.appended().is_empty() && !fs.exists(&log));
+        fs.append_locked(&log, &|_| false, &p("r"), b"b\n", "m", 200)
+            .unwrap();
+        assert_eq!(fs.appended(), ["b\n"]);
+        // 他の操作は別の台本
+        fs.fail_next(FailOp::WriteParts, ErrorKind::DiskFull);
+        assert_eq!(
+            fs.write_atomic_parts(&p(r"C:\d\x"), &[b"x"])
+                .unwrap_err()
+                .kind,
+            ErrorKind::DiskFull
+        );
+        assert!(fs.write_atomic_parts(&p(r"C:\d\x"), &[b"x"]).is_ok());
+    }
+
+    #[test]
+    fn pf09_delete_permanent_stops_at_an_open_lock() {
+        let fs = FakeFs::new();
+        let dir = p(r"C:\d\recovery\a");
+        fs.put(dir.join("manifest.toml"), b"m".to_vec());
+        let h = fs.create_lock(&dir.join("lock"), b"pid=1").unwrap();
+        let e = fs.delete_permanent(&dir).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Locked);
+        assert!(fs.exists(&dir.join("lock")));
+        // 開放後は消せる
+        drop(h);
+        fs.delete_permanent(&dir).unwrap();
+        assert!(!fs.exists(&dir));
+    }
+
+    #[test]
+    fn pf10_remove_dir_refuses_a_non_empty_folder() {
+        let fs = FakeFs::new();
+        let dir = p(r"C:\d\recovery\a");
+        fs.put(dir.join("tab-1.bin"), b"x".to_vec());
+        let e = fs.remove_dir(&dir).unwrap_err();
+        assert_eq!((e.kind, e.code), (ErrorKind::Io, 145));
+        assert!(fs.exists(&dir.join("tab-1.bin")));
+        // ファイル 1 つの削除、空になれば消える
+        fs.delete_file(&dir.join("tab-1.bin")).unwrap();
+        assert_eq!(
+            fs.delete_file(&dir.join("tab-1.bin")).unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+        fs.put_dir(&dir);
+        fs.remove_dir(&dir).unwrap();
+        assert!(!fs.exists(&dir));
+        assert_eq!(fs.remove_dir(&dir).unwrap_err().kind, ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn data_dir_is_configurable_and_fakes_are_send_sync() {
+        let paths = FakePaths::with_data_dir(r"C:\d\UltraLightIDE");
+        assert_eq!(paths.data_dir(), Some(p(r"C:\d\UltraLightIDE")));
+        paths.set_data_dir(None);
+        assert_eq!(paths.data_dir(), None);
+        fn assert_ss<T: Send + Sync>() {}
+        assert_ss::<FakeFs>();
+        assert_ss::<LockHandle>();
     }
 }

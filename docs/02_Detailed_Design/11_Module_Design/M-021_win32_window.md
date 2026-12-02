@@ -71,6 +71,27 @@
 | `WM_ENDSESSION`（`wParam=TRUE`） | 外部プロセスの終了（M-026）と退避フォルダの扱いを `handler` に任せ、戻ったら 0 |
 | `WM_DESTROY` | `PostQuitMessage(0)` |
 
+- 実装の注記（単位 #2）：
+  - `WM_CHAR`：上位サロゲートを保持して結合し、0x20 未満・0x7F を捨てて `char_input` へ（R-08）。`VK_PROCESSKEY`（0xE5）の key-down／key-up は `key_down`／`key_up` に渡さない（IME が処理中：A-029）。
+  - `WM_MOUSEWHEEL`／`WM_MOUSEHWHEEL`：画面座標をクライアントの DIP に直し、`MouseKind::Wheel` で渡す（Shift＋縦は `horizontal: true`）。`WM_TIMER`：`handler.timer(id)`。
+  - `WM_CAPTURECHANGED`（自分以外へ移った場合）：左ボタンの `Up` を合成して `mouse` に渡した後、`capture_lost` を呼ぶ。
+  - `WM_DPICHANGED` の全手順：(1) 保持 DPI を更新 → (2) 推奨矩形へ `SetWindowPos`（`SWP_NOZORDER｜SWP_NOACTIVATE`）→ (3) 描画器・テキストエンジンの `set_dpi` とレイアウトのキャッシュ・測定値の破棄 → (4) `handler.dpi_changed` → (5) 全体を無効化。単位 #1 の最小の処理（矩形の適用と無効化だけ）を完成させる（単位 #1 の A-025）。
+  - 測定時だけ（`ULIDE_PERF_READY`）：ウィンドウのプロパティ `ULIDE.EditorProbe` を付け、`WM_APP + 0x50`（`wParam`＝要求側の HWND、`lParam`＝行）で `handler.probe(line)` の結果を `WM_COPYDATA`（`dwData = 0x554C4944`）で返す。送信は `SendMessageTimeoutW(SMTO_ABORTIFHUNG, 1000 ms)`（測定側が止まっても IDE が止まらない：A-017、A-029）。入力ログ（`ULIDE_PERF_INPUT_LOG`）は `WM_KEYDOWN` の受信と `WM_PAINT` の転送完了を組にする（R-11）。
+  - 測定時だけ：`WM_APP + 0x51`（wParam＝DPI、lParam＝推奨矩形を i16 × 4）で `WM_DPICHANGED` と同じ処理を呼ぶ（`WM_DPICHANGED` はポインターを運ぶため別プロセスから送れない。perf の `dpi --simulate` が使う：specs/002 A-032）。
+- 実装の注記（単位 #3）：
+  - 後回しのダイアログ（`request_dialog`）は待ち行列（FIFO）に積み、ハンドラーの借用を外してから 1 件ずつ実行する。ダイアログの表示中は次を出さない（終わってから次を実行）。
+  - `WM_APP_NOTIFY`（`WM_APP + 0x01`）→ `handler.notified()`。ハンドラーを借用中に届いた場合は、その場で呼ばず再ポストする。
+  - `.opened` イベント（測定用）は `EndPaint` の直後に出す。
+- 実装の注記（単位 #4：specs/004-tab-management R-09）：マウスの出入りとホバー。`WM_MOUSEMOVE` で `TrackMouseEvent(TME_LEAVE)` を一度だけ開始する（フラグ）。`track_mouse(true)` が呼ばれたときは `TME_HOVER｜TME_LEAVE`（`HOVER_DEFAULT`）。`WM_MOUSELEAVE` は最後の位置で `mouse(Leave)`、`WM_MOUSEHOVER` は `mouse(Hover)` を渡す。タイマーは使わない。
+- 実装の注記（単位 #5：specs/005-clipboard-ime）：
+  - 変換中の文字列の確定（仮置き I-22）：`WM_LBUTTONDOWN`／`WM_RBUTTONDOWN`／`WM_MBUTTONDOWN` と `WM_KILLFOCUS` では、ハンドラーを呼ぶ**前**に、変換中なら `ImmNotifyIME(CPS_COMPLETE)` で確定する（A-015）。controller が `complete()` を呼ぶ形にはしない。
+  - `WM_SETFOCUS`／`WM_KILLFOCUS` は `handler.focus_changed(win, bool)` を呼ぶ（上表の `handler.focus` に代わる：M-020 §4.1）。`WM_IME_*` は `ime.rs`（M-023）へ委譲し、`handler.ime(win, ImeEvent)`・`ime_char_rect` に変換する。
+  - `ImeControl::complete()` は後回し処理：フラグ `ime_complete` を立て、`run_deferred` の**最初**に処理する（ハンドラーの借用中に `ImmNotifyIME` を呼んで `WM_IME_*` が再入するのを避ける：A-015）。
+  - 測定時だけ：`WM_APP + 0x52`（`WM_IME_OPEN`：wParam＝1 で IME をオン、0 で元に戻す。perf の `ime` と E91〜E99 が使う）。`0x51` は上の DPI の模擬（`WM_SIM_DPI`）が使っているため `0x52` にした（A-019：specs/005-clipboard-ime/assumptions.md）。
+- 実装の注記（単位 #11：specs/011-recovery-errlog R-13、R-16、A-011、A-030）：
+  - `WM_QUERYENDSESSION` は `handler.session_ending(win)`（M-020）を呼んでから `TRUE` を返す。ハンドラーを借用できないときは何もせず、ダイアログも出さずに `TRUE`。`WM_ENDSESSION(TRUE)` では退避をしない（ロックはプロセスの終了で外れ、退避フォルダは残る：M-014 §4.9）。
+  - 測定時だけ（`ULIDE_PERF_READY`）：`WM_APP + 0x54`（内部エラーの注入。wParam 1＝画面の処理（ハンドラーの中）で `panic!`、2＝Io のワーカーで `panic!` するジョブを出す）→ `handler.perf_fault(win, wParam)`。AC-013 の内部エラー（E-901 とパニックの記録：M-015 §4.4）を決定的に再現するために使う。測定時でなければ既定の処理に渡す。`0x53` までは使用済みのため `0x54`。
+
 ### 4.5 `Window` トレイトの実装
 | メソッド | 実装 |
 | -- | -- |

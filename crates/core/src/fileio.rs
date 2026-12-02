@@ -107,6 +107,8 @@ pub enum SaveTarget {
 pub enum SaveDecision {
     /// 保存先を選ばせる（新規、または読み取り専用：M-21）
     NeedPath,
+    /// 競合したファイルに書く前に C-006 で確認する（M-009 §4.2）。
+    NeedConfirmExternal,
     /// ワーカーへ渡せる
     Ready(SaveJob),
 }
@@ -139,6 +141,9 @@ pub fn plan_save(tab: &mut Tab, target: SaveTarget, check_external: bool) -> Sav
             let Some(path) = tab.path.clone() else {
                 return SaveDecision::NeedPath;
             };
+            if check_external && (tab.conflict || tab.confirm_on_next_save) {
+                return SaveDecision::NeedConfirmExternal;
+            }
             (path, if check_external { tab.baseline } else { None })
         }
         SaveTarget::SaveAs(path) => (path, None),
@@ -221,8 +226,25 @@ mod tests {
     fn ready(d: SaveDecision) -> SaveJob {
         match d {
             SaveDecision::Ready(j) => j,
-            SaveDecision::NeedPath => panic!("expected Ready"),
+            SaveDecision::NeedPath | SaveDecision::NeedConfirmExternal => panic!("expected Ready"),
         }
+    }
+
+    #[test]
+    fn tr14_overwrite_with_pending_confirmation_requires_approval() {
+        let fs = FakeFs::new();
+        let mut tab = open(&fs, b"before");
+        assert!(matches!(
+            plan_save(&mut tab, SaveTarget::Overwrite, true),
+            SaveDecision::Ready(_)
+        ));
+        tab.confirm_on_next_save = true;
+        assert!(matches!(
+            plan_save(&mut tab, SaveTarget::Overwrite, true),
+            SaveDecision::NeedConfirmExternal
+        ));
+        let approved = ready(plan_save(&mut tab, SaveTarget::Overwrite, false));
+        assert_eq!(approved.expected, None);
     }
 
     // ---- BRL-001：開く可否（L01〜L20） ----

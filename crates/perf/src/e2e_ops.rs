@@ -77,11 +77,14 @@ pub struct ThreadCounts {
     pub app: u32,
     io: u32,
     scan: u32,
+    /// 単位 #10 の監視のスレッド（`ulide-fswatch`。ワークスペースか外のタブがあるときだけ 1 つ）
+    pub watch: u32,
 }
 
 impl ThreadCounts {
+    /// アプリのスレッドは io・scan の 1 つずつと、あれば監視の 1 つだけ
     pub fn stable_workers(self) -> bool {
-        self.app == 2 && self.io == 1 && self.scan == 1
+        self.io == 1 && self.scan == 1 && self.watch <= 1 && self.app == 2 + self.watch
     }
 }
 
@@ -114,6 +117,7 @@ pub fn thread_counts(pid: u32) -> Option<ThreadCounts> {
                             counts.app += u32::from(name.starts_with(&prefix));
                             counts.io += u32::from(name == b"ulide-worker-io".map(u16::from));
                             counts.scan += u32::from(name == b"ulide-worker-scan".map(u16::from));
+                            counts.watch += u32::from(name == b"ulide-fswatch".map(u16::from));
                             let _ = LocalFree(Some(HLOCAL(description.0.cast())));
                         }
                         counts.total += 1;
@@ -141,12 +145,24 @@ pub fn launch_ws<'a>(
     ws: &Path,
     log: Option<&Path>,
 ) -> Result<Ed<'a>, String> {
+    launch_ws_env(exe, shots, ws, log, &[])
+}
+
+/// `launch_ws` に環境変数を足す（単位 #10：E178 は監視を作らない `ULIDE_PERF_WATCH_OFF=1` で行う）
+pub fn launch_ws_env<'a>(
+    exe: &Path,
+    shots: Option<&'a Path>,
+    ws: &Path,
+    log: Option<&Path>,
+    extra: &[(&str, &str)],
+) -> Result<Ed<'a>, String> {
     let ws_s = ws.to_string_lossy().into_owned();
     let log_s = log.map(|l| l.to_string_lossy().into_owned());
     let mut env: Vec<(&str, &str)> = vec![(THEME_ENV, "light"), (WORKSPACE_ENV, &ws_s)];
     if let Some(l) = &log_s {
         env.push((proc::INPUT_LOG_ENV, l));
     }
+    env.extend_from_slice(extra);
     let mut ed = Ed::launch_bare(exe, shots, &env)?;
     ed.theme = &LIGHT;
     ed.wait("the workspace root is listed", OPEN_MS, |f| {
@@ -172,7 +188,7 @@ pub fn focus_tree(ed: &Ed) -> Result<(), String> {
     Err("F6 did not move the focus to the tree".into())
 }
 
-fn tree_of(f: &Full) -> Result<&TreeInfo, String> {
+pub(crate) fn tree_of(f: &Full) -> Result<&TreeInfo, String> {
     f.tree
         .as_ref()
         .ok_or_else(|| format!("the probe's tree is null: {}", f.brief()))
@@ -601,7 +617,7 @@ pub fn kids(t: &TreeInfo, parent: &str) -> Vec<(String, bool)> {
         .collect()
 }
 
-fn kid_names(t: &TreeInfo, parent: &str) -> Vec<String> {
+pub(crate) fn kid_names(t: &TreeInfo, parent: &str) -> Vec<String> {
     kids(t, parent).into_iter().map(|(n, _)| n).collect()
 }
 
@@ -613,7 +629,7 @@ fn has_row(f: &Full, name: &str) -> bool {
 }
 
 /// ツリーの要約（失敗の detail 用。名前と状態だけ。パス・内容は含まない）
-fn tb(f: &Full) -> String {
+pub(crate) fn tb(f: &Full) -> String {
     match &f.tree {
         None => format!("tree null; {}", f.ops_brief()),
         Some(t) => {
@@ -636,20 +652,20 @@ fn tb(f: &Full) -> String {
     }
 }
 
-fn tap(ed: &Ed, vk: VIRTUAL_KEY) -> Result<(), String> {
+pub(crate) fn tap(ed: &Ed, vk: VIRTUAL_KEY) -> Result<(), String> {
     ed.fg()?;
     input::tap(vk);
     Ok(())
 }
 
-fn chord(ed: &Ed, mods: Mods, vk: VIRTUAL_KEY) -> Result<(), String> {
+pub(crate) fn chord(ed: &Ed, mods: Mods, vk: VIRTUAL_KEY) -> Result<(), String> {
     ed.fg()?;
     input::chord(mods, vk);
     Ok(())
 }
 
 /// probe の `tree` が条件を満たすまで待つ。失敗の detail にはツリーの要約を付ける
-fn wait_tree(
+pub(crate) fn wait_tree(
     ed: &Ed,
     what: &str,
     ms: u64,
@@ -660,7 +676,7 @@ fn wait_tree(
 }
 
 /// 操作が終わる（`tree.op = none`・ダイアログなし）まで待つ
-fn wait_idle(ed: &Ed, what: &str, ms: u64) -> Result<Full, String> {
+pub(crate) fn wait_idle(ed: &Ed, what: &str, ms: u64) -> Result<Full, String> {
     wait_tree(ed, what, ms, |t, f| t.op == "none" && f.dialog.is_none())
 }
 
@@ -729,7 +745,7 @@ fn prep(ed: &Ed) -> Result<(), String> {
 }
 
 /// エディタにフォーカスがあるようにする（ツリーにフォーカスが無く名前検索が閉じている。F6 で巡回。最大 4 回）
-fn focus_editor(ed: &Ed) -> Result<(), String> {
+pub(crate) fn focus_editor(ed: &Ed) -> Result<(), String> {
     for _ in 0..4 {
         let f = ed.full()?;
         let qo_open = f.quick_open.as_ref().is_some_and(|q| q.open);
@@ -743,7 +759,7 @@ fn focus_editor(ed: &Ed) -> Result<(), String> {
 }
 
 /// 行 `name` を選び、展開して読み込みが済むまで待つ（展開済みなら何もしない）
-fn expand_row(ed: &Ed, name: &str) -> Result<Full, String> {
+pub(crate) fn expand_row(ed: &Ed, name: &str) -> Result<Full, String> {
     let f = select_row(ed, name)?;
     if tree_of(&f)?
         .row(name)
@@ -764,7 +780,7 @@ fn expand_row(ed: &Ed, name: &str) -> Result<Full, String> {
 }
 
 /// 行 `name` を選び、展開していれば折りたたむ
-fn collapse_row(ed: &Ed, name: &str) -> Result<Full, String> {
+pub(crate) fn collapse_row(ed: &Ed, name: &str) -> Result<Full, String> {
     let f = select_row(ed, name)?;
     if !tree_of(&f)?.row(name).is_some_and(|r| r.expanded) {
         return Ok(f);
@@ -787,7 +803,12 @@ fn set_input(ed: &Ed, kind: &str, text: &str) -> Result<Full, String> {
 }
 
 /// 親（`parent` の行。None はルート）に名前 `name` のファイル／フォルダを作る。Enter の後、行が出て操作が終わるまで待つ
-fn create_item(ed: &Ed, parent: Option<&str>, folder: bool, name: &str) -> Result<Full, String> {
+pub(crate) fn create_item(
+    ed: &Ed,
+    parent: Option<&str>,
+    folder: bool,
+    name: &str,
+) -> Result<Full, String> {
     focus_tree(ed)?;
     match parent {
         Some(p) => select_row(ed, p)?,
@@ -805,7 +826,7 @@ fn create_item(ed: &Ed, parent: Option<&str>, folder: bool, name: &str) -> Resul
 }
 
 /// 行 `old` を F2 で `new` に変える。Enter の後、新しい行が出て古い行が消え、操作が終わるまで待つ
-fn rename_item(ed: &Ed, old: &str, new: &str) -> Result<Full, String> {
+pub(crate) fn rename_item(ed: &Ed, old: &str, new: &str) -> Result<Full, String> {
     select_row(ed, old)?;
     tap(ed, VK_F2)?;
     wait_editing(ed, "rename", None, 3000)?;
@@ -817,7 +838,7 @@ fn rename_item(ed: &Ed, old: &str, new: &str) -> Result<Full, String> {
 }
 
 /// 行 `name` を Delete → C-007 → Alt+D（ごみ箱へ）。行が消えて操作が終わるまで待つ
-fn recycle_item(ed: &Ed, name: &str) -> Result<Full, String> {
+pub(crate) fn recycle_item(ed: &Ed, name: &str) -> Result<Full, String> {
     select_row(ed, name)?;
     tap(ed, VK_DELETE)?;
     approve_delete(ed, "C-007")?;
@@ -827,14 +848,14 @@ fn recycle_item(ed: &Ed, name: &str) -> Result<Full, String> {
 }
 
 /// Ctrl+P で名前検索を開く
-fn open_qo(ed: &Ed) -> Result<Full, String> {
+pub(crate) fn open_qo(ed: &Ed) -> Result<Full, String> {
     chord(ed, Mods::CTRL, VK_P)?;
     ed.wait("Ctrl+P opens the quick-open", WAIT_MS, |f| {
         f.quick_open.as_ref().is_some_and(|q| q.open)
     })
 }
 
-fn close_qo(ed: &Ed) -> Result<Full, String> {
+pub(crate) fn close_qo(ed: &Ed) -> Result<Full, String> {
     tap(ed, VK_ESCAPE)?;
     ed.wait("the quick-open closes", WAIT_MS, |f| {
         f.quick_open.as_ref().is_none_or(|q| !q.open)
@@ -874,7 +895,7 @@ fn query_candidates(ed: &Ed, text: &str, want: &[&str]) -> Result<Full, String> 
 }
 
 /// 画面を取り込んで判定する：待ち → 取り込み → 判定。失敗なら間隔を置いて取り直す。最後の画像は `--shots` に保存する
-fn shoot(ed: &Ed, id: &str, mut f: impl FnMut(&Shot, &Full, f64) -> R) -> R {
+pub(crate) fn shoot(ed: &Ed, id: &str, mut f: impl FnMut(&Shot, &Full, f64) -> R) -> R {
     sleep(FIRST_WAIT);
     let mut last = String::from("no capture");
     for attempt in 0..ATTEMPTS {
@@ -2063,7 +2084,9 @@ fn run_group_n(mut ed: Ed, nr: &NoRecycle, bin: &RecycleGuard) -> Result<Vec<Ste
 fn group_b(exe: &Path, shots: Option<&Path>) -> Result<Vec<Step>, String> {
     let ws = OpsWs::create()?;
     let bin = RecycleGuard::new(&ws.root)?;
-    let ed = launch_ws(exe, shots, &ws.root, None)?;
+    // E178 は「外で消えたのにツリーに残っている行」を前提にする。単位 #10 の監視があると行は 1 秒足らずで消えるので、
+    // この起動は監視を作らない（`ULIDE_PERF_WATCH_OFF=1`）。監視との組み合わせは `e2e --only watch` の E205 が見る
+    let ed = launch_ws_env(exe, shots, &ws.root, None, &[("ULIDE_PERF_WATCH_OFF", "1")])?;
     run_group_b(ed, &ws, &bin)
 }
 
@@ -2334,6 +2357,7 @@ mod tests {
             app: 2,
             io: 1,
             scan: 1,
+            watch: 0,
         };
         assert!(
             threads_verdict(
@@ -2353,6 +2377,22 @@ mod tests {
         assert!(threads_verdict(before, leaked).is_err());
         assert!(threads_verdict(leaked, leaked).is_err());
         assert!(threads_verdict(before, ThreadCounts { scan: 0, ..before }).is_err());
+        // 単位 #10：監視のスレッドが 1 つあるのは安定（io・scan に加えて 3）。2 つは漏れ
+        let watched = ThreadCounts {
+            app: 3,
+            watch: 1,
+            ..before
+        };
+        assert!(watched.stable_workers());
+        assert!(threads_verdict(watched, watched).is_ok());
+        assert!(
+            !ThreadCounts {
+                app: 4,
+                watch: 2,
+                ..before
+            }
+            .stable_workers()
+        );
     }
 
     #[test]

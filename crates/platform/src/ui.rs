@@ -21,7 +21,7 @@ pub struct SizeDip {
 }
 
 /// 矩形（DIP）。左・上は含み、右・下は含まない。
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RectDip {
     pub x: f32,
     pub y: f32,
@@ -455,6 +455,9 @@ pub struct TabProbeItem {
     pub rect: RectDip,
     /// ディスク上に無い（EX-019：単位 #9）
     pub missing: bool,
+    pub conflict: bool,
+    pub confirm_next: bool,
+    pub hash: Option<u64>,
     /// ツールチップのパスの親フォルダの名前（最後の 1 要素だけ。パス全体は含めない：原則 V、単位 #9）
     pub tooltip_dir: String,
 }
@@ -725,6 +728,8 @@ pub enum PerfMark {
     Candidates,
     /// ツリーのファイル操作（作成・名前変更・削除・名前入力）の結果を反映した（単位 #9）
     TreeOp,
+    /// 外部変更をタブまたはツリーに反映した（単位 #10）。
+    FsApply,
 }
 
 /// 描画器（`WindowHandler::paint` の間だけ有効）。
@@ -845,6 +850,109 @@ pub trait WindowHandler {
     fn probe_popup(&self) -> Option<PopupProbe> {
         None
     }
+
+    fn probe_watch(&self) -> Option<WatchProbe> {
+        None
+    }
+    fn probe_conflict_bar(&self) -> Option<ConflictBarProbe> {
+        None
+    }
+    fn perf_force_overflow(&mut self) {}
+
+    // ---- 単位 #11 の追加（既定は何もしない：specs/011-recovery-errlog/data-model.md §1.4） ----
+
+    /// `WM_QUERYENDSESSION`（M-021）：セッションの終了の前に、未保存の退避を済ませる機会。
+    fn session_ending(&mut self, win: &dyn Window) {
+        let _ = win;
+    }
+    /// 測定時だけ（`ULIDE_PERF_READY`）：故障の注入（`WM_APP + 0x54`）。`kind` は測定用の種類。
+    fn perf_fault(&mut self, win: &dyn Window, kind: u32) {
+        let _ = (win, kind);
+    }
+    /// 測定時だけ：退避・復元の要約（probe の JSON に `recovery` として足す）。
+    fn probe_recovery(&self) -> Option<RecoveryProbe> {
+        None
+    }
+    /// 測定時だけ：エラーログの要約（probe の JSON に `errlog` として足す）。
+    fn probe_errlog(&self) -> Option<ErrlogProbe> {
+        None
+    }
+}
+
+/// 測定時だけ：退避・復元の要約（単位 #11。パス・内容は含めない：FR-035）。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RecoveryProbe {
+    /// 退避が使える（W-101 でない）
+    pub enabled: bool,
+    /// 自分のフォルダを作った
+    pub dir: bool,
+    /// 目録のエントリ数（UI 側の写し）
+    pub entries: u32,
+    /// `TIMER_SNAPSHOT` が動いている
+    pub armed: bool,
+    /// `TIMER_SNAPSHOT` の発火の累計
+    pub timer_fires: u64,
+    /// 退避の書き込みの成功の累計（タブ単位）
+    pub writes: u64,
+    /// エントリの削除の累計
+    pub removes: u64,
+    /// 退避の失敗の累計
+    pub failures: u64,
+    /// 退避が必要なタブの数（変わったか＝true）
+    pub pending: u32,
+    /// 書き込み中のタブの数
+    pub in_flight: u32,
+    /// 直前の発火の UI 側の処理時間（µs）
+    pub ui_us_last: u32,
+    /// 直前の `SnapshotBatch` のワーカーの時間（ms）
+    pub worker_ms_last: f32,
+    /// 最後の編集の受信 → 結果の受信（ms：A-017）
+    pub key_to_done_ms_last: f32,
+    /// 復元確認の残り
+    pub candidates: u32,
+    /// 起動時の確認（R-04）を終えた
+    pub scan_done: bool,
+}
+
+/// 測定時だけ：エラーログの要約（単位 #11。パス・内容は含めない：FR-035）。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ErrlogProbe {
+    /// ログのスレッドが動いている
+    pub thread: bool,
+    pub records: u64,
+    pub written: u64,
+    pub dropped: u64,
+    pub suppressed: u64,
+    /// 記録の依頼の最大時間（µs）
+    pub record_us_max: u32,
+    /// 記録の依頼の直近 64 回の p95（µs、SC-014）
+    pub record_us_p95: u32,
+    /// 書き込みの最大時間（ms）
+    pub write_ms_max: f32,
+    /// 最後の書き込みの時間（ms）
+    pub write_ms_last: f32,
+}
+
+/// 外部変更の監視の計数（単位 #10）。パス・名前は含めない。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WatchProbe {
+    pub thread: bool,
+    pub targets: u32,
+    pub root_ok: bool,
+    pub batches: u64,
+    pub overflows: u64,
+    pub stat_jobs: u64,
+    pub reloads: u64,
+    pub dir_reloads: u64,
+}
+
+/// 競合バーの表示と操作矩形（単位 #10）。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConflictBarProbe {
+    pub visible: bool,
+    pub busy: bool,
+    pub keep: RectDip,
+    pub reload: RectDip,
 }
 
 /// 測定時だけ：ポップアップメニューの要約（見出しの文言は含めない：単位 #9、CM06・CM07）。

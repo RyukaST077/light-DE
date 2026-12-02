@@ -17,8 +17,8 @@ Derived from `docs/`. One row per feature unit. Run `/feature-specify <unit>` to
 | 7 | ファイル内検索・置換（FNC-021） | 05 §3.1／01 FR-028、029、BRL-012／SCR-003／M-007 | ✅ | ✅ | ✅ | ✅ E2E 122/122。SC-005（findperf sync p95 44.84〜53.41 ms ＞ 16.7）は全画面の描き直しの費用が原因のため #16 に引き継ぎ（PO 判断 2026-11-30） | specs/007-find-replace |
 | 8 | ワークスペース・ファイルツリー・ファイル名検索（FNC-009〜011） | 05 §3.1／01 FR-010〜014、BRL-011／SCR-002、SCR-016／M-011、M-031 | ✅ | ✅ | ✅ | ✅（T053・T063〜T065 合格：2026-11-30、E134〜E158 25/25・全体 147/147、treeperf TP1〜TP5 PASS、idle/latency --s2 PASS、exe 1,385,472 B。e2e-report.md） | specs/008-workspace-file-tree |
 | 9 | ツリーからのファイル操作：作成・名前変更・削除（FNC-025〜027） | 05 §3.1／01 FR-042〜047、BRL-009／SCR-012、SCR-013／IF-004 | ✅ | ✅ | ✅ | ✅ 62/62（2026-12-02）。全体 E2E 182/182、基準機で TO1〜TO9・S1/S2 idle・S2 入力遅延・コールド起動・exe サイズが合格。e2e-report.md 参照 | specs/009-tree-file-ops |
-| 10 | 外部変更の検知・反映（FNC-028） | 05 §3.1／01 FR-048〜051、BRL-005／SCR-010、SCR-011／IF-002／M-012、M-027 | ✅ | ✅ | ✅ | ☐ | specs/010-external-change |
-| 11 | 未保存内容の退避・復元とエラーログ（FNC-006〜008） | 05 §3.1／01 FR-006〜009、NFR-011／SCR-007／M-014、M-015／TBL-002〜004 | ✅ | ✅ | ✅ | ☐ | specs/011-recovery-errlog |
+| 10 | 外部変更の検知・反映（FNC-028） | 05 §3.1／01 FR-048〜051、BRL-005／SCR-010、SCR-011／IF-002／M-012、M-027 | ✅ | ✅ | ✅ | ✅（E2E 207/207、watchperf 全 PASS。コールド起動 64.7 ms） | specs/010-external-change |
+| 11 | 未保存内容の退避・復元とエラーログ（FNC-006〜008） | 05 §3.1／01 FR-006〜009、NFR-011／SCR-007／M-014、M-015／TBL-002〜004 | ✅ | ✅ | ✅ | ✅（E2E 231/231、recoveryperf RP1〜RP9 全 PASS、recoverykill 20/20。exe +235.5 KB（SC-015 は PO 判断で ≤ 250 KB）） | specs/011-recovery-errlog |
 | 12 | ターミナル（FNC-004、029〜032） | 05 §3.1／01 FR-005、052〜060、NFR-008〜010／SCR-014／IF-001／M-017〜019、M-026、M-032 | ✅ | ☐ | ☐ | ☐ | specs/013-integrated-terminal |
 | 13 | 設定・テーマ・フォント（FNC-033、035） | 05 §3.1／01 FR-061、062、064〜067、BRL-016／SCR-004／IF-008／M-013／TBL-001 | ☐ | ☐ | ☐ | ☐ | - |
 | 14 | 終了処理と複数起動（FNC-003、005） | 05 §3.1／01 FR-003、004、069、BRL-006、BRL-015／SCR-005、SCR-006／M-016 | ☐ | ☐ | ☐ | ☐ | - |

@@ -6,6 +6,7 @@ disable-model-invocation: true
 user-invocable: true
 allowed-tools: Bash(node ${CLAUDE_SKILL_DIR}/scripts/extract_css_tokens.cjs *)
 model: sonnet
+effort: medium
 ---
 
 # extract-design

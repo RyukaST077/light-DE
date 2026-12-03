@@ -1,5 +1,7 @@
 ---
 name: quality-preflight
+model: haiku
+effort: low
 description: Build a compact checklist from relevant past failures before code, test, config, bug-fix, or refactoring work. Route Active Lessons mechanically and avoid loading incident reports unless risk requires detail.
 allowed-tools: Bash(node ${CLAUDE_SKILL_DIR}/scripts/quality-context.cjs *)
 ---

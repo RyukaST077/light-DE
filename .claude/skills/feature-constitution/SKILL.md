@@ -9,6 +9,7 @@ metadata:
 user-invocable: true
 disable-model-invocation: false
 model: opus
+effort: high
 ---
 
 

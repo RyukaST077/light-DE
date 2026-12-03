@@ -1,7 +1,8 @@
 ---
 name: quality-gate
 description: Before completion, verify the current diff against cached prevention checks with targeted hunks and compact test output. Fork large or high-risk reviews and report READY or NOT READY with evidence.
-model: opus
+model: sonnet
+effort: medium
 ---
 
 # Quality Gate

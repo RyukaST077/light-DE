@@ -1,5 +1,7 @@
 ---
 name: save-knowledge
+model: sonnet
+effort: medium
 description: Write a structured trouble report and Active Lesson only inside a recording fork. In the main session, delegate explicit recording requests to `record-trouble` instead.
 allowed-tools: Bash(node ${CLAUDE_SKILL_DIR}/scripts/new-knowledge.cjs *), Bash(node ${CLAUDE_SKILL_DIR}/scripts/append-index.cjs *), Bash(node ${CLAUDE_SKILL_DIR}/scripts/update-active-lessons.cjs *)
 ---

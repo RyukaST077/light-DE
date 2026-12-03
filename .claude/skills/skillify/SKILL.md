@@ -2,6 +2,7 @@
 name: skillify
 description: 現在の Claude Code 会話で実施した作業を、再利用可能な Skill（.claude/skills/<name>/）として切り出すための Skill。会話コンテキストからの自動抽出 → ユーザへの対話ヒアリング → 名前・構造の提案 → ドラフト生成 → 承認 → ファイル書き出し、までを一連でガイドする。ユーザが「この会話での作業をSkill化して」「いまやった作業をSkillにして」「この手順を再利用可能にして」などと言ったら起動する。新規 Skill 作成専用（既存 Skill の編集では使わない）。
 model: sonnet
+effort: medium
 ---
 
 # 目的

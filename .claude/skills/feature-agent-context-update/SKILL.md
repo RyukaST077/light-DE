@@ -7,6 +7,8 @@ metadata:
   source: agent-context:commands/speckit.agent-context.update.md
 user-invocable: true
 disable-model-invocation: false
+model: haiku
+effort: low
 ---
 
 # Update Coding Agent Context

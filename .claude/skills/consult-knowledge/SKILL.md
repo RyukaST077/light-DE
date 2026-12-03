@@ -1,5 +1,7 @@
 ---
 name: consult-knowledge
+model: sonnet
+effort: medium
 description: On errors, failed tests/builds, crashes, timeouts, misconfiguration, or requests to search past troubles, query `knowledge/` before investigating and reuse only verified relevant fixes.
 allowed-tools: Bash(node ${CLAUDE_SKILL_DIR}/scripts/search-knowledge.cjs *)
 ---

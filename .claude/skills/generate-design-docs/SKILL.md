@@ -4,6 +4,7 @@ description: 既存コードベース（および docs/00_As_Is/ の現状調査
 disable-model-invocation: true
 user-invocable: true
 model: sonnet
+effort: medium
 ---
 
 # generate-design-docs

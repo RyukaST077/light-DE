@@ -1,5 +1,7 @@
 ---
 name: record-trouble
+model: haiku
+effort: low
 description: When the user explicitly asks to save a resolved error or failure as project knowledge, launch the recording fork so the main session does not draft the report inline.
 allowed-tools: Bash(node ${CLAUDE_PROJECT_DIR}/.claude/hooks/knowledge-fork-launch.cjs *)
 ---

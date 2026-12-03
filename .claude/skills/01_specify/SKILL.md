@@ -1,5 +1,7 @@
 ---
 name: 01_specify
+model: opus
+effort: high
 description: シニアBA（ビジネスアナリスト）として、ユーザーとの対話から要件定義書（01_Requirements.md）と業務フロー／業務ルール定義（02_Business_Process.md）をフェーズ制・確認ゲート方式で作成するスキル。不明点はAIの推奨案で仮置き（ASSUMPTION）して作業を止めずに進め、各ゲートで推奨案を一括承認してもらう（個別の質問は推奨案を出せない事項に限る）。BP/BRL/EX→BREQ→FR→ACのトレーサビリティを担保する。ユーザが「要件定義をしたい」「要件をまとめたい」「業務プロセスを整理したい」「仕様化して」「specifyして」と言ったら起動する。
 disable-model-invocation: true
 user-invocable: true

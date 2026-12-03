@@ -163,6 +163,7 @@ const claudeArgs = [
   '--fork-session',
   // Recording is execution work (drafting a report from a resolved trouble): run it on Sonnet.
   '--model', 'sonnet',
+  '--effort', 'medium',
   '--permission-mode', 'bypassPermissions',
 ];
 // Node requires .cmd/.bat files to run through a Windows command shell. All shell-visible args are

@@ -1,5 +1,7 @@
 ---
 name: 00_analyze
+model: sonnet
+effort: high
 description: 既存システムのコードベースを調査し、現状（As-Is）インベントリを docs/00_As_Is/ に作成するリバースエンジニアリング・スキル。技術スタック／コード構成／エントリポイント／データ／外部連携／品質・負債を証拠ベース（ファイルパス根拠付き）で棚卸しし、後続の generate-design-docs（設計書リバース生成）や影響調査の土台を作る。ユーザが「現状分析して」「既存システムを調査して」「コードベースを分析して」「as-is をまとめて」「00_analyze を実行して」と言ったら起動する。
 disable-model-invocation: true
 user-invocable: true

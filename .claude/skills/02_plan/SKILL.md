@@ -1,5 +1,7 @@
 ---
 name: 02_plan
+model: opus
+effort: high
 description: 要件定義書（01_Requirements.md）と業務プロセス定義書（02_Business_Process.md）を入力に、アーキテクチャ設計書・基本設計書・機能一覧の3点を、フェーズ制・確認ゲート方式で作成するスキル。不明点はAIの推奨案で仮置き（ASSUMPTION）して作業を止めずに進め、各ゲートで推奨案を一括承認してもらう（個別の質問は推奨案を出せない事項に限る）。要件とのトレーサビリティ（BREQ/FR/NFR/CON）と ADR による技術選定根拠の記録を強制する。ユーザが「アーキテクチャ設計をして」「基本設計を作って」「機能一覧を作成して」「要件定義から設計フェーズに進めたい」「02_plan を実行して」と言ったら起動する。
 disable-model-invocation: true
 user-invocable: true

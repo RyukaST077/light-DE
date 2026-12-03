@@ -1,5 +1,7 @@
 ---
 name: 03_detail_design
+model: opus
+effort: high
 description: 機能一覧（05_Feature_List.md）を起点に、データ設計・画面設計・外部IF設計・モジュール設計の詳細設計書を、フェーズ制・確認ゲート方式で作成するスキル。不明点はAIの推奨案で仮置き（ASSUMPTION）して作業を止めずに進め、各ゲートで推奨案を一括承認してもらう（個別の質問は推奨案を出せない事項に限る）。上位設計とのトレーサビリティ（FNC/SCR/RPT/IF/BAT）を維持し、実装可能な粒度で出力する。ユーザが「詳細設計を作って」「データ設計/画面設計/IF設計/モジュール設計を作成して」「テーブル定義を書いて」「03_detail_design を実行して」と言ったら起動する。
 disable-model-invocation: true
 user-invocable: true

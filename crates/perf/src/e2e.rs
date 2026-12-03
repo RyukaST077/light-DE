@@ -676,16 +676,28 @@ impl Ctx<'_> {
         if !self.prep() {
             return self.fail("E13", "could not bring the window to the foreground");
         }
-        let before = self.ide.children();
+        // 単位 #12：E04 で開いたシェル（E05 で隠しただけ）は動いたまま。IDE の終了でシェル・conhost も終わる
+        let pids: Vec<(u32, String)> = proc::list_processes()
+            .into_iter()
+            .filter(|(_, ppid, _)| *ppid == self.ide.pid)
+            .map(|(pid, _, name)| (pid, name))
+            .collect();
         input::chord(Mods::ALT, VK_F4);
         let exited = self.ide.wait_exit(proc::EXIT_TIMEOUT_MS);
-        let after = self.ide.children();
+        sleep(Duration::from_millis(500));
+        let all = proc::list_processes();
+        let left: Vec<&str> = pids
+            .iter()
+            .filter(|(pid, name)| all.iter().any(|(p, _, n)| p == pid && n == name))
+            .map(|(_, n)| n.as_str())
+            .collect();
         Step {
             id: "E13",
-            pass: exited && before == 0 && after == 0,
+            pass: exited && left.is_empty(),
             detail: format!(
-                "exited within {} ms: {exited}; children before {before}, after {after}",
-                proc::EXIT_TIMEOUT_MS
+                "exited within {} ms: {exited}; children before {} (the shell of E04 stays hidden), left after exit {left:?}",
+                proc::EXIT_TIMEOUT_MS,
+                pids.len()
             ),
         }
     }

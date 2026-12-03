@@ -53,6 +53,37 @@ const TREE_MENU: [TreeMenuItem; 6] = [
 
 /// ツリーの右クリックメニューを作る（`anchor`＝マウスの位置・選択行の左下）。有効・無効は
 /// `Command::is_enabled`（A-001：操作中は作成・名前変更・削除が無効）。
+/// ターミナルの右クリックメニューの項目（（ID、ラベル、アクセスキー）、コマンド）。
+const TERMINAL_MENU: [((u32, &str, char), Command); 2] = [
+    (messages::TERM_MENU_COPY, Command::TerminalCopy),
+    (messages::TERM_MENU_PASTE, Command::TerminalPaste),
+];
+
+/// ターミナルの右クリックメニュー（TV17）。［コピー］は選択があり有効なとき、［貼り付け］は有効なとき。
+pub fn terminal_context_menu(
+    anchor: PointDip,
+    ctx: &CommandContext,
+    has_selection: bool,
+) -> PopupMenu {
+    let items = TERMINAL_MENU
+        .iter()
+        .map(|&((id, label, access), cmd)| PopupEntry::Item {
+            id,
+            label: label.to_owned(),
+            access: Some(access),
+            shortcut: Some(
+                match cmd {
+                    Command::TerminalCopy => "Ctrl+Shift+C",
+                    _ => "Ctrl+Shift+V",
+                }
+                .to_owned(),
+            ),
+            enabled: cmd.is_enabled(ctx) && (cmd != Command::TerminalCopy || has_selection),
+        })
+        .collect();
+    PopupMenu { items, anchor }
+}
+
 pub fn tree_context_menu(anchor: PointDip, ctx: &CommandContext) -> PopupMenu {
     tree_menu_with(anchor, |c| c.is_enabled(ctx))
 }
@@ -225,6 +256,18 @@ impl Shell {
     pub fn tree_menu(&mut self, anchor: PointDip, ctx: &CommandContext) -> PopupMenu {
         self.popup_owner = PopupOwner::Tree;
         tree_context_menu(anchor, ctx)
+    }
+
+    /// ターミナルの右クリックメニュー（［コピー］［貼り付け］：SCR-001 §4.5、TV17）を作り、持ち主を `Terminal` にする。
+    /// 選択が無ければ［コピー］、終了済みなら［貼り付け］が無効（`has_selection` と `is_enabled(ctx)`）。
+    pub fn terminal_menu(
+        &mut self,
+        anchor: PointDip,
+        ctx: &CommandContext,
+        has_selection: bool,
+    ) -> PopupMenu {
+        self.popup_owner = PopupOwner::Terminal;
+        terminal_context_menu(anchor, ctx, has_selection)
     }
 
     /// `MenuDef` → `PopupMenu`：`id`＝コマンド項目の通し番号（1 始まり、0＝取り消し）、
@@ -418,6 +461,21 @@ impl Shell {
             };
             if let MenuOutcome::Selected(id) = r
                 && let Some(&(_, cmd, ..)) = EDITOR_MENU.iter().find(|m| m.0 == id)
+                && cmd.is_enabled(ctx)
+            {
+                out.commands.push(cmd);
+            }
+            return out;
+        }
+        // ターミナルの右クリックメニュー（単位 #12）：項目 ID → コピー・貼り付け
+        if self.popup_owner == PopupOwner::Terminal {
+            self.popup_owner = PopupOwner::MenuBar;
+            let mut out = InputResult {
+                handled: true,
+                ..InputResult::default()
+            };
+            if let MenuOutcome::Selected(id) = r
+                && let Some(&(_, cmd)) = TERMINAL_MENU.iter().find(|m| m.0.0 == id)
                 && cmd.is_enabled(ctx)
             {
                 out.commands.push(cmd);

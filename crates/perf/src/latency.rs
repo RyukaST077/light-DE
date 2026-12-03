@@ -244,6 +244,8 @@ pub struct SampleOpts<'a> {
     pub dup: bool,
     /// 準備が済み、最初の標本を送る直前に 1 回呼ぶ
     pub before_samples: Option<BeforeSamples<'a>>,
+    /// 内容とカーソルの準備の後・監視領域を決める前に 1 回呼ぶ（呼んだ後にカーソルの位置を取り直す）
+    pub setup: Option<BeforeSamples<'a>>,
 }
 
 /// 既定の `SampleOpts` に `--warm` の準備（最初の標本の直前に CPU の固定・空回しを始める）を足す
@@ -260,6 +262,7 @@ impl Default for SampleOpts<'_> {
             gap_ms: None,
             dup: true,
             before_samples: None,
+            setup: None,
         }
     }
 }
@@ -653,12 +656,54 @@ pub fn run_env(
     env.extend_from_slice(extra_env);
     let mut ide = proc::launch_with_env(exe, &env)?;
     let name = file.and_then(|f| f.file_name().map(|n| n.to_string_lossy().into_owned()));
-    let result = measure(&mut ide, samples, lines, page, name, &log_path, &mut warmer);
+    let result = measure(
+        &mut ide,
+        samples,
+        lines,
+        page,
+        name,
+        &log_path,
+        &mut warmer,
+        None,
+    );
     ide.close();
     let _ = std::fs::remove_file(&log_path);
     result
 }
 
+/// 文字入力の遅延（`run` と同じ）。`setup` は内容とカーソルの準備の後・監視領域を決める前に 1 回呼ぶ
+/// （単位 #12 の TM10：ターミナルを開いてプロンプトで待たせ、フォーカスをエディタへ戻す）
+pub fn run_before(
+    exe: &Path,
+    samples: usize,
+    warm: Warm,
+    extra_env: &[(&str, &str)],
+    setup: BeforeSamples<'_>,
+) -> std::result::Result<Report, String> {
+    let mut warmer = Warmer::new(warm)?;
+    let log_path: PathBuf =
+        std::env::temp_dir().join(format!("ulide-latency-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&log_path);
+    let log_str = log_path.to_string_lossy().into_owned();
+    let mut env: Vec<(&str, &str)> = vec![(proc::INPUT_LOG_ENV, &log_str)];
+    env.extend_from_slice(extra_env);
+    let mut ide = proc::launch_with_env(exe, &env)?;
+    let result = measure(
+        &mut ide,
+        samples,
+        1000,
+        false,
+        None,
+        &log_path,
+        &mut warmer,
+        Some(setup),
+    );
+    ide.close();
+    let _ = std::fs::remove_file(&log_path);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
 fn measure(
     ide: &mut Ide,
     samples: usize,
@@ -667,16 +712,16 @@ fn measure(
     file: Option<String>,
     log_path: &Path,
     warmer: &mut Warmer,
+    setup: Option<BeforeSamples<'_>>,
 ) -> std::result::Result<Report, String> {
     let h = ide.process_handle();
-    let r = sample_edit(
-        ide,
-        samples,
-        lines,
-        page,
-        file.as_deref(),
-        &mut warm_opts(warmer),
-    );
+    let r = {
+        let mut opts = SampleOpts {
+            setup,
+            ..warm_opts(warmer)
+        };
+        sample_edit(ide, samples, lines, page, file.as_deref(), &mut opts)
+    };
     warmer.after(h);
     let Sampled {
         sent,
@@ -784,6 +829,13 @@ pub fn sample_edit(
             ));
         }
         (lines, p)
+    };
+    let p = match opts.setup.as_mut() {
+        Some(f) => {
+            f(ide);
+            win.probe(ide.hwnd, 0).ok_or("EditorProbe did not answer")?
+        }
+        None => p,
     };
     let info = crate::e2e::client_info(ide.hwnd).ok_or("client area unavailable")?;
     let g = EGeo::new(info, &p, &Panels::default());

@@ -109,7 +109,12 @@ pub struct TerminalProbe {
     pub paints: u32, pub notifies: u32, pub frame_timer_fires: u32,
     pub last_output_qpc: u64, pub last_paint_qpc: u64,
     pub header_exited: bool, pub panel_visible: bool,
+    pub body: (f32, f32, f32, f32),  // 本体の矩形（DIP）。E2E の画素の位置（E248・E251）
+    pub cell: (f32, f32),            // セルの大きさ（DIP）
+    pub focused: bool,               // フォーカスがターミナルにある（E244・E263）
 }
 ```
+
+- 実装の注記：`body`・`cell`・`focused` は E2E（画素の位置・F6 の判定）のために実装で足した。
 
 - 内容・パスを出さない（FR-040）。行の比較は測定ツールが期待する文字列のハッシュを計算して行う。

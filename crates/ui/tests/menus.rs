@@ -237,6 +237,8 @@ fn only_twenty_items_enabled_in_this_unit() {
             Command::ViewToggleTerminal,
             Command::ViewFocusNext,
             Command::ViewFocusPrev,
+            // 単位 #12（TF29）：未起動は［ターミナルを開く］だけ（［閉じる］［コピー］［貼り付け］はセッションがあるとき）
+            Command::TerminalOpen,
         ]
     );
 }
@@ -367,7 +369,8 @@ fn popup_enabled_set_for_this_unit() {
             "ファイルツリー(T)",
             "ターミナル(M)",
             "次の領域へ(F)",
-            "前の領域へ(B)"
+            "前の領域へ(B)",
+            "ターミナルを開く(O)"
         ]
     );
 }

@@ -9,6 +9,7 @@ mod file_flow;
 #[allow(dead_code)]
 mod find_flow;
 mod recovery_flow;
+mod terminal_flow;
 mod tree_ops;
 mod watch_flow;
 #[allow(dead_code)]
@@ -21,8 +22,8 @@ use std::sync::Arc;
 use controller::AppHandler;
 use ulide_platform::ui::Display;
 use ulide_platform_win32::{
-    Win32Clock, Win32Display, Win32Fs, Win32FsWatch, Win32Paths, Win32Recycle, Win32Window,
-    fatal_message_box, init_process, perf_theme_override,
+    Win32Clock, Win32Display, Win32Fs, Win32FsWatch, Win32Paths, Win32Pty, Win32Recycle,
+    Win32Window, fatal_message_box, init_process, perf_theme_override,
 };
 use ulide_ui::{ThemeSetting, messages, resolve_theme};
 
@@ -59,6 +60,8 @@ fn main() {
     } else {
         Vec::new()
     };
+    // ターミナルの疑似コンソール（単位 #12）。作るだけでスレッドは開くまで作らない
+    let pty = Arc::new(Win32Pty::new());
     let handler = AppHandler::new(
         theme,
         Arc::new(Win32Fs),
@@ -66,6 +69,7 @@ fn main() {
         Arc::new(Win32Recycle::new()),
     )
     .with_clock(Arc::new(Win32Clock))
+    .with_pty(pty.clone())
     .with_perf_open(perf_open)
     .with_perf_workspace(perf_workspace)
     .with_perf_excludes(excludes);
@@ -90,5 +94,7 @@ fn main() {
     // タイトルは最初の `resized`（show_and_first_paint が描画前に呼ぶ）で AppHandler が設定する。
     win.show_and_first_paint();
     let code = win.run_message_loop();
+    // 実行中のターミナルがあれば終わるのを待つ（`close` は後のタスク。最大 3.5 秒：A-006）
+    pty.wait_active(3_500);
     std::process::exit(code);
 }

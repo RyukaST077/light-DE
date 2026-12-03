@@ -32,6 +32,7 @@ const SOURCES: &[(&str, &str)] = sources![
     "app/src/find_flow.rs",
     "app/src/main.rs",
     "app/src/recovery_flow.rs",
+    "app/src/terminal_flow.rs",
     "app/src/tree_ops.rs",
     "app/src/watch_flow.rs",
     "app/src/workers.rs",
@@ -51,6 +52,7 @@ const SOURCES: &[(&str, &str)] = sources![
     "ui/src/shell.rs",
     "ui/src/shell/menu.rs",
     "ui/src/shell/tabbar.rs",
+    "ui/src/terminal_view.rs",
     "ui/src/theme.rs",
     "ui/src/tree_view.rs",
     "platform-win32/src/clipboard.rs",
@@ -67,10 +69,12 @@ const SOURCES: &[(&str, &str)] = sources![
     "platform-win32/src/fs/win32_steps.rs",
     "platform-win32/src/ime.rs",
     "platform-win32/src/input.rs",
+    "platform-win32/src/job.rs",
     "platform-win32/src/lib.rs",
     "platform-win32/src/menu.rs",
     "platform-win32/src/paths.rs",
     "platform-win32/src/perf.rs",
+    "platform-win32/src/pty.rs",
     "platform-win32/src/render.rs",
     "platform-win32/src/text.rs",
     "platform-win32/src/theme.rs",
@@ -79,11 +83,18 @@ const SOURCES: &[(&str, &str)] = sources![
 
 /// テストだけのファイル（`#[cfg(test)] mod tests;` で読まれる）。製品コードではない。
 const TEST_ONLY: &[&str] = &[
+    "app/src/terminal_flow/tests.rs",
     "app/src/tree_ops/tests.rs",
     "app/src/workspace_flow/tests.rs",
     "platform-win32/src/pw_tests.rs",
     "ui/src/editor_view/tests.rs",
+    "ui/src/terminal_view/tests.rs",
 ];
+
+/// 例外：内蔵ターミナルのシェルの起動（単位 #12、FR-052・IF-001 §3.1）。利用者が開いたときに設定のシェル
+/// （既定 `cmd.exe`）を疑似コンソールで起動する 1 か所だけ。ファイルを開いたことでは起動しない（FR-068 のまま）。
+/// （ファイル、語、製品コードの中で許す回数：`use` の 1 回と呼び出しの 1 回と SAFETY の注記の 1 回）
+const ALLOWED: &[(&str, &str, usize)] = &[("platform-win32/src/pty.rs", "CreateProcess", 3)];
 
 /// 製品コードの部分：最初の `#[cfg(test)]` + `mod` の手前まで。
 fn product_part(src: &str) -> String {
@@ -99,6 +110,18 @@ fn product_code_never_starts_other_programs() {
     for (path, src) in SOURCES {
         let code = product_part(src);
         for word in FORBIDDEN {
+            let allowed = ALLOWED
+                .iter()
+                .find(|(p, w, _)| p == path && *w == word)
+                .map_or(0, |(_, _, n)| *n);
+            let found = code.matches(word).count();
+            if allowed > 0 {
+                assert_eq!(
+                    found, allowed,
+                    "{path} の「{word}」の数が変わった（シェルの起動以外で使っていないか確かめて ALLOWED を直す）"
+                );
+                continue;
+            }
             assert!(
                 !code.contains(word),
                 "{path} に「{word}」がある（ファイルを開いて何かを実行してはならない：FR-068）"

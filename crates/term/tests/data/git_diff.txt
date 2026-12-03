@@ -1,0 +1,11 @@
+diff --git a/src/main.rs b/src/main.rs
+index 83db48f..bf2a4b1 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,5 +1,6 @@ fn main() {
+     let a = 1;
+-    let b = 2;
++    let b = 3;
++    let c = 4;
+     println!("{}", a);
+ }

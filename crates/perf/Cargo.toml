@@ -13,6 +13,8 @@ path = "src/main.rs"
 windows-core = { workspace = true }
 # 単位 #11：退避の目録（manifest）と FNV-1a を core と同じ実装で作る（fixtures.rs の crashed）
 ulide-core = { workspace = true }
+# 単位 #12：termbench（Model::feed の時間）
+ulide-term = { workspace = true }
 
 [dependencies.windows]
 workspace = true
@@ -42,4 +44,6 @@ features = [
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    # 単位 #12：termchild（SetConsoleCtrlHandler・SetConsoleOutputCP）
+    "Win32_System_Console",
 ]

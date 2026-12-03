@@ -1,0 +1,11 @@
+0 0 fg=Indexed(10) bg=Default b
+1 0 fg=Indexed(10) bg=Default b
+2 0 fg=Indexed(3) bg=Default b
+2 7 fg=Default bg=Default b
+3 0 fg=Indexed(12) bg=Default b
+4 0 fg=Indexed(12) bg=Default b
+5 0 fg=Indexed(12) bg=Default b
+6 0 fg=Indexed(12) bg=Default b
+6 13 fg=Indexed(3) bg=Default b
+6 15 fg=Indexed(3) bg=Default b
+7 0 fg=Indexed(10) bg=Default b

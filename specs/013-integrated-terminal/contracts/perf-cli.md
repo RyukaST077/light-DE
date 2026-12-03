@@ -10,7 +10,7 @@
 | -- | -- |
 | `colors` | 16 色（30〜37・90〜97）・背景（40〜47・100〜107）・`38;5;n`・`48;5;n`・`38;2;r;g;b`・`48;2;r;g;b`・太字・下線・反転の見本を各 1 行。最後に `DONE` |
 | `progress` | `  0%`〜`100%` を `\r\x1b[K` で 10 回書き換え、最後に改行と `DONE` |
-| `unsupported` | `\x1b[?1049h`・`\x1b[?1000h`・`\x1b]0;T\x07`・`\x1b]52;c;dGVzdA==\x07`・`\x1bPq#0\x1b\\` の後に `OK` |
+| `unsupported` | `\x1b[?1049h`・`\x1b[?1000h`・`\x1b]0;T\x07`・`\x1b]52;c;dGVzdA==\x07`・`\x1bPq#0\x1b\\` 、元に戻す `[?1049l[?1000l` の後に `OK`（実装の注記：代替画面は ConPTY 自身が扱い、戻すと元の画面を描き直すので、`OK` は戻した後に出す） |
 | `wide` | `aあb漢c` と、全角 40 文字の行、絵文字を含む行 |
 | `seq <n>` | `1`〜`n` を 1 行ずつ |
 | `flood <bytes>` | 120 桁の色付きの行（6 色の切り替え）を合計 `bytes` まで。最後の行は `END <bytes>` |
@@ -32,7 +32,7 @@
 | E249 | `termchild progress` | 最後の行が `100%`、`0%`〜`90%` の行が残っていない | US2-2、AC-066 |
 | E250 | クリップボードに `keep` を置き `termchild unsupported` | 表示は `OK` の行だけ（制御の文字が表示されない）、クリップボードは `keep` のまま、ウィンドウのタイトルが変わらない | US2-3、AC-067、SC-015 |
 | E251 | `termchild wide` | 全角の後の半角の開始の x が `col × cell_w`（±1 px）、カーソルの桁が期待どおり | US2-4、FR-012 |
-| E252 | `termchild seq 15000` | スクロールバック 10,000、Shift+PageUp を繰り返して先頭 → 先頭の行のハッシュ＝`5001`、ホイールでも同じ。新しい出力で表示位置が動かない | US4-1・2、AC-070 |
+| E252 | `termchild seq 15000` | スクロールバック 10,000、Shift+PageUp を繰り返して先頭 → 先頭の行のハッシュ＝最古の行（`15000 −（10,000 ＋ 表示の中の 15000 の行の位置）`。実装の注記：スクロールバックは画面の行と別に数える：GR05）、ホイールでも同じ。新しい出力で表示位置が動かない | US4-1・2、AC-070 |
 | E253 | `echo abc def` の出力の `abc def` をドラッグで選択 → Ctrl+Shift+C | クリップボード＝`abc def`。ダブルクリックで `abc` | US4-3・4、AC-069 前半 |
 | E254 | クリップボードに `echo test` → Ctrl+Shift+V → Enter | `test` の行 | US4-5、AC-069 後半 |
 | E255 | ウィンドウの幅を変えて `mode con` | 表示される桁数 ＝ probe の cols ＝ floor(本体の幅 ÷ セル幅) | US5-1、AC-068 |
@@ -59,12 +59,12 @@
 | TM4 S4 | 起動 → 10 秒 → 60 秒の PWS の最大 → Ctrl+Shift+T → プロンプト → 10 秒 → 60 秒の最大 | 差 ≤ 10 MB（目安 2 MB）。シェル・conhost のメモリを記録 | SC-006、NFR-008 |
 | TM5 アイドル | TM4 の後の 60 秒 | IDE の CPU ≤ 0.1%、`paints`・`notifies`・`frame_timer_fires` の増加 0、IDE のタイマーの発火 0 | SC-008 |
 | TM6 スクロールバック | `termchild flood` で 10,000 行（120 桁・色付き）→ 10 秒後の PWS − プロンプトだけの PWS。1 文字ごとの色の版も。閉じた 10 秒後の PWS | 色付き ≤ 3 MB、1 文字ごと ≤ 12 MB、閉じた後 ≤ 開く前 + 0.5 MB | SC-007 |
-| TM7 強制終了の繰り返し | 起動 → プロンプト → `TerminateProcess` → exited を待つ → エディタに 1 文字 を 100 回 | IDE の異常終了 0、毎回の入力の反映、100 回目の PWS ≤ 1 回目 + 1 MB | SC-010、AC-095 |
+| TM7 強制終了の繰り返し | 起動 → プロンプト → `TerminateProcess` → exited を待つ → エディタに 1 文字 を 100 回。同じ起動で先に、対照として「エディタに 1 文字」だけを 100 回 | IDE の異常終了 0、毎回の入力の反映、ターミナルの分の増加（全体の 100 回目 − 1 回目 から対照の増加を引いた値）≤ 1 MB | SC-010、AC-095 |
 | TM8 残存 | 閉じる（`ping` 中）・IDE の終了（`ignore-close` 中）・IDE の強制終了（`TerminateProcess(ulide)`、`ping` 中） | それぞれ 4 秒後に子孫・conhost 0 | SC-011 |
 | TM9 起動・アイドルの後退 | `startup --runs 20`（コールド）と `idle` を単位 #16 のビルド（`target/unit12-baseline`）と同じ時間帯に交互に | 起動 +1 ms 以内かつ ≤ 100、PWS +0.2 MB 以内、CPU ≤ 0.1%、スレッド数が同じ | SC-009 |
-| TM10 入力の後退 | `latency --samples 100 --warm other` をターミナル未起動と、プロンプトで待機中の 2 条件で、前のビルドと交互に | p95 の差 ≤ 1.0 ms、どちらも ≤ 16.7 | SC-014 |
+| TM10 入力の後退 | `latency --samples 100`（`--warm` なし。注記）をターミナル未起動と、プロンプトで待機中（パネルを表示したまま Shift+F6 でエディタへ戻す）の 2 条件で、前のビルドと交互に 2 回ずつ | p95 の差（2 回の平均）≤ 1.0 ms、どちらも ≤ 16.7、画面に出なかった標本 0 | SC-014 |
 
-出力：`{"kind":"termperf","echo_p95_ms":..,"echo_ide_p95_ms":..,"echo_p95_cold_ms":..,"h2_input_p95_ms":..,"h2_hangs":0,"flood_hangs":0,"flood_paints":..,"flood_paint_cap":..,"s4_delta_mb":..,"shell_mem_mb":..,"idle_cpu_pct":..,"idle_paints":0,"idle_timer_fires":0,"sb_color_mb":..,"sb_worst_mb":..,"after_close_delta_mb":..,"kill100_crashes":0,"kill100_pws_growth_mb":..,"orphans":0,"pass":..}`。ターミナルの入出力の文字列は出さない（SC-015）。
+出力：`{"kind":"termperf","echo_p95_ms":..,"echo_ide_p95_ms":..,"echo_p95_cold_ms":..,"h2_input_p95_ms":..,"h2_hangs":0,"flood_hangs":0,"flood_paints":..,"flood_paint_cap":..,"s4_delta_mb":..,"shell_mem_mb":..,"idle_cpu_pct":..,"idle_paints":0,"idle_timer_fires":0,"sb_color_mb":..,"sb_worst_mb":..,"after_close_delta_mb":..,"kill100_crashes":0,"kill100_missed":0,"kill100_pws_growth_mb":..,"kill100_editor_control_mb":..,"kill100_terminal_mb":..,"orphans":0,"input_p95_ms":..,"input_p95_term_ms":..,"input_p95_base_ms":..,"pass":..}`。ターミナルの入出力の文字列は出さない（SC-015）。
 
 ## 4. `ulide-perf termbench [--bytes 10000000] [--runs 20]`
 
@@ -73,3 +73,14 @@
 ## 5. 実行ファイル
 
 `idle` の出力の `exe_bytes` を単位 #16 のビルドと比べる。合格：増加 ≤ 204,800 バイト、合計 ≤ 10 MB（SC-013）。`cargo tree -p ulide-app -e normal` で新しい crate が `ulide-term`・`vte`・`arrayvec`・`memchr`・`unicode-width` だけ。ライセンスは `cargo metadata` の `license` で許可の範囲（原則 II）を確かめ、判定の記録（`docs/decisions/`）に書く（`cargo-deny` の設定は単位 #15 が入れる。それまでは手で確かめる）。
+
+- TM7 の対照（2026-12-03、T043 の測定で追加）：行末に 1 文字ずつ足すエディタの入力だけで、ターミナルと関係なく IDE の PWS が 100 文字で約 0.9 MB 増える
+  （単位 #12 より前のビルド `target/unit12-baseline/ulide.exe` でも同じ増え方。ターミナルの起動・強制終了だけの 100 回は 30 回目以降で横ばい）。
+  SC-010 の目的（シェルの起動・強制終了の繰り返しで IDE のメモリが増え続けない）を測るため、同じ起動で対照を測って差し引く。
+  エディタ側の増加は backlog の調査項目に記録した。
+- TM6 の「開く前の値」（2026-12-03、T043 の測定で追加）：閉じるのに使う［ターミナル］メニューを先に 1 回開いて閉じてから測る。
+  メニューの初回の表示はターミナルと関係なく約 0.3 MB を残す（メニューを温めない場合、シェルを起動してプロンプトで閉じるだけで +0.39 MB、
+  温めると +0.09 MB）。
+- TM10 の条件（2026-12-03、T043 の測定で追加）：エディタの文字入力は単位 #16 の判断（同じ時間帯の A/B で判定し `--warm` を付けない）に合わせる。
+  F6 はターミナルの次（ツリー）へ進むので、エディタへ戻すのは Shift+F6。パネルが開くとエディタの高さが縮み 500 行目のカーソルがパネルの下に隠れるので、
+  ← End で見える位置へ動かしてから監視領域を決める（`latency::run_before` の準備の処理）。画面に出なかった標本があれば測定を無効にする。

@@ -29,6 +29,11 @@ impl Mods {
         shift: false,
         alt: true,
     };
+    pub const SHIFT: Mods = Mods {
+        ctrl: false,
+        shift: true,
+        alt: false,
+    };
     pub const CTRL_SHIFT: Mods = Mods {
         ctrl: true,
         shift: true,

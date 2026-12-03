@@ -3,6 +3,18 @@
 version = 4
 
 [[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+
+[[package]]
+name = "memchr"
+version = "2.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -60,6 +72,7 @@ dependencies = [
  "ulide-core",
  "ulide-platform",
  "ulide-platform-win32",
+ "ulide-term",
  "ulide-ui",
 ]
 
@@ -77,6 +90,7 @@ name = "ulide-perf"
 version = "0.1.0"
 dependencies = [
  "ulide-core",
+ "ulide-term",
  "windows",
  "windows-core",
 ]
@@ -95,11 +109,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ulide-term"
+version = "0.1.0"
+dependencies = [
+ "ulide-platform",
+ "unicode-width",
+ "vte",
+]
+
+[[package]]
 name = "ulide-ui"
 version = "0.1.0"
 dependencies = [
  "ulide-core",
  "ulide-platform",
+ "ulide-term",
 ]
 
 [[package]]
@@ -113,6 +137,22 @@ name = "unicode-segmentation"
 version = "1.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
+
+[[package]]
+name = "unicode-width"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
+
+[[package]]
+name = "vte"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5924018406ce0063cd67f8e008104968b74b563ee1b85dde3ed1f7cb87d3dbd"
+dependencies = [
+ "arrayvec",
+ "memchr",
+]
 
 [[package]]
 name = "windows"

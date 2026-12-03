@@ -98,6 +98,52 @@ impl TabCloseFlow {
     }
 }
 
+/// ターミナルのセッションの状態（閉じる判定に必要な分だけ。M-016 §4.6）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TermCloseState {
+    /// 未起動（セッションなし）
+    NotStarted,
+    /// 起動中（シェルの生成を待っている）
+    Starting,
+    /// 実行中
+    Running,
+    /// シェルが終了済み（スクロールバックだけが残っている）
+    Exited,
+    /// 閉じている最中
+    Closing,
+}
+
+/// ターミナルを閉じる指示への次の動作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TermCloseStep {
+    /// 何もしない（未起動・既に閉じている最中）
+    Nothing,
+    /// 確認なしで閉じる
+    CloseNow,
+    /// 確認（SCR-014／C-009）を出す
+    Ask,
+}
+
+/// 「ターミナルを閉じる」の判定（M-016 §4.6、BRL-006・BRL-015 1）。
+///
+/// - 未起動・閉じている最中 → `Nothing`
+/// - 起動中・終了済み → `CloseNow`（起動は取り消す／スクロールバックを破棄する）
+/// - 実行中：シェルが子プロセスを持たない（`Some(false)`）→ `CloseNow`、持つ（`Some(true)`）→ `Ask`。
+///   `running` が `None`（判定の失敗）は安全側に倒して `Ask`。
+///
+/// 確認のあと「閉じる」が押された時点でシェルが終了済みなら、呼び出し側は再判定せずに閉じる
+/// （`Exited` を渡せば `CloseNow`）。
+pub fn terminal_close(state: TermCloseState, running: Option<bool>) -> TermCloseStep {
+    match state {
+        TermCloseState::NotStarted | TermCloseState::Closing => TermCloseStep::Nothing,
+        TermCloseState::Starting | TermCloseState::Exited => TermCloseStep::CloseNow,
+        TermCloseState::Running => match running {
+            Some(false) => TermCloseStep::CloseNow,
+            Some(true) | None => TermCloseStep::Ask,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +266,27 @@ mod tests {
             let (mut f, _) = TabCloseFlow::start(T, false);
             assert_eq!(f.on_answer(a), Step::Abort, "{a:?}");
             assert!(f.is_done());
+        }
+    }
+
+    #[test]
+    fn tc01_to_tc08_terminal_close_table() {
+        use TermCloseState::*;
+        use TermCloseStep::*;
+        // (ID, 状態, running, 期待)
+        let cases: [(&str, TermCloseState, Option<bool>, TermCloseStep); 8] = [
+            ("TC01", NotStarted, None, Nothing),
+            ("TC02", Starting, None, CloseNow),
+            ("TC03", Running, Some(false), CloseNow),
+            ("TC04", Running, Some(true), Ask),
+            ("TC05", Running, None, Ask),
+            ("TC06", Exited, None, CloseNow),
+            ("TC07", Closing, None, Nothing),
+            // TC08：Ask の後の「閉じる」の時点で既に Exited → 再判定せず CloseNow
+            ("TC08", Exited, Some(true), CloseNow),
+        ];
+        for (id, state, running, want) in cases {
+            assert_eq!(terminal_close(state, running), want, "{id}");
         }
     }
 }

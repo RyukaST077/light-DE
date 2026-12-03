@@ -13,8 +13,8 @@ use std::os::windows::ffi::OsStrExt;
 
 use ulide_platform::ui::{
     ConflictBarProbe, DocProbe, EditorProbe, ErrlogProbe, FindProbe, NameEditProbe, PerfMark,
-    PopupProbe, QuickOpenProbe, RecoveryProbe, RectDip, SyntaxProbe, TabsProbe, TreeProbe,
-    WatchProbe,
+    PopupProbe, QuickOpenProbe, RecoveryProbe, RectDip, SyntaxProbe, TabsProbe, TerminalProbe,
+    TreeProbe, WatchProbe,
 };
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::GdiFlush;
@@ -42,6 +42,8 @@ pub(crate) const WM_IME_OPEN: u32 = 0x8000 + 0x52;
 pub(crate) const WM_FORCE_WATCH_OVERFLOW: u32 = 0x8000 + 0x53;
 /// perf からの故障の注入（`WM_APP + 0x54`、測定時だけ：単位 #11 A-011。wParam＝種類）。
 pub(crate) const WM_PERF_FAULT: u32 = 0x8000 + 0x54;
+/// perf からのターミナルの測定の入口（`WM_APP + 0x55`、測定時だけ：単位 #12。wParam 1＝次の起動を失敗させる）。
+pub(crate) const WM_PERF_TERM: u32 = 0x8000 + 0x55;
 
 /// `WM_IME_OPEN` の `wParam`：1＝オン（元の状態を保存）、0＝元に戻す。測定時でない・それ以外の値なら None。
 pub(crate) fn ime_open_arg(enabled: bool, wp: usize) -> Option<bool> {
@@ -287,6 +289,7 @@ pub(crate) fn probe_json_full(
     if let Some(e) = unit8.errlog {
         j.push_str(&errlog_json_field(e));
     }
+    j.push_str(&terminal_json_field(unit8.terminal));
     let watch_mark = unit8
         .watch
         .map_or_else(String::new, |_| format!(",\"fsapply\":{}", unit8.marks[4]));
@@ -395,8 +398,51 @@ pub(crate) struct Unit8Probe<'a> {
     pub recovery: Option<RecoveryProbe>,
     /// 単位 #11：エラーログの要約
     pub errlog: Option<ErrlogProbe>,
+    /// 単位 #12：ターミナルの要約（`None` なら `"terminal":null`）
+    pub terminal: Option<&'a TerminalProbe>,
     /// `[TreeListed, IndexDone, Candidates, TreeOp]` の順
     pub marks: [i64; MARK_KINDS],
+}
+
+/// 単位 #12：ターミナルの要約（契約 platform-pty.md §4。キーは `TerminalProbe` のフィールド名、
+/// `row_hash` は数値の配列、`cursor` は `[row, col]`。内容・パスは含めない：FR-040）。無ければ `null`。
+fn terminal_json_field(t: Option<&TerminalProbe>) -> String {
+    let Some(t) = t else {
+        return ",\"terminal\":null".to_string();
+    };
+    let hashes: Vec<String> = t.row_hash.iter().map(u64::to_string).collect();
+    let exit = t
+        .exit_code
+        .map_or_else(|| "null".to_string(), |c| c.to_string());
+    format!(
+        ",\"terminal\":{{\"state\":{},\"shell_pid\":{},\"cols\":{},\"rows\":{},\"cursor\":[{},{}],\"cursor_visible\":{},\"row_hash\":[{}],\"scrollback\":{},\"view_offset\":{},\"top_line_hash\":{},\"exit_code\":{},\"paints\":{},\"notifies\":{},\"frame_timer_fires\":{},\"last_output_qpc\":{},\"last_paint_qpc\":{},\"header_exited\":{},\"panel_visible\":{},\"body\":[{:.2},{:.2},{:.2},{:.2}],\"cell\":[{:.3},{:.3}],\"focused\":{}}}",
+        json_str(t.state),
+        t.shell_pid,
+        t.cols,
+        t.rows,
+        t.cursor.0,
+        t.cursor.1,
+        t.cursor_visible,
+        hashes.join(","),
+        t.scrollback,
+        t.view_offset,
+        t.top_line_hash,
+        exit,
+        t.paints,
+        t.notifies,
+        t.frame_timer_fires,
+        t.last_output_qpc,
+        t.last_paint_qpc,
+        t.header_exited,
+        t.panel_visible,
+        t.body.0,
+        t.body.1,
+        t.body.2,
+        t.body.3,
+        t.cell.0,
+        t.cell.1,
+        t.focused,
+    )
 }
 
 /// `PerfMark` の種類の数。
@@ -1263,7 +1309,7 @@ mod tests {
             "\"dialog_folder\":null,\"dialog_unsaved\":null,\"dialog_reason\":null,\"clipboard_len\":null,",
             "\"load_done_qpc\":123456789,",
             "\"syntax\":{\"lang\":\"plain\",\"pending\":false},\"find\":null",
-            ",\"tree\":null,\"quick_open\":null,\"popup\":null,",
+            ",\"tree\":null,\"quick_open\":null,\"popup\":null,\"terminal\":null,",
             "\"marks\":{\"tree\":0,\"index\":0,\"cands\":0,\"treeop\":0}}"
         )));
     }
@@ -1274,7 +1320,7 @@ mod tests {
         let plain = probe_json_full(&p, None, None, None, 0, &Unit8Probe::default());
         assert!(plain.ends_with(concat!(
             ",\"load_done_qpc\":null,\"syntax\":{\"lang\":\"plain\",\"pending\":false},\"find\":null",
-            ",\"tree\":null,\"quick_open\":null,\"popup\":null,",
+            ",\"tree\":null,\"quick_open\":null,\"popup\":null,\"terminal\":null,",
             "\"marks\":{\"tree\":0,\"index\":0,\"cands\":0,\"treeop\":0}}"
         )));
         p.syntax = SyntaxProbe {
@@ -1291,7 +1337,7 @@ mod tests {
         );
         assert!(j.ends_with(concat!(
             ",\"syntax\":{\"lang\":\"rust\",\"pending\":true},\"find\":null",
-            ",\"tree\":null,\"quick_open\":null,\"popup\":null,",
+            ",\"tree\":null,\"quick_open\":null,\"popup\":null,\"terminal\":null,",
             "\"marks\":{\"tree\":0,\"index\":0,\"cands\":0,\"treeop\":0}}"
         )));
         // tabs の後ろ（最後のキー）で、1 つだけ
@@ -1349,7 +1395,7 @@ mod tests {
             "[528.00,62.00,180.00,22.00],[712.00,62.00,22.00,22.00],[736.00,62.00,22.00,22.00],",
             "[760.00,62.00,22.00,22.00],[784.00,62.00,22.00,22.00],[528.00,90.00,180.00,22.00],",
             "[712.00,90.00,60.00,22.00],[776.00,90.00,80.00,22.00]]}",
-            ",\"tree\":null,\"quick_open\":null,\"popup\":null,",
+            ",\"tree\":null,\"quick_open\":null,\"popup\":null,\"terminal\":null,",
             "\"marks\":{\"tree\":0,\"index\":0,\"cands\":0,\"treeop\":0}}"
         )));
         assert_eq!(j.matches("\"find\"").count(), 1);
@@ -1381,7 +1427,7 @@ mod tests {
         );
         assert!(j.ends_with(concat!(
             ",\"find\":null",
-            ",\"tree\":null,\"quick_open\":null,\"popup\":null,",
+            ",\"tree\":null,\"quick_open\":null,\"popup\":null,\"terminal\":null,",
             "\"marks\":{\"tree\":0,\"index\":0,\"cands\":0,\"treeop\":0}}"
         )));
     }
@@ -1481,6 +1527,35 @@ mod tests {
     }
 
     #[test]
+    fn terminal_field_null_and_exact_json() {
+        assert_eq!(terminal_json_field(None), ",\"terminal\":null");
+        let t = TerminalProbe {
+            state: "running",
+            shell_pid: 42,
+            cols: 100,
+            rows: 11,
+            cursor: (3, 7),
+            cursor_visible: true,
+            row_hash: vec![1, u64::MAX],
+            scrollback: 5,
+            exit_code: Some(0),
+            panel_visible: true,
+            ..TerminalProbe::default()
+        };
+        let j = terminal_json_field(Some(&t));
+        assert!(j.starts_with(
+            ",\"terminal\":{\"state\":\"running\",\"shell_pid\":42,\"cols\":100,\"rows\":11,\"cursor\":[3,7],\"cursor_visible\":true,\"row_hash\":[1,18446744073709551615],\"scrollback\":5,"
+        ));
+        assert!(j.contains("\"exit_code\":0,"));
+        assert!(j.contains("\"header_exited\":false,\"panel_visible\":true,"));
+        assert!(
+            j.ends_with("\"body\":[0.00,0.00,0.00,0.00],\"cell\":[0.000,0.000],\"focused\":false}")
+        );
+        let n = terminal_json_field(Some(&TerminalProbe::default()));
+        assert!(n.contains("\"exit_code\":null") && n.contains("\"row_hash\":[]"));
+    }
+
+    #[test]
     fn unit8_fields_follow_find_and_marks_are_last() {
         let u = Unit8Probe {
             tree: Some(&tree_probe()),
@@ -1506,7 +1581,7 @@ mod tests {
         // 両方 null でも marks は出る
         let n = probe_json_full(&probe(), None, None, None, 0, &Unit8Probe::default());
         assert!(n.contains(
-            ",\"find\":null,\"tree\":null,\"quick_open\":null,\"popup\":null,\"marks\":{"
+            ",\"find\":null,\"tree\":null,\"quick_open\":null,\"popup\":null,\"terminal\":null,\"marks\":{"
         ));
     }
 
@@ -1660,7 +1735,7 @@ mod tests {
             "\"dialog_folder\":null,\"dialog_unsaved\":null,\"dialog_reason\":null,\"clipboard_len\":null,",
             "\"load_done_qpc\":null,",
             "\"syntax\":{\"lang\":\"plain\",\"pending\":false},\"find\":null",
-            ",\"tree\":null,\"quick_open\":null,\"popup\":null,",
+            ",\"tree\":null,\"quick_open\":null,\"popup\":null,\"terminal\":null,",
             "\"marks\":{\"tree\":0,\"index\":0,\"cands\":0,\"treeop\":0}}"
         )));
         assert_eq!(j.matches('{').count(), 4); // 外側と "ime"・"syntax"・"marks"（doc・tabs・find・tree・quick_open は null または無し）
@@ -1732,7 +1807,7 @@ mod tests {
             "\"arrow_left\":[1200,48,40,64],\"arrow_right\":[1240,48,40,64]},",
             "\"hover\":{\"id\":1,\"close\":true},\"tooltip\":1,\"dialog_target\":2,",
             "\"syntax\":{\"lang\":\"plain\",\"pending\":false},\"find\":null",
-            ",\"tree\":null,\"quick_open\":null,\"popup\":null,",
+            ",\"tree\":null,\"quick_open\":null,\"popup\":null,\"terminal\":null,",
             "\"marks\":{\"tree\":0,\"index\":0,\"cands\":0,\"treeop\":0}}"
         )));
         assert_eq!(j.matches("\"tabs\"").count(), 1);
@@ -1767,7 +1842,7 @@ mod tests {
             "\"arrow_left\":null,\"arrow_right\":null},",
             "\"hover\":null,\"tooltip\":null,\"dialog_target\":null,",
             "\"syntax\":{\"lang\":\"plain\",\"pending\":false},\"find\":null",
-            ",\"tree\":null,\"quick_open\":null,\"popup\":null,",
+            ",\"tree\":null,\"quick_open\":null,\"popup\":null,\"terminal\":null,",
             "\"marks\":{\"tree\":0,\"index\":0,\"cands\":0,\"treeop\":0}}"
         )));
     }
@@ -1840,6 +1915,7 @@ mod tests {
         assert_eq!(WM_IME_OPEN, 0x8052);
         assert_eq!(WM_FORCE_WATCH_OVERFLOW, 0x8053);
         assert_eq!(WM_PERF_FAULT, 0x8054);
+        assert_eq!(WM_PERF_TERM, 0x8055);
         let pack = |l: i16, t: i16, r: i16, b: i16| {
             (l as u16 as u64
                 | (t as u16 as u64) << 16

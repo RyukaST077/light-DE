@@ -4,6 +4,7 @@
 
 ## 1. 概要
 1 ウィンドウに 1 つのターミナルセッション（ASM-110）の状態（未起動／実行中／終了済み：02 §7.3）を管理する。シェルの起動・入力・サイズ変更・終了は `platform::Pty`（IF-001）に依頼し、出力の解釈と画面モデルの更新は読み取りスレッドで行う（仮置き I-07）。
+- 単位 #12 の注記（specs/013-integrated-terminal、A-021、A-022、A-024、R-01、R-03）：読み取り・制御のスレッドは `term` ではなく platform-win32（M-026）に置き、`Pty::start(spec, sink) -> PtyControl`（`Pty: Send + Sync`）で受け取る。`Session`（`crates/term/src/session.rs`）は `Arc<Shared>`（モデルの `Mutex`・出力の時刻など）を持ち、読み取りスレッドが `PtySink::output` の中で解析まで行う（UI スレッドは解析しない：TF31）。UI への知らせは `Signal`（Idle／Posted／Held）で 1 件にまとめ、16 ms のまとめは UI の一回限りのタイマー（ID 6）で行う（A-024）。終了の状態（終了コード）は `Model` ではなく `Session` が持ち、I-301 は `Model::append_notice` で最終行に足す。§4.5 の `terminate` は `close()`、§4.6 の `reopen` は Closing 中の `open` が `Ended` の後に行う。シェルの終了の検知はプロセスのハンドルの待ち（ConPTY は Close まで EOF を出さない：R-01）。
 
 ## 2. パッケージ/配置
 - **Package**: `ulide-term`
@@ -77,3 +78,8 @@ const PASTE_MAX: usize = 1 << 20;
 - 読み取り・書き込みスレッドのパニック：`catch_unwind` で捕捉し、`TerminalExited` として扱い、ERROR `worker_panic` を記録（NFR-010：IDE 本体と他のタブに影響させない）。
 - 書き込みの `ERROR_BROKEN_PIPE`／`ERROR_NO_DATA`：捨てる（終了通知で「終了済み」になる：IF-001 §4）。
 - IDE の異常終了時は、ジョブオブジェクトの `KILL_ON_JOB_CLOSE` で OS が子プロセスを終了する（BRL-015 3）。
+
+## 改訂履歴
+| バージョン | 日付 | 変更内容 | 承認者 |
+| -- | -- | -- | -- |
+| 1.1 | 2026-12-03 | 単位 #12：スレッドは platform-win32、`Signal` のまとめ・タイマー 6、終了状態は `Session`（A-021・A-022・A-024） | — |

@@ -78,6 +78,18 @@ pub(crate) fn scale_of(dpi: u32) -> f32 {
     (if dpi == 0 { 96 } else { dpi }) as f32 / 96.0
 }
 
+/// 描画の間だけ使う作業用の領域（抜けるときに消す）
+struct Rgn(HRGN);
+
+impl Drop for Rgn {
+    fn drop(&mut self) {
+        // SAFETY: CreateRectRgn で作ったこの構造体だけが持つハンドル。
+        unsafe {
+            let _ = DeleteObject(self.0.into());
+        }
+    }
+}
+
 fn client_size_px(hwnd: HWND) -> (u32, u32) {
     let mut rc = RECT::default();
     unsafe {
@@ -326,21 +338,26 @@ impl GdiRenderer {
     }
 
     /// `WM_PAINT`：`full_frame` なら 1 枚目を転送して解放する。以降は帯ごとに背景を塗り、
-    /// 原点を帯の上端だけずらして `f` に描かせ、転送する。
+    /// 原点を帯の上端だけずらして `f` に描かせ、転送する。`update` が無効領域（`GetUpdateRgn`）なら、
+    /// それに掛からない帯は描かない（`rc` は無効領域を囲む矩形なので、離れた 2 か所の無効化
+    /// ［エディタの行とステータスバーなど］で間の帯まで描き直さない。転送は無効領域で切り取られるので
+    /// 見た目は変わらない）。
     pub(crate) fn paint_frame(
         &mut self,
         hdc: HDC,
         rc: RECT,
+        update: Option<HRGN>,
         dpi: u32,
         f: &mut dyn FnMut(&mut dyn Renderer, RectDip),
     ) -> Result<(), PlatformError> {
-        self.paint_impl(hdc, rc, dpi, f).map_err(internal)
+        self.paint_impl(hdc, rc, update, dpi, f).map_err(internal)
     }
 
     fn paint_impl(
         &mut self,
         hdc: HDC,
         rc: RECT,
+        update: Option<HRGN>,
         dpi: u32,
         f: &mut dyn FnMut(&mut dyn Renderer, RectDip),
     ) -> windows_core::Result<()> {
@@ -382,29 +399,50 @@ impl GdiRenderer {
         // 帯の原点はクライアントの上端からの 128 px の格子に揃える（無効領域の上端に依らない）。帯の原点で
         // 引く DIP の丸め誤差が描くたびに同じになり、整数でない倍率でも部分の描き直しと全体の描き直しが
         // 同じ画素になる（E238）。メモリ DC の大きさは同じ（幅 × 128 px）
+        // 無効領域が複数の矩形のとき：帯ごとに「帯 ∩ 無効領域」の外接矩形だけを塗り・描き・転送する。
+        // 無効領域の外接矩形で切ると、離れた 2 か所（編集行とステータスバー）の間にある
+        // ターミナルの行まで描き直す（TM10）
+        let scratch = update.map(|_| Rgn(unsafe { CreateRectRgn(0, 0, 0, 0) }));
         for (gy, y, yb) in grid_bands(top, bottom, BAND_PX) {
+            let (mut l, mut y, mut r, mut yb) = (left, y, right, yb);
+            if let (Some(rgn), Some(sc)) = (update, scratch.as_ref()) {
+                let mut b = RECT::default();
+                // SAFETY: rgn は呼び出し側が WM_PAINT の間だけ生かしている領域。sc はこの関数が持つ。
+                let kind = unsafe {
+                    let _ = SetRectRgn(sc.0, l, y, r, yb);
+                    let k = CombineRgn(Some(sc.0), Some(sc.0), Some(rgn), RGN_AND);
+                    if k != NULLREGION && k != RGN_ERROR {
+                        GetRgnBox(sc.0, &mut b);
+                    }
+                    k
+                };
+                if kind == NULLREGION {
+                    continue;
+                }
+                if kind != RGN_ERROR {
+                    (l, y, r, yb) = (
+                        b.left.max(l),
+                        b.top.max(y),
+                        b.right.min(r),
+                        b.bottom.min(yb),
+                    );
+                    if l >= r || y >= yb {
+                        continue;
+                    }
+                }
+            }
             self.top_px = gy;
             prof_count(Count::Bands, 1);
-            self.fill_px(left, y, right, yb, self.bg);
+            self.fill_px(l, y, r, yb, self.bg);
             let dirty = RectDip {
-                x: left as f32 / self.scale,
+                x: l as f32 / self.scale,
                 y: y as f32 / self.scale,
-                w: (right - left) as f32 / self.scale,
+                w: (r - l) as f32 / self.scale,
                 h: (yb - y) as f32 / self.scale,
             };
             f(self, dirty);
             prof_time(Stage::Blit, || unsafe {
-                BitBlt(
-                    hdc,
-                    left,
-                    y,
-                    right - left,
-                    yb - y,
-                    Some(dc),
-                    left,
-                    y - gy,
-                    SRCCOPY,
-                )
+                BitBlt(hdc, l, y, r - l, yb - y, Some(dc), l, y - gy, SRCCOPY)
             })?;
         }
         self.top_px = 0;
@@ -536,7 +574,7 @@ impl Renderer for GdiRenderer {
                 apply_runs(&layout, &h.text, runs, &mut self.effects)
             });
             if let Ok(mut t) = self.text.try_borrow_mut() {
-                t.set_runs_hash(&h.key, &h.text, hash);
+                t.set_runs(&h.key, &h.text, hash, runs.len());
             }
         }
         self.draw_layout(&layout, &renderer, origin, default);

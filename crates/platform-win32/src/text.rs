@@ -63,6 +63,11 @@ pub(crate) fn layout_cost(utf16_len: usize) -> usize {
     256 + 64 * utf16_len
 }
 
+/// 色の範囲（`SetDrawingEffect`）1 つあたりのレイアウトの増加の推定（バイト）。実測で 1 範囲 ≈ 127 バイト
+/// （120 文字・1 文字ごとの色で 1 レイアウト ≈ 15 KB 増）。数えないとターミナルの 24 ビット色の行のレイアウトが
+/// キャッシュの上限の数倍の実メモリを持ってしまう（TM6）。
+pub(crate) const EFFECT_RANGE_COST: usize = 128;
+
 fn role_slot(font: FontRole) -> usize {
     match font {
         FontRole::Ui => 0,
@@ -205,6 +210,19 @@ impl<K: Eq + Hash + Clone, V> FifoCache<K, V> {
         }
     }
 
+    /// 項目のコストを `f(今のコスト)` に置き換える（捨てるのは次の `insert` のとき）。
+    pub(crate) fn update_cost<Q>(&mut self, key: &Q, f: impl FnOnce(usize) -> usize)
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        if let Some((_, c, _)) = self.map.get_mut(key) {
+            let new = f(*c);
+            self.total = self.total - *c + new;
+            *c = new;
+        }
+    }
+
     /// `keep` が false のものを捨てる（順序は保つ）。古い印もここで消える。
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
         let map = &mut self.map;
@@ -271,6 +289,10 @@ struct CachedLine {
     line: ShapedLine,
     /// このレイアウトに最後に設定した色の範囲の FNV-1a（`runs_hash`）。作り直したレイアウトは空の範囲の値から始まる
     runs_hash: u64,
+    /// 書式のハッシュ（`grid_hash`）。`shape_line` の項目は 0
+    fmt_hash: u64,
+    /// このレイアウトに設定した色の範囲の数（コストに数える分）
+    ranges: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -411,6 +433,160 @@ fn measure_layout(layout: Result<IDWriteTextLayout>) -> SizeDip {
     }
 }
 
+/// レイアウトのクラスタ情報を `f` に渡す（`STACK_CLUSTERS` までスタック、超える行だけヒープ）。
+fn with_clusters<R>(
+    layout: &IDWriteTextLayout,
+    f: impl FnOnce(&[DWRITE_CLUSTER_METRICS]) -> R,
+) -> Result<R> {
+    let mut n = 0u32;
+    // SAFETY: 1 回目は個数だけ（バッファ不足のエラーは想定内）。2 回目のバッファは n 個分ある。
+    unsafe {
+        let _ = layout.GetClusterMetrics(None, &mut n);
+        let mut stack = [DWRITE_CLUSTER_METRICS::default(); STACK_CLUSTERS];
+        let mut heap;
+        let buf: &mut [DWRITE_CLUSTER_METRICS] = if (n as usize) <= STACK_CLUSTERS {
+            &mut stack[..n as usize]
+        } else {
+            heap = vec![DWRITE_CLUSTER_METRICS::default(); n as usize];
+            &mut heap
+        };
+        let mut got = n;
+        if n > 0 {
+            layout.GetClusterMetrics(Some(&mut *buf), &mut got)?;
+        }
+        Ok(f(&buf[..(got as usize).min(buf.len())]))
+    }
+}
+
+/// レイアウトから幅と `stops` を作って `CachedLine` にする。
+fn finish_line(
+    layout: IDWriteTextLayout,
+    key: LayoutKey,
+    font: FontRole,
+    text: &str,
+    fmt_hash: u64,
+) -> Result<CachedLine> {
+    let mut tm = DWRITE_TEXT_METRICS::default();
+    // SAFETY: tm は DirectWrite が書き込める構造体。
+    unsafe { layout.GetMetrics(&mut tm)? };
+    let width = tm.widthIncludingTrailingWhitespace;
+    let stops = with_clusters(&layout, |cl| {
+        stops_from_clusters(text, cl.iter().map(|c| (c.length, c.width)), width)
+    })?;
+    Ok(CachedLine {
+        layout,
+        runs_hash: EMPTY_RUNS_HASH,
+        fmt_hash,
+        ranges: 0,
+        line: ShapedLine {
+            handle: LayoutHandle {
+                key,
+                font,
+                text: text.to_owned(),
+            },
+            width,
+            stops,
+        },
+    })
+}
+
+/// `shape_grid_line` の書式（桁の幅・文字ごとのセル数・太字の範囲）。
+struct Grid<'a> {
+    cell_w: f32,
+    cells: &'a [u8],
+    bold: &'a [(u32, u32)],
+}
+
+/// 書式のハッシュ（FNV-1a。`cell_w` のビット・`cells`・`bold`）。`shape_line` の項目の 0 と区別するため 0 にならない。
+fn grid_hash(g: &Grid) -> u64 {
+    let mut h = FNV_OFFSET;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(FNV_PRIME);
+        }
+    };
+    feed(&g.cell_w.to_bits().to_le_bytes());
+    feed(&(g.cells.len() as u64).to_le_bytes());
+    feed(g.cells);
+    feed(&(g.bold.len() as u64).to_le_bytes());
+    for (a, b) in g.bold {
+        feed(&a.to_le_bytes());
+        feed(&b.to_le_bytes());
+    }
+    h.max(1)
+}
+
+/// クラスタごとの文字間隔の差（`(UTF-16 の範囲, 差 DIP)`）。差は「そのクラスタの文字のセル数の合計 × `cell_w`」
+/// と実際のクラスタの幅の差で、`0.01` DIP 以内の差は無いものとする。
+fn grid_gaps(
+    text: &str,
+    clusters: &[DWRITE_CLUSTER_METRICS],
+    g: &Grid,
+) -> Vec<(DWRITE_TEXT_RANGE, f32)> {
+    let mut out = Vec::new();
+    let mut chars = text.chars();
+    let (mut ci, mut pos) = (0usize, 0u32);
+    for c in clusters {
+        let (mut u, mut cells) = (0u32, 0u32);
+        while u < u32::from(c.length) {
+            let Some(ch) = chars.next() else { break };
+            u += ch.len_utf16() as u32;
+            cells += u32::from(g.cells.get(ci).copied().unwrap_or(1));
+            ci += 1;
+        }
+        let diff = cells as f32 * g.cell_w - c.width;
+        if c.length > 0 && diff.abs() > 0.01 {
+            out.push((
+                DWRITE_TEXT_RANGE {
+                    startPosition: pos,
+                    length: u32::from(c.length),
+                },
+                diff,
+            ));
+        }
+        pos += u32::from(c.length);
+    }
+    out
+}
+
+/// 太字の範囲を設定し、ASCII だけでなければクラスタの幅を `cells × cell_w` に合わせる（前後に半分ずつ）。
+fn apply_grid(layout: &IDWriteTextLayout, text: &str, g: &Grid) -> Result<()> {
+    if !g.bold.is_empty() {
+        let runs: Vec<ColorRun> = g
+            .bold
+            .iter()
+            .map(|&(from, to)| ColorRun {
+                from,
+                to,
+                color: ulide_platform::ui::Color(0),
+            })
+            .collect();
+        let mut res = Ok(());
+        for_each_utf16_range(text, &runs, |start, len, _| {
+            let range = DWRITE_TEXT_RANGE {
+                startPosition: start,
+                length: len,
+            };
+            // SAFETY: range は text の UTF-16 の範囲内。
+            if let Err(e) = unsafe { layout.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range) } {
+                res = Err(e);
+            }
+        });
+        res?;
+    }
+    if !text.is_ascii() {
+        let gaps = with_clusters(layout, |cl| grid_gaps(text, cl, g))?;
+        if !gaps.is_empty() {
+            let l1: IDWriteTextLayout1 = layout.cast()?;
+            for (range, diff) in gaps {
+                // SAFETY: range は text の UTF-16 の範囲内。
+                unsafe { l1.SetCharacterSpacing(diff / 2.0, diff / 2.0, 0.0, range)? };
+            }
+        }
+    }
+    Ok(())
+}
+
 impl TextEngine {
     pub(crate) fn new(dpi: u32) -> Result<Self> {
         let dpi = if dpi == 0 { 96 } else { dpi };
@@ -521,54 +697,37 @@ impl TextEngine {
         prof_time(Stage::Layout, || self.build_line_inner(key, text, font))
     }
 
-    fn build_line_inner(&self, key: LayoutKey, text: &str, font: FontRole) -> Result<CachedLine> {
-        let wide: Vec<u16> = text.encode_utf16().collect();
+    fn create_layout(&self, wide: &[u16], font: FontRole) -> Result<IDWriteTextLayout> {
+        // SAFETY: format は self が持つ有効な COM オブジェクト。
         unsafe {
-            let layout = self.factory.CreateTextLayout(
-                &wide,
+            self.factory.CreateTextLayout(
+                wide,
                 &self.slots[role_slot(font)].format,
                 LAYOUT_MAX_W,
                 LAYOUT_MAX_H,
-            )?;
-            let mut tm = DWRITE_TEXT_METRICS::default();
-            layout.GetMetrics(&mut tm)?;
-            let width = tm.widthIncludingTrailingWhitespace;
-            let mut n = 0u32;
-            // 1 回目は個数だけ（バッファ不足のエラーは想定内）
-            let _ = layout.GetClusterMetrics(None, &mut n);
-            let mut stack = [DWRITE_CLUSTER_METRICS::default(); STACK_CLUSTERS];
-            let mut heap;
-            let buf: &mut [DWRITE_CLUSTER_METRICS] = if (n as usize) <= STACK_CLUSTERS {
-                &mut stack[..n as usize]
-            } else {
-                heap = vec![DWRITE_CLUSTER_METRICS::default(); n as usize];
-                &mut heap
-            };
-            let mut got = n;
-            if n > 0 {
-                layout.GetClusterMetrics(Some(&mut *buf), &mut got)?;
-            }
-            let stops = stops_from_clusters(
-                text,
-                buf[..(got as usize).min(buf.len())]
-                    .iter()
-                    .map(|c| (c.length, c.width)),
-                width,
-            );
-            Ok(CachedLine {
-                layout,
-                runs_hash: EMPTY_RUNS_HASH,
-                line: ShapedLine {
-                    handle: LayoutHandle {
-                        key,
-                        font,
-                        text: text.to_owned(),
-                    },
-                    width,
-                    stops,
-                },
-            })
+            )
         }
+    }
+
+    fn build_line_inner(&self, key: LayoutKey, text: &str, font: FontRole) -> Result<CachedLine> {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let layout = self.create_layout(&wide, font)?;
+        finish_line(layout, key, font, text, 0)
+    }
+
+    /// 桁の格子に合わせた行のレイアウト（太字・文字間隔の調整を済ませたもの）と `stops`。
+    fn build_grid_inner(
+        &self,
+        key: LayoutKey,
+        text: &str,
+        font: FontRole,
+        grid: &Grid,
+        fmt_hash: u64,
+    ) -> Result<CachedLine> {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let layout = self.create_layout(&wide, font)?;
+        apply_grid(&layout, text, grid)?;
+        finish_line(layout, key, font, text, fmt_hash)
     }
 
     /// 枠（`(owner, line)`）に入れる。同じ枠の古いレイアウトは置き換えて捨てる。
@@ -577,17 +736,62 @@ impl TextEngine {
         self.keyed.insert(LayoutSlot::from(&key), c, cost);
     }
 
-    /// 枠のレイアウトが `font`・`text` のものならその項目。
-    fn hit(&self, key: &LayoutKey, text: &str, font: FontRole) -> Option<&CachedLine> {
-        self.keyed
-            .get_ref(&LayoutSlot::from(key))
-            .filter(|c| c.line.handle.font == font && c.line.handle.text == text)
+    /// 枠のレイアウトが `font`・`text`（と `fmt` が `Some` ならその書式のハッシュ）のものならその項目。
+    fn hit(
+        &self,
+        key: &LayoutKey,
+        text: &str,
+        font: FontRole,
+        fmt: Option<u64>,
+    ) -> Option<&CachedLine> {
+        self.keyed.get_ref(&LayoutSlot::from(key)).filter(|c| {
+            c.line.handle.font == font
+                && c.line.handle.text == text
+                && fmt.is_none_or(|f| c.fmt_hash == f)
+        })
+    }
+
+    /// 桁の格子に合わせた 1 行の整形（`TextShaper::shape_grid_line`）。当たりの判定は
+    /// 「枠・役割・テキスト・書式のハッシュ」で、書式が違えば作り直して枠の古いものと置き換える。
+    pub(crate) fn shape_grid_line(
+        &mut self,
+        key: LayoutKey,
+        text: &str,
+        font: FontRole,
+        cell_w: f32,
+        cells: &[u8],
+        bold: &[(u32, u32)],
+    ) -> ShapedLine {
+        let grid = Grid {
+            cell_w,
+            cells,
+            bold,
+        };
+        let fmt_hash = grid_hash(&grid);
+        if let Some(c) = self.hit(&key, text, font, Some(fmt_hash)) {
+            let mut line = c.line.clone();
+            line.handle.key = key;
+            return line;
+        }
+        match prof_time(Stage::Layout, || {
+            self.build_grid_inner(key, text, font, &grid, fmt_hash)
+        }) {
+            Ok(c) => {
+                let line = c.line.clone();
+                self.insert_line(key, c, text.encode_utf16().count());
+                line
+            }
+            Err(e) => {
+                crate::debug_out(&format!("ULIDE: shape_grid_line failed: {e}"));
+                ShapedLine::empty(key, font)
+            }
+        }
     }
 
     /// 1 行の整形。同じ枠（`owner`・`line`）・同じ `text` ならキャッシュ（`revision` は問わない）、
     /// テキストが違えば作り直して枠の古いものと置き換える。返す `handle.key` は `key`。
     pub(crate) fn shape_line(&mut self, key: LayoutKey, text: &str, font: FontRole) -> ShapedLine {
-        if let Some(c) = self.hit(&key, text, font) {
+        if let Some(c) = self.hit(&key, text, font, Some(0)) {
             let mut line = c.line.clone();
             line.handle.key = key;
             return line;
@@ -614,7 +818,8 @@ impl TextEngine {
         text: &str,
         font: FontRole,
     ) -> Result<(IDWriteTextLayout, u64)> {
-        if let Some(c) = self.hit(&key, text, font) {
+        // 書式は問わない：描画は直前に整形した（`shape_line`／`shape_grid_line`）行のレイアウトを使う
+        if let Some(c) = self.hit(&key, text, font, None) {
             return Ok((c.layout.clone(), c.runs_hash));
         }
         let c = self.build_line(key, text, font)?;
@@ -625,11 +830,27 @@ impl TextEngine {
 
     /// `keyed_layout` で得たレイアウトに色の範囲を設定し終えたら、そのハッシュを項目に記録する。
     /// 枠のレイアウトが別のテキストに置き換わっていたら何もしない。
+    #[cfg(test)]
     pub(crate) fn set_runs_hash(&mut self, key: &LayoutKey, text: &str, hash: u64) {
-        if let Some(c) = self.keyed.get_mut(&LayoutSlot::from(key))
-            && c.line.handle.text == text
-        {
-            c.runs_hash = hash;
+        self.set_runs(key, text, hash, 0);
+    }
+
+    /// `set_runs_hash` と同じで、設定した色の範囲の数 `ranges` を項目のコストに数える
+    /// （次の挿入のときに上限を超えた分が古い順に捨てられる）。
+    pub(crate) fn set_runs(&mut self, key: &LayoutKey, text: &str, hash: u64, ranges: usize) {
+        let slot = LayoutSlot::from(key);
+        let Some(c) = self.keyed.get_mut(&slot) else {
+            return;
+        };
+        if c.line.handle.text != text {
+            return;
+        }
+        c.runs_hash = hash;
+        let old = std::mem::replace(&mut c.ranges, ranges);
+        if old != ranges {
+            self.keyed.update_cost(&slot, |cost| {
+                cost - old * EFFECT_RANGE_COST + ranges * EFFECT_RANGE_COST
+            });
         }
     }
 }
@@ -653,6 +874,21 @@ impl TextShaper for Shaper {
     fn shape_line(&self, key: LayoutKey, text: &str, font: FontRole) -> ShapedLine {
         match self.0.try_borrow_mut() {
             Ok(mut e) => e.shape_line(key, text, font),
+            Err(_) => ShapedLine::empty(key, font),
+        }
+    }
+
+    fn shape_grid_line(
+        &self,
+        key: LayoutKey,
+        text: &str,
+        font: FontRole,
+        cell_w: f32,
+        cells: &[u8],
+        bold: &[(u32, u32)],
+    ) -> ShapedLine {
+        match self.0.try_borrow_mut() {
+            Ok(mut e) => e.shape_grid_line(key, text, font, cell_w, cells, bold),
             Err(_) => ShapedLine::empty(key, font),
         }
     }
@@ -692,14 +928,22 @@ impl IColorEffect_Impl for ColorEffect_Impl {
     }
 }
 
-/// 色オブジェクトの一覧（COLORREF ごとに 1 つ。線形探索）。`SetDrawingEffect` が参照を持つので、
-/// 一覧が破棄されるまで解放しない。
+/// 色オブジェクトの一覧（COLORREF ごとに 1 つ。線形探索）。使い回すための控えで、最大 [`EFFECTS_MAX`] 個。
+/// レイアウトは `SetDrawingEffect` で自分の参照を持つので、一覧から外しても使用中のものは解放されない。
 pub(crate) type ColorEffects = Vec<(u32, IColorEffect)>;
+
+/// 色オブジェクトの控えの上限。ターミナルの 24 ビット色（1 文字ごとに違う色）で一覧が際限なく伸びないように、
+/// 満杯になったら空にして作り直す（色の種類が少ない普段の描画では満杯にならない）。
+pub(crate) const EFFECTS_MAX: usize = 256;
 
 /// `colorref` の色オブジェクト（無ければ作って一覧に足す）。
 pub(crate) fn effect_for(effects: &mut ColorEffects, colorref: u32) -> IColorEffect {
     if let Some((_, e)) = effects.iter().find(|(c, _)| *c == colorref) {
         return e.clone();
+    }
+    if effects.len() >= EFFECTS_MAX {
+        effects.clear();
+        effects.shrink_to(EFFECTS_MAX);
     }
     let e: IColorEffect = ColorEffect { color: colorref }.into();
     effects.push((colorref, e.clone()));
@@ -1271,6 +1515,137 @@ mod tests {
         assert_eq!(s.measure("ab", FontRole::Ui), SizeDip { w: 0.0, h: 0.0 });
     }
 
+    // ---- 桁の格子に合わせた行（単位 #12：PW13〜PW15） ----
+
+    /// 各文字の開始の x と `col × cell_w` の最大の差（DIP）。`stops` は 1 文字 1 要素＋末尾の前提。
+    fn grid_err(line: &ShapedLine, cells: &[u8], cell_w: f32) -> f32 {
+        let mut col = 0u32;
+        let mut worst = 0.0f32;
+        // 末尾の stop（全体の幅）も含めて、各 stop の x が「その手前までのセルの合計 × cell_w」
+        assert_eq!(line.stops.len(), cells.len() + 1, "{:?}", line.stops);
+        for (i, s) in line.stops.iter().enumerate() {
+            worst = worst.max((s.1 - col as f32 * cell_w).abs());
+            if let Some(c) = cells.get(i) {
+                col += u32::from(*c);
+            }
+        }
+        worst
+    }
+
+    /// テスト用の簡易なセル数（この crate に幅の表は無い）：U+2E80 未満 1、CJK・絵文字 2。
+    fn cells_of(text: &str) -> Vec<u8> {
+        text.chars()
+            .map(|c| if (c as u32) < 0x2E80 { 1 } else { 2 })
+            .collect()
+    }
+
+    #[test]
+    fn pw13_ascii_grid_line_advances_equal_cell_width() {
+        let mut e = TextEngine::new(96).unwrap();
+        let cell_w = e.font_metrics(FontRole::Editor).digit_w;
+        for text in ["abcdefgh", "Hello, World! 0123 ~|{}[]() iW", "          "] {
+            let cells = cells_of(text);
+            let l = e.shape_grid_line(key(0, 1), text, FontRole::Editor, cell_w, &cells, &[]);
+            assert_eq!(l.stops.len(), text.len() + 1);
+            for p in l.stops.windows(2) {
+                assert!(
+                    (p[1].1 - p[0].1 - cell_w).abs() < 0.01,
+                    "{text:?} {:?}",
+                    l.stops
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pw14_cjk_grid_line_starts_on_the_grid() {
+        let mut e = TextEngine::new(96).unwrap();
+        let cell_w = e.font_metrics(FontRole::Editor).digit_w;
+        let text = "aあb漢c";
+        let cells = [1u8, 2, 1, 2, 1];
+        let l = e.shape_grid_line(key(0, 1), text, FontRole::Editor, cell_w, &cells, &[]);
+        let err = grid_err(&l, &cells, cell_w);
+        eprintln!("PW14 cjk cell_w={cell_w} stops={:?} max_err={err}", l.stops);
+        assert!(err <= 0.5, "{:?}", l.stops);
+        // 調整しない shape_line ではずれる（調整が効いている確認）
+        let plain = e.shape_line(key(1, 1), text, FontRole::Editor);
+        eprintln!("PW14 plain stops={:?}", plain.stops);
+    }
+
+    #[test]
+    fn pw14_emoji_grid_line_report() {
+        let mut e = TextEngine::new(96).unwrap();
+        let cell_w = e.font_metrics(FontRole::Editor).digit_w;
+        for (text, cells) in [
+            ("a😀b", vec![1u8, 2, 1]),
+            ("a😀b😀c", vec![1, 2, 1, 2, 1]),
+            ("あ😀漢😀x", vec![2, 2, 2, 2, 1]),
+        ] {
+            let l = e.shape_grid_line(key(0, 1), text, FontRole::Editor, cell_w, &cells, &[]);
+            let err = grid_err(&l, &cells, cell_w);
+            eprintln!("PW14 emoji {text:?} stops={:?} max_err={err}", l.stops);
+            assert!(err <= 0.5, "{text:?} {:?}", l.stops);
+        }
+    }
+
+    /// 枠の項目のレイアウトのポインタ（作り直したかどうかの判定）。
+    fn layout_ptr(e: &TextEngine, k: &LayoutKey) -> *mut c_void {
+        e.keyed
+            .get_ref(&LayoutSlot::from(k))
+            .unwrap()
+            .layout
+            .as_raw()
+    }
+
+    #[test]
+    fn pw15_grid_cache_rebuilds_only_when_the_format_changes() {
+        let mut e = TextEngine::new(96).unwrap();
+        let cw = e.font_metrics(FontRole::Editor).digit_w;
+        let (k, text, cells) = (key(3, 1), "abあc", [1u8, 1, 2, 1]);
+        let a = e.shape_grid_line(k, text, FontRole::Editor, cw, &cells, &[]);
+        let p1 = layout_ptr(&e, &k);
+        let hold = e.keyed_layout(k, text, FontRole::Editor).unwrap().0; // 古いレイアウトを生かしておく
+        // 同じ書式：当たり（同じレイアウト・同じ結果）
+        let b = e.shape_grid_line(key(3, 2), text, FontRole::Editor, cw, &cells, &[]);
+        assert_eq!(layout_ptr(&e, &k), p1);
+        assert_eq!((&a.stops, a.width), (&b.stops, b.width));
+        // bold だけ違う：作り直して置き換える（枠は 1 つのまま）
+        e.shape_grid_line(k, text, FontRole::Editor, cw, &cells, &[(0, 2)]);
+        let p2 = layout_ptr(&e, &k);
+        assert_ne!(p2, p1);
+        assert_eq!(e.keyed.len(), 1);
+        let (l, _) = e.keyed_layout(k, text, FontRole::Editor).unwrap();
+        let mut w = DWRITE_FONT_WEIGHT_NORMAL;
+        let mut r = DWRITE_TEXT_RANGE::default();
+        unsafe { l.GetFontWeight(0, &mut w, Some(&mut r)) }.unwrap();
+        assert_eq!(w, DWRITE_FONT_WEIGHT_BOLD);
+        unsafe { l.GetFontWeight(3, &mut w, Some(&mut r)) }.unwrap();
+        assert_eq!(w, DWRITE_FONT_WEIGHT_NORMAL);
+        // bold が同じなら当たる。cell_w・cells が違っても作り直す
+        e.shape_grid_line(k, text, FontRole::Editor, cw, &cells, &[(0, 2)]);
+        assert_eq!(layout_ptr(&e, &k), p2);
+        e.shape_grid_line(k, text, FontRole::Editor, cw + 1.0, &cells, &[(0, 2)]);
+        let p3 = layout_ptr(&e, &k);
+        assert_ne!(p3, p2);
+        e.shape_grid_line(
+            k,
+            text,
+            FontRole::Editor,
+            cw + 1.0,
+            &[1, 1, 1, 1],
+            &[(0, 2)],
+        );
+        assert_ne!(layout_ptr(&e, &k), p3);
+        // shape_line の項目（書式 0）とは別扱い：shape_line を呼ぶと作り直し、その後は当たる
+        let p4 = layout_ptr(&e, &k);
+        e.shape_line(k, text, FontRole::Editor);
+        let p5 = layout_ptr(&e, &k);
+        assert_ne!(p5, p4);
+        e.shape_line(k, text, FontRole::Editor);
+        assert_eq!(layout_ptr(&e, &k), p5);
+        drop(hold);
+    }
+
     // ---- 色の範囲（単位 #6） ----
 
     use ulide_platform::ui::Color;
@@ -1372,6 +1747,37 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(effect_color(Some(&other)), None);
+    }
+
+    #[test]
+    fn color_objects_are_capped_and_kept_alive_by_their_users() {
+        // 24 ビット色を 1 文字ごとに変えても控えは EFFECTS_MAX 個まで。外れたものも使っている側の参照で生きる
+        let mut fx = ColorEffects::new();
+        let first = effect_for(&mut fx, 0);
+        for c in 1..(EFFECTS_MAX as u32 * 3) {
+            let _ = effect_for(&mut fx, c);
+            assert!(fx.len() <= EFFECTS_MAX);
+        }
+        let u: IUnknown = first.into();
+        assert_eq!(effect_color(Some(&u)), Some(COLORREF(0)));
+    }
+
+    #[test]
+    fn color_ranges_count_toward_the_layout_cost() {
+        // 1 文字ごとの色（ターミナルの 24 ビット色）のレイアウトはその分だけ重く数える（TM6）
+        let mut e = TextEngine::new(96).unwrap();
+        let k = key(0, 1);
+        let _ = e.keyed_layout(k, "abc", FontRole::Editor).unwrap();
+        let base = e.keyed.total();
+        e.set_runs(&k, "abc", 1, 3);
+        assert_eq!(e.keyed.total(), base + 3 * EFFECT_RANGE_COST);
+        e.set_runs(&k, "abc", 2, 1);
+        assert_eq!(e.keyed.total(), base + EFFECT_RANGE_COST);
+        // 別のテキストに置き換わっていたら何もしない
+        e.set_runs(&k, "xyz", 3, 50);
+        assert_eq!(e.keyed.total(), base + EFFECT_RANGE_COST);
+        e.set_runs(&k, "abc", 4, 0);
+        assert_eq!(e.keyed.total(), base);
     }
 
     #[test]

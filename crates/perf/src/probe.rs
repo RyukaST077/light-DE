@@ -172,6 +172,67 @@ pub struct Full {
     pub recovery: Option<RecoveryProbe>,
     /// 単位 #11：エラーログの状態（`errlog`）。古い IDE・`"errlog":null` の応答では None
     pub errlog: Option<ErrlogProbe>,
+    /// 単位 #12：ターミナルの状態（`terminal`）。古い IDE・`"terminal":null` の応答では None
+    pub terminal: Option<TermInfo>,
+}
+
+/// 単位 #12：`terminal`（specs/013-integrated-terminal/contracts/platform-pty.md §4）。内容・パスは含まない
+/// （行は FNV-1a のハッシュだけ：FR-040）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TermInfo {
+    /// `none`・`starting`・`running`・`exited`・`closing`
+    pub state: String,
+    pub shell_pid: u32,
+    pub cols: u64,
+    pub rows: u64,
+    /// （行, 桁）
+    pub cursor: (u64, u64),
+    pub cursor_visible: bool,
+    /// 表示中の各行（行末の空白を除く）の FNV-1a
+    pub row_hash: Vec<u64>,
+    pub scrollback: u64,
+    pub view_offset: u64,
+    pub top_line_hash: u64,
+    pub exit_code: Option<i64>,
+    pub paints: u64,
+    pub notifies: u64,
+    pub frame_timer_fires: u64,
+    pub last_output_qpc: u64,
+    pub last_paint_qpc: u64,
+    pub header_exited: bool,
+    pub panel_visible: bool,
+    /// 本体の矩形（DIP）
+    pub body: RectF,
+    /// セルの幅・高さ（DIP）
+    pub cell: (f64, f64),
+    /// フォーカスがターミナルにある
+    pub focused: bool,
+}
+
+impl TermInfo {
+    /// 表示中の行のうち空でないものの数
+    pub fn filled_rows(&self) -> usize {
+        let empty = fnv1a(b"");
+        self.row_hash.iter().filter(|&&h| h != empty).count()
+    }
+
+    /// 要約（内容は出さない）
+    pub fn brief(&self) -> String {
+        format!(
+            "state {} pid {} {}x{} cursor {:?} rows_filled {} scrollback {} view_offset {} exit {:?} header_exited {} panel {}",
+            self.state,
+            self.shell_pid,
+            self.cols,
+            self.rows,
+            self.cursor,
+            self.filled_rows(),
+            self.scrollback,
+            self.view_offset,
+            self.exit_code,
+            self.header_exited,
+            self.panel_visible
+        )
+    }
 }
 
 /// `tabs[]` の単位 #9 の追加（`missing`・`tooltip_dir`）。`id` で `TabInfo` と対応する
@@ -612,6 +673,7 @@ pub fn parse_full(json: &str) -> Option<Full> {
         conflict_bar: parse_conflict_bar(json),
         recovery: parse_recovery(json),
         errlog: parse_errlog(json),
+        terminal: parse_terminal(json),
         dialog_folder: json_bool(json, "dialog_folder"),
         dialog_unsaved: json_u64(json, "dialog_unsaved"),
         dialog_reason: json_string(json, "dialog_reason"),
@@ -1153,6 +1215,48 @@ fn parse_errlog(json: &str) -> Option<ErrlogProbe> {
         write_ms_max: json_f64(b, "write_ms_max").unwrap_or(0.0),
         write_ms_last: json_f64(b, "write_ms_last").unwrap_or(0.0),
     })
+}
+
+/// `"terminal":{…}`（無い・null・欠けたキーは None）
+fn parse_terminal(json: &str) -> Option<TermInfo> {
+    let b = object_body(json, "terminal")?;
+    Some(TermInfo {
+        state: json_string(b, "state")?,
+        shell_pid: json_u64(b, "shell_pid")? as u32,
+        cols: json_u64(b, "cols")?,
+        rows: json_u64(b, "rows")?,
+        cursor: json_pair(b, "cursor")?,
+        cursor_visible: json_bool(b, "cursor_visible")?,
+        row_hash: json_u64_array(b, "row_hash")?,
+        scrollback: json_u64(b, "scrollback")?,
+        view_offset: json_u64(b, "view_offset")?,
+        top_line_hash: json_u64(b, "top_line_hash")?,
+        exit_code: num_text(b, "exit_code").and_then(|t| t.parse().ok()),
+        paints: json_u64(b, "paints")?,
+        notifies: json_u64(b, "notifies")?,
+        frame_timer_fires: json_u64(b, "frame_timer_fires")?,
+        last_output_qpc: json_u64(b, "last_output_qpc")?,
+        last_paint_qpc: json_u64(b, "last_paint_qpc")?,
+        header_exited: json_bool(b, "header_exited")?,
+        panel_visible: json_bool(b, "panel_visible")?,
+        body: json_rectf(b, "body")?,
+        cell: {
+            let rest = field(b, "cell")?.strip_prefix('[')?;
+            let (w, h) = rest[..rest.find(']')?].split_once(',')?;
+            (w.trim().parse().ok()?, h.trim().parse().ok()?)
+        },
+        focused: json_bool(b, "focused")?,
+    })
+}
+
+/// `"key":[1,2,3]`（空配列は空）
+fn json_u64_array(json: &str, key: &str) -> Option<Vec<u64>> {
+    let rest = field(json, key)?.strip_prefix('[')?;
+    let inner = &rest[..rest.find(']')?];
+    if inner.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    inner.split(',').map(|n| n.trim().parse().ok()).collect()
 }
 
 fn parse_conflict_bar(json: &str) -> Option<ConflictBarInfo> {
@@ -1952,5 +2056,73 @@ mod tests {
         let broken = RECOVERY_JSON.replace("\"scan_done\":true", "\"scan\":true");
         let f = parse_full(&broken).expect("parse");
         assert!(f.recovery.is_none() && f.errlog.is_some());
+    }
+    const TERM_JSON: &str = concat!(
+        "{\"hash\":\"cbf29ce484222325\",\"len\":0,\"lines\":1,\"line\":1,\"col\":1,\"sel\":[0,0],",
+        "\"top\":1,\"dpi\":96,\"line_len\":0,\"line_hash\":\"cbf29ce484222325\",",
+        "\"text_left\":48.00,\"text_top\":30.00,\"line_h\":17.00,\"dialog\":null,",
+        "\"terminal\":{\"state\":\"exited\",\"shell_pid\":4242,\"cols\":100,\"rows\":3,\"cursor\":[2,5],",
+        "\"cursor_visible\":false,\"row_hash\":[12638153115695167455,1,12638153115695167455],",
+        "\"scrollback\":9,\"view_offset\":0,\"top_line_hash\":77,\"exit_code\":-1,\"paints\":5,\"notifies\":6,",
+        "\"frame_timer_fires\":7,\"last_output_qpc\":8,\"last_paint_qpc\":9,\"header_exited\":true,",
+        "\"panel_visible\":true,\"body\":[10.00,500.00,956.00,203.00],\"cell\":[8.000,17.000],\"focused\":true},\"marks\":{\"tree\":0}}"
+    );
+
+    #[test]
+    fn parses_terminal() {
+        let f = parse_full(TERM_JSON).expect("parse");
+        let t = f.terminal.expect("terminal");
+        assert_eq!(
+            (t.state.as_str(), t.shell_pid, t.cols, t.rows),
+            ("exited", 4242, 100, 3)
+        );
+        assert_eq!(t.cursor, (2, 5));
+        assert!(!t.cursor_visible && t.header_exited && t.panel_visible);
+        assert_eq!(t.row_hash.len(), 3);
+        assert_eq!((t.scrollback, t.view_offset, t.top_line_hash), (9, 0, 77));
+        assert_eq!(t.exit_code, Some(-1));
+        assert_eq!((t.paints, t.notifies, t.frame_timer_fires), (5, 6, 7));
+        assert_eq!((t.last_output_qpc, t.last_paint_qpc), (8, 9));
+        assert_eq!(t.body, [10.0, 500.0, 956.0, 203.0]);
+        assert_eq!(t.cell, (8.0, 17.0));
+        assert!(t.focused);
+    }
+
+    #[test]
+    fn terminal_absent_null_or_broken_is_none() {
+        let cut = TERM_JSON.find(",\"terminal\"").unwrap();
+        let old = format!("{}}}", &TERM_JSON[..cut]);
+        assert!(parse_full(&old).expect("parse").terminal.is_none());
+        let nulls = format!("{},\"terminal\":null}}", &TERM_JSON[..cut]);
+        assert!(parse_full(&nulls).expect("parse").terminal.is_none());
+        let broken = TERM_JSON.replace("\"panel_visible\":true", "\"panel\":true");
+        assert!(parse_full(&broken).expect("parse").terminal.is_none());
+        let exit_null = TERM_JSON.replace("\"exit_code\":-1", "\"exit_code\":null");
+        let t = parse_full(&exit_null).unwrap().terminal.unwrap();
+        assert_eq!(t.exit_code, None);
+        let empty = TERM_JSON.replace("[12638153115695167455,1,12638153115695167455]", "[]");
+        assert!(
+            parse_full(&empty)
+                .unwrap()
+                .terminal
+                .unwrap()
+                .row_hash
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn term_rows_helpers() {
+        let t = TermInfo {
+            row_hash: vec![
+                fnv1a(b"C:\\> echo hi"),
+                fnv1a(b"hi"),
+                fnv1a(b""),
+                fnv1a(b""),
+            ],
+            ..TermInfo::default()
+        };
+        assert_eq!(t.filled_rows(), 2);
+        assert!(t.brief().contains("rows_filled 2"));
     }
 }

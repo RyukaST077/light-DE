@@ -155,6 +155,7 @@ pub struct LayoutKey {
 /// | `(n << 8) \| 0x01`（n＝1〜0xFF_FFFE） | エディタの本文（n はタブの番号。[`text_owner`]） | #2・#4 |
 /// | `0x02` | 行番号（全タブで共有） | #2 |
 /// | `0x03` | IME の未確定文字列の行 | #5 |
+/// | `(n << 8) \| 0x04`（n＝セッションの番号、1 ウィンドウ 1 つなので 0） | ターミナルの行（`line` は行の通し番号。[`terminal_owner`]） | #12 |
 /// | `0xFFFF_FF01` ／ `0xFFFF_FF02` | 検索バーの入力欄（検索・置換） | #7 |
 /// | `0xFFFF_FF03` | ファイル名検索の入力欄（[`QUICK_OPEN_INPUT`]） | #8 |
 /// | `0xFFFF_FF04` | 単位 #9：ツリーの名前入力（[`TREE_NAME_INPUT`]） | #9 |
@@ -170,6 +171,8 @@ pub mod layout_owner {
     pub const NUMBER: u32 = 0x02;
     /// IME の未確定文字列（単位 #5）。
     pub const IME: u32 = 0x03;
+    /// ターミナルの行（単位 #12）。下位 8 ビット 0x04、上位はセッションの番号（1 ウィンドウ 1 つなので 0）。
+    pub const TERMINAL: u32 = 0x04;
     /// 検索バーの「検索」入力欄（単位 #7）。
     pub const FIND_INPUT: u32 = 0xFFFF_FF01;
     /// 検索バーの「置換」入力欄（単位 #7）。
@@ -192,6 +195,11 @@ pub mod layout_owner {
         TEXT | (n << 8)
     }
 
+    /// セッション `n` のターミナルの行の値（`n` は `1..=0xFF_FFFE` に折り返す：予約域に入らない）。
+    pub const fn terminal_owner(n: u32) -> u32 {
+        TERMINAL | ((n % 0x00FF_FFFE) << 8)
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -206,6 +214,7 @@ pub mod layout_owner {
                     ![
                         NUMBER,
                         IME,
+                        TERMINAL,
                         FIND_INPUT,
                         REPLACE_INPUT,
                         QUICK_OPEN_INPUT,
@@ -223,6 +232,15 @@ pub mod layout_owner {
                 assert!(!ui[i + 1..].contains(a));
             }
             assert_eq!(TREE_NAME_INPUT, 0xFFFF_FF04);
+            // ターミナル（単位 #12）：下位 8 ビット 0x04、本文（0x01）・予約域と重ならない
+            for n in [0u32, 1, 2, 0x00FF_FFFD, 0x00FF_FFFE, 0x00FF_FFFF, u32::MAX] {
+                let o = terminal_owner(n);
+                assert_eq!(o & 0xFF, TERMINAL, "n {n}");
+                assert_ne!(o & 0xFF, TEXT);
+                assert!(o < RESERVED_UI_BASE, "n {n}");
+            }
+            assert_eq!(terminal_owner(0), 0x04);
+            assert_eq!(terminal_owner(1), 0x104);
         }
     }
 }
@@ -555,6 +573,20 @@ pub trait TextShaper {
     /// 1 行（改行を含まない）を整形する。折り返しなし、Editor のタブ位置は 4 × `space_w`。
     /// 同じ `key`・同じ `text` ならキャッシュを返す。失敗は `ShapedLine::empty`。
     fn shape_line(&self, key: LayoutKey, text: &str, font: FontRole) -> ShapedLine;
+    /// 桁の格子に合わせた 1 行（単位 #12）。`cells[i]` は `text` の i 番目の文字のセル数（0・1・2）、
+    /// `bold` は太字の範囲（UTF-8 のバイト位置）。既定の実装は `shape_line`。
+    fn shape_grid_line(
+        &self,
+        key: LayoutKey,
+        text: &str,
+        font: FontRole,
+        cell_w: f32,
+        cells: &[u8],
+        bold: &[(u32, u32)],
+    ) -> ShapedLine {
+        let _ = (cell_w, cells, bold);
+        self.shape_line(key, text, font)
+    }
     /// `Renderer::measure_text` と同じ値。
     fn measure(&self, text: &str, font: FontRole) -> SizeDip;
     /// `owner` の整形結果をキャッシュから捨てる（単位 #4：閉じたタブの行。research R-13）。既定は何もしない。
@@ -876,6 +908,75 @@ pub trait WindowHandler {
     /// 測定時だけ：エラーログの要約（probe の JSON に `errlog` として足す）。
     fn probe_errlog(&self) -> Option<ErrlogProbe> {
         None
+    }
+
+    // ---- 単位 #12 の追加（既定は何もしない：specs/013-integrated-terminal/contracts/platform-pty.md §4） ----
+
+    /// 測定時だけ（`ULIDE_PERF_READY`）：`WM_APP + 0x55`（`WM_PERF_TERM`）。`code` 1＝次の起動を失敗させる。
+    fn perf_term(&mut self, _code: u32) {}
+    /// 測定時だけ：ターミナルの要約（probe の JSON に `terminal` として足す）。
+    fn probe_terminal(&self) -> Option<TerminalProbe> {
+        None
+    }
+}
+
+/// 測定時だけ：ターミナルの要約（単位 #12。内容・パスは出さない：FR-040）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct TerminalProbe {
+    /// `"none"` | `"starting"` | `"running"` | `"exited"` | `"closing"`
+    pub state: &'static str,
+    pub shell_pid: u32,
+    pub cols: u16,
+    pub rows: u16,
+    pub cursor: (u16, u16),
+    pub cursor_visible: bool,
+    /// 表示中の各行のテキスト（行末の空白を除く）の FNV-1a。
+    pub row_hash: Vec<u64>,
+    pub scrollback: usize,
+    pub view_offset: usize,
+    /// 表示の先頭行のハッシュ（AC-070 の判定用）。
+    pub top_line_hash: u64,
+    pub exit_code: Option<i64>,
+    pub paints: u32,
+    pub notifies: u32,
+    pub frame_timer_fires: u32,
+    pub last_output_qpc: u64,
+    pub last_paint_qpc: u64,
+    pub header_exited: bool,
+    pub panel_visible: bool,
+    /// 本体の矩形（DIP。スクロールバーを含む。E2E の画素の位置：E248・E251）。非表示なら 0。
+    pub body: (f32, f32, f32, f32),
+    /// セルの大きさ（DIP）。
+    pub cell: (f32, f32),
+    /// キーボードのフォーカスがターミナルにある。
+    pub focused: bool,
+}
+
+impl Default for TerminalProbe {
+    fn default() -> Self {
+        Self {
+            state: "none",
+            shell_pid: 0,
+            cols: 0,
+            rows: 0,
+            cursor: (0, 0),
+            cursor_visible: false,
+            row_hash: Vec::new(),
+            scrollback: 0,
+            view_offset: 0,
+            top_line_hash: 0,
+            exit_code: None,
+            paints: 0,
+            notifies: 0,
+            frame_timer_fires: 0,
+            last_output_qpc: 0,
+            last_paint_qpc: 0,
+            header_exited: false,
+            panel_visible: false,
+            body: (0.0, 0.0, 0.0, 0.0),
+            cell: (0.0, 0.0),
+            focused: false,
+        }
     }
 }
 

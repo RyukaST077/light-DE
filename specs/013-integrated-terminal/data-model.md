@@ -38,6 +38,8 @@ pub struct Line {
     pub combining: Vec<(u16, Box<str>)>, // 結合文字（桁 → 文字列）。ほとんど空
     pub wrapped: bool,                   // 次の行へ自動で折り返した
 }
+// 実装の注記（T043 の測定で変更）：中身は行ごとの Box ではなく scrollback.rs の塊（64 KiB → 1 MiB）に詰め、
+// 行の表（32 バイト：id・塊・位置・長さ・text の長さ・runs の数・印）から読む（PackedRef）。空いた塊はまるごと解放する。
 pub struct PackedLine {
     pub id: u64,
     pub text: Box<str>,                   // 行末の空白を除く。全角の右半分は含めない

@@ -38,4 +38,9 @@ features = [
     "Win32_UI_Input_Ime",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    # 単位 #12：疑似コンソール（ConPTY）・ジョブ・パイプ（contracts/platform-pty.md §2）
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
 ]

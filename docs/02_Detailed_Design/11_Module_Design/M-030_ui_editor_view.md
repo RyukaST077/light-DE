@@ -4,6 +4,7 @@
 
 ## 1. 概要
 アクティブなタブの内容を表示し、キー・文字・マウス・IME の入力を編集コマンド（M-006 への `editor.input`／`editor.mouse` 等）に変換する。表示は見えている行だけをレイアウト・描画し、入力経路では I/O と全体の再レイアウトをしない（03 §6.2 入力経路）。
+- 単位 #12 の注記（specs/013-integrated-terminal、A-023）：レイアウトのキャッシュの owner に `layout_owner::TERMINAL = 0x04`（ターミナルの行。`line` は行の通し番号）を足す。シェルを閉じたら `forget_owner(terminal_owner(0))` で捨てる。
 
 ## 2. パッケージ/配置
 - **Package**: `ulide-ui`
@@ -122,3 +123,4 @@ pub enum MouseInput { Press { pos: TextPos, clicks: u8, shift: bool }, Drag(Text
 | 1.2 | 2026-11-29 | 単位 #5（specs/005-clipboard-ime）の実装に合わせて注記（`ImeView`、`layout_owner::IME`、変換中の下線 A-010、整形は `Composition` ごとに 1 回 A-021、`Commit`→`Composition` の再アンカー A-020） | — |
 | 1.3 | 2026-11-30 | 単位 #6（specs/006-syntax-highlight）の実装に合わせて注記：§4.1 手順 4 は `paint(.., hl: &mut Highlighter, ..)` で 1 回の描画に予算 4 ms を 1 つ使い、行ごとに `spans` → `color_runs`（制御文字の記号・長い行の窓で表示用テキストの位置へ変換、Plain を出さず同じ色をまとめる：R-09）→ `draw_shaped(.., fg, runs)`。予算切れの行はプレーンで描いて `syntax_pending` に足し、描画の直後に `schedule_syntax(win)` で続きを予約（`paint` は `Window` を受け取らないため別の呼び出し）。続きは `continue_syntax`（`notified` から）・`on_syntax_timer`（`TIMER_SYNTAX = 3`、入力待ちの間だけの一度だけのタイマー）。編集の後は `after_edit_syntax`（`invalidate` → `settle` 1 ms → 色が変わった行から表示の下端まで無効化）。タイマーの用途に「続きの構文解析の入力待ちの間だけ」を足す（R-10、R-11、A-010、A-011） | — |
 | 1.4 | 2026-11-30 | 単位 #7（specs/007-find-replace）の実装に合わせて注記（§4.1：一致の背景の混色・現在の一致の枠 `focus_border`・スクロールバーの目印・`FIND_TIMER = 5`、構文の色の区間は変えない：R-09、R-10、A-014、A-015、A-020） | — |
+| 1.5 | 2026-12-03 | 単位 #12：owner の表に `TERMINAL = 0x04`（A-023） | — |

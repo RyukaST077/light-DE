@@ -1,0 +1,8 @@
+   Compiling ulide-platform v0.1.0 (C:\work\platform)
+   Compiling ulide-core v0.1.0 (C:\work\core)
+warning: unused variable: `x`
+  --> crates\term\src\lib.rs:3:9
+   |
+3 |     let x = 1;
+   |         ^ help: if this is intentional, prefix it with an underscore
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.21s

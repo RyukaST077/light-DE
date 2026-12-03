@@ -4,6 +4,7 @@ use crate::fs::{
     Baseline, DirEntry, FileRead, FileStat, FsOps, LIST_CHUNK, LockClaim, LockHandle, Paths,
     Recycle, RecycleOutcome, SaveOutcome,
 };
+use crate::pty::{EndReason, Pty, PtyControl, PtyEnd, PtySink, PtySpec, SpawnInfo};
 use crate::ui::{
     Clipboard, Color, ColorRun, CursorShape, DialogRequest, FontMetrics, FontRole, ImeControl,
     LayoutHandle, LayoutKey, MenuStyle, PerfMark, PointDip, PopupMenu, RectDip, Renderer,
@@ -1381,6 +1382,8 @@ pub struct FakePaths {
     fail: Mutex<HashMap<PathBuf, ErrorKind>>,
     /// `data_dir` の値（既定は `None`：単位 #11）
     data: Mutex<Option<PathBuf>>,
+    /// `home_dir` の値（既定は `None`：単位 #12）
+    home: Mutex<Option<PathBuf>>,
 }
 
 impl FakePaths {
@@ -1410,11 +1413,27 @@ impl FakePaths {
         p.set_data_dir(Some(dir.into()));
         p
     }
+
+    /// `home_dir()` の値を決める（None で解除。単位 #12）。
+    pub fn set_home_dir(&self, dir: Option<PathBuf>) {
+        *self.home.lock().unwrap_or_else(|e| e.into_inner()) = dir;
+    }
+
+    /// `home_dir()` が `dir` を返す `FakePaths`。
+    pub fn with_home_dir(dir: impl Into<PathBuf>) -> Self {
+        let p = Self::new();
+        p.set_home_dir(Some(dir.into()));
+        p
+    }
 }
 
 impl Paths for FakePaths {
     fn data_dir(&self) -> Option<PathBuf> {
         self.data.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn home_dir(&self) -> Option<PathBuf> {
+        self.home.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn normalize(&self, p: &Path) -> Result<PathBuf, PlatformError> {
@@ -1438,7 +1457,31 @@ impl Paths for FakePaths {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FakeShaper;
 
+/// `FakeShaper::shape_grid_line` の呼び出しの記録 1 件（単位 #12）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct GridCall {
+    pub key: LayoutKey,
+    pub text: String,
+    pub cell_w: f32,
+    pub cells: Vec<u8>,
+    pub bold: Vec<(u32, u32)>,
+}
+
+thread_local! {
+    /// `FakeShaper` は値のない型（`Copy`）なので、記録はスレッドごとに持つ（試験は 1 スレッドで動く）。
+    static GRID_CALLS: RefCell<Vec<GridCall>> = const { RefCell::new(Vec::new()) };
+}
+
 impl FakeShaper {
+    /// このスレッドで記録された `shape_grid_line` の呼び出し（古い順）。
+    pub fn grid_calls() -> Vec<GridCall> {
+        GRID_CALLS.with(|c| c.borrow().clone())
+    }
+    /// `grid_calls` の記録を空にする。
+    pub fn clear_grid_calls() {
+        GRID_CALLS.with(|c| c.borrow_mut().clear());
+    }
+
     /// 前の文字に付く（書記素を切らない）文字か。
     fn extends(c: char) -> bool {
         matches!(c as u32,
@@ -1497,6 +1540,26 @@ impl TextShaper for FakeShaper {
             stops,
         }
     }
+    fn shape_grid_line(
+        &self,
+        key: LayoutKey,
+        text: &str,
+        font: FontRole,
+        cell_w: f32,
+        cells: &[u8],
+        bold: &[(u32, u32)],
+    ) -> ShapedLine {
+        GRID_CALLS.with(|c| {
+            c.borrow_mut().push(GridCall {
+                key,
+                text: text.to_owned(),
+                cell_w,
+                cells: cells.to_vec(),
+                bold: bold.to_vec(),
+            })
+        });
+        self.shape_line(key, text, font)
+    }
     fn measure(&self, text: &str, font: FontRole) -> SizeDip {
         let key = LayoutKey {
             owner: 0,
@@ -1507,6 +1570,202 @@ impl TextShaper for FakeShaper {
             w: self.shape_line(key, text, font).width,
             h: 20.0,
         }
+    }
+}
+
+// ---- 単位 #12：疑似コンソールの偽実装（contracts/platform-pty.md §1.1） ----
+
+#[derive(Default)]
+struct PtyState {
+    sink: Option<Box<dyn PtySink>>,
+    starts: usize,
+    last_spec: Option<PtySpec>,
+    fail_start: Option<PlatformError>,
+    /// `spawn_err` を流した（以後 end・output を捨てる：P2）。
+    spawn_failed: bool,
+    /// `end` を流した（以後 output・write を捨てる：P3・P4）。
+    ended: bool,
+    writes: Vec<Vec<u8>>,
+    resizes: Vec<(u16, u16)>,
+    closes: usize,
+    joins: usize,
+    waits: Vec<u32>,
+    process_count: Option<usize>,
+    children: Vec<String>,
+}
+
+type PtyShared = Arc<Mutex<PtyState>>;
+
+fn pty_lock(s: &PtyShared) -> MutexGuard<'_, PtyState> {
+    s.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `sink` を一時的に取り出して `f` を呼ぶ（呼び出し中は Mutex を持たないので、sink の中から handle を触れる）。
+fn with_sink<R>(s: &PtyShared, f: impl FnOnce(&mut dyn PtySink) -> R) -> Option<R> {
+    let mut sink = pty_lock(s).sink.take()?;
+    let r = f(sink.as_mut());
+    let mut st = pty_lock(s);
+    if st.sink.is_none() {
+        st.sink = Some(sink);
+    }
+    Some(r)
+}
+
+/// `Pty` の偽実装。`start` は記録するだけで、通知は `FakePtyHandle` から同じスレッドで流す。
+#[derive(Clone)]
+pub struct FakePty {
+    state: PtyShared,
+}
+
+/// `FakePty` の試験側の操作・記録の取り出し。
+#[derive(Clone)]
+pub struct FakePtyHandle {
+    state: PtyShared,
+}
+
+impl FakePty {
+    pub fn new() -> (FakePty, FakePtyHandle) {
+        let state: PtyShared = Arc::default();
+        (
+            FakePty {
+                state: state.clone(),
+            },
+            FakePtyHandle { state },
+        )
+    }
+}
+
+impl Pty for FakePty {
+    fn start(
+        &self,
+        spec: PtySpec,
+        sink: Box<dyn PtySink>,
+    ) -> Result<Box<dyn PtyControl>, PlatformError> {
+        let mut st = pty_lock(&self.state);
+        st.starts += 1;
+        st.last_spec = Some(spec);
+        if let Some(e) = st.fail_start.clone() {
+            return Err(e);
+        }
+        st.sink = Some(sink);
+        st.spawn_failed = false;
+        st.ended = false;
+        Ok(Box::new(FakePtyControl {
+            state: self.state.clone(),
+        }))
+    }
+}
+
+impl FakePtyHandle {
+    /// `start` の呼び出し回数（失敗させたものも数える）。
+    pub fn starts(&self) -> usize {
+        pty_lock(&self.state).starts
+    }
+    /// 最後の `start` に渡された `PtySpec`。
+    pub fn last_spec(&self) -> Option<PtySpec> {
+        pty_lock(&self.state).last_spec.clone()
+    }
+    /// `Some` なら `start` 自体が `Err` を返す。`None` で戻す。
+    pub fn fail_start(&self, e: Option<PlatformError>) {
+        pty_lock(&self.state).fail_start = e;
+    }
+    /// `sink.spawned(Ok(..))` を呼ぶ。
+    pub fn spawn_ok(&self, pid: u32, name: &str) {
+        let info = SpawnInfo {
+            shell_pid: pid,
+            shell_name: name.to_owned(),
+        };
+        with_sink(&self.state, |s| s.spawned(Ok(info)));
+    }
+    /// `sink.spawned(Err(e))` を呼ぶ。以後 end・output は捨てる（P2）。
+    pub fn spawn_err(&self, e: PlatformError) {
+        pty_lock(&self.state).spawn_failed = true;
+        with_sink(&self.state, |s| s.spawned(Err(e)));
+    }
+    /// `sink.output` を呼び、`reply`（入力の待ち行列へ積む分）を返す。end・spawn_err の後は捨てて空。
+    pub fn output(&self, bytes: &[u8]) -> Vec<u8> {
+        {
+            let st = pty_lock(&self.state);
+            if st.ended || st.spawn_failed {
+                return Vec::new();
+            }
+        }
+        let mut reply = Vec::new();
+        with_sink(&self.state, |s| s.output(bytes, &mut reply));
+        reply
+    }
+    /// `sink.ended` を呼ぶ（1 回だけ。spawn_err の後・2 回目以降は捨てる）。
+    pub fn end(&self, reason: EndReason, code: Option<u32>) {
+        {
+            let mut st = pty_lock(&self.state);
+            if st.ended || st.spawn_failed {
+                return;
+            }
+            st.ended = true;
+        }
+        with_sink(&self.state, |s| s.ended(PtyEnd { reason, code }));
+    }
+    /// `PtyControl::write` の記録（end の後は含まない）。
+    pub fn writes(&self) -> Vec<Vec<u8>> {
+        pty_lock(&self.state).writes.clone()
+    }
+    pub fn resizes(&self) -> Vec<(u16, u16)> {
+        pty_lock(&self.state).resizes.clone()
+    }
+    pub fn closes(&self) -> usize {
+        pty_lock(&self.state).closes
+    }
+    pub fn joins(&self) -> usize {
+        pty_lock(&self.state).joins
+    }
+    /// `wait(timeout_ms)` の引数の記録。
+    pub fn waits(&self) -> Vec<u32> {
+        pty_lock(&self.state).waits.clone()
+    }
+    /// `PtyControl::process_count` が返す値。
+    pub fn set_process_count(&self, n: Option<usize>) {
+        pty_lock(&self.state).process_count = n;
+    }
+    /// `PtyControl::child_names` が返す名前（`max` 個までに切る）。
+    pub fn set_children(&self, names: Vec<String>) {
+        pty_lock(&self.state).children = names;
+    }
+}
+
+struct FakePtyControl {
+    state: PtyShared,
+}
+
+impl PtyControl for FakePtyControl {
+    fn write(&self, bytes: Vec<u8>) {
+        let mut st = pty_lock(&self.state);
+        if !st.ended {
+            st.writes.push(bytes);
+        }
+    }
+    fn resize(&self, cols: u16, rows: u16) {
+        pty_lock(&self.state).resizes.push((cols, rows));
+    }
+    fn process_count(&self) -> Option<usize> {
+        pty_lock(&self.state).process_count
+    }
+    fn child_names(&self, max: usize) -> Vec<String> {
+        pty_lock(&self.state)
+            .children
+            .iter()
+            .take(max)
+            .cloned()
+            .collect()
+    }
+    fn close(&self) {
+        pty_lock(&self.state).closes += 1;
+    }
+    fn wait(&self, timeout_ms: u32) -> bool {
+        pty_lock(&self.state).waits.push(timeout_ms);
+        true
+    }
+    fn join(self: Box<Self>) {
+        pty_lock(&self.state).joins += 1;
     }
 }
 
@@ -1673,7 +1932,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::ui::PopupEntry;
+    use crate::ui::{PopupEntry, layout_owner};
 
     #[test]
     fn fake_window_records() {
@@ -1753,6 +2012,30 @@ mod tests {
         assert_eq!(l.stops, vec![(0, 0.0), (6, 16.0), (14, 32.0), (32, 48.0)]);
         assert_eq!(sh.shape_line(k, "", FontRole::Editor).stops, vec![(0, 0.0)]);
         assert_eq!(sh.measure("ab", FontRole::Editor).w, 16.0);
+    }
+
+    #[test]
+    fn fake_shaper_records_grid_calls() {
+        FakeShaper::clear_grid_calls();
+        let k = LayoutKey {
+            owner: layout_owner::terminal_owner(0),
+            line: 3,
+            revision: 0,
+        };
+        let l = FakeShaper.shape_grid_line(k, "a漢", FontRole::Editor, 9.5, &[1, 2], &[(0, 1)]);
+        assert_eq!(l, FakeShaper.shape_line(k, "a漢", FontRole::Editor));
+        assert_eq!(
+            FakeShaper::grid_calls(),
+            vec![GridCall {
+                key: k,
+                text: "a漢".into(),
+                cell_w: 9.5,
+                cells: vec![1, 2],
+                bold: vec![(0, 1)],
+            }]
+        );
+        FakeShaper::clear_grid_calls();
+        assert!(FakeShaper::grid_calls().is_empty());
     }
 
     #[test]

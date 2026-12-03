@@ -23,10 +23,6 @@ pub const TREE_HINT: &str = "フォルダが開かれていません（Ctrl+Shif
 /// ターミナルパネルの見出し。
 pub const TERMINAL_HEADING: &str = "ターミナル";
 
-/// ターミナル未起動時の案内（A-004）。
-pub const TERMINAL_HINT: &str =
-    "ターミナルは起動していません。メニュー［ターミナル］→［ターミナルを開く］で起動します。";
-
 /// 新規タブの表示名：「無題-{n}」。
 pub fn untitled(n: u32) -> String {
     format!("無題-{n}")
@@ -645,6 +641,108 @@ pub fn c003_task(path_or_name: &str, local_time: &str, i: usize, n: usize) -> Ta
 pub fn restored_name(display: &str) -> String {
     format!("{display}（復元）")
 }
+
+// ---------------------------------------------------------------------------
+// 単位 #12：ターミナル（contracts/ui-app-terminal.md §1、00_Screen_Common E-301・I-301・C-009、SCR-014）。
+
+/// ターミナルの確認・エラーのダイアログの tag（既存の tag と重ならない値：R-15）。
+pub const TERM_CLOSE_TAG: u32 = 16;
+pub const TERM_ERROR_TAG: u32 = 17;
+
+/// C-009 のボタン：「閉じる(C)」（既定はキャンセル 103。SCR-014 §2）。
+pub const BTN_TERM_CLOSE: u32 = 131;
+pub const BTN_TERM_CLOSE_LABEL: &str = "閉じる(&C)";
+
+/// ターミナルパネルの見出し：「ターミナル — {name}」（SCR-001 §2.4）。
+pub fn terminal_heading(name: &str) -> String {
+    format!("{TERMINAL_HEADING} — {name}")
+}
+
+/// 見出しの右端：シェルが終了済み（SCR-001 §2.4 No.2）。
+pub const TERMINAL_EXITED_TAG: &str = "[終了済み]";
+
+/// I-301：ターミナルの最終行。
+pub fn i301(code: i64) -> String {
+    format!("[プロセスは終了しました（終了コード {code}）]")
+}
+
+/// E-301 の補足（主文の後に続く）。
+pub const E301_SUB: &str = "設定でシェルを変更できます。";
+
+/// E-301 の主文：「ターミナルを開けません。シェル「{shell}」を起動できませんでした。{cause}」。
+/// `cause` は `e301_cause` の戻り値。補足は `E301_SUB`。
+pub fn e301(shell: &str, cause: &str) -> String {
+    format!(
+        "ターミナルを開けません。シェル「{}」を起動できませんでした。{cause}",
+        escape_display(shell)
+    )
+}
+
+/// E-301 の `{cause}`（IF-001 §4：見つからない・起動できない＝Spawn、アクセス拒否、
+/// 疑似コンソールなどを作れない＝Internal）。文は `cause_text` と同じ。
+pub fn e301_cause(kind: ErrorKind, code: u32) -> String {
+    cause_text(kind, code)
+}
+
+/// C-009 の主文・補足（SCR-014）。
+pub const C009_MAIN: &str = "ターミナルでコマンドが実行中です。";
+pub const C009_SUB: &str = "閉じると実行中のコマンドも終了します。";
+
+/// C-009 の「実行中：{names}」の行（S-40：最大 3 件、超過は「ほか {n} 件」。名前が無ければ `None`）。
+pub fn c009_running(names: &[String]) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    let shown: Vec<_> = names.iter().take(3).map(|n| escape_display(n)).collect();
+    let mut line = format!("実行中：{}", shown.join("、"));
+    if names.len() > 3 {
+        line.push_str(&format!("、ほか {} 件", names.len() - 3));
+    }
+    Some(line)
+}
+
+/// E-301 のダイアログ（OK だけ：IF-001 §4、AC-072）。
+pub fn e301_task(shell: &str, kind: ErrorKind, code: u32) -> TaskSpec {
+    TaskSpec {
+        icon: TaskIcon::Error,
+        title: PRODUCT_NAME.to_string(),
+        main: e301(shell, &e301_cause(kind, code)),
+        content: E301_SUB.to_string(),
+        expanded: Some(format!(
+            "コード: E-301 ／ 種別: {} ／ OS エラー: 0x{code:08X}",
+            kind.name()
+        )),
+        buttons: vec![(BTN_OK, "OK".to_string())],
+        default: BTN_OK,
+        on_cancel: Some(BTN_OK),
+    }
+}
+
+/// C-009（SCR-014）：［閉じる(C)］［キャンセル］、既定はキャンセル。実行中の名前が無ければその行を省く（S-40）。
+pub fn c009_task(names: &[String]) -> TaskSpec {
+    let mut content = C009_SUB.to_string();
+    if let Some(line) = c009_running(names) {
+        content.push('\n');
+        content.push_str(&line);
+    }
+    TaskSpec {
+        icon: TaskIcon::Warning,
+        title: PRODUCT_NAME.to_string(),
+        main: C009_MAIN.to_string(),
+        content,
+        expanded: None,
+        buttons: vec![
+            (BTN_TERM_CLOSE, BTN_TERM_CLOSE_LABEL.to_string()),
+            (BTN_CANCEL, BTN_CANCEL_LABEL.to_string()),
+        ],
+        default: BTN_CANCEL,
+        on_cancel: Some(BTN_CANCEL),
+    }
+}
+
+/// ターミナルの右クリックメニュー（SCR-001 §4.5）：(ID, ラベル, アクセスキー)。
+pub const TERM_MENU_COPY: (u32, &str, char) = (1, "コピー(C)", 'C');
+pub const TERM_MENU_PASTE: (u32, &str, char) = (2, "貼り付け(P)", 'P');
 
 #[cfg(test)]
 mod tests {
@@ -1266,5 +1364,70 @@ mod tests {
             [NOTICE_W101, NOTICE_W102, NOTICE_W103, NOTICE_W104],
             ["W-101", "W-102", "W-103", "W-104"]
         );
+    }
+
+    #[test]
+    fn ms09_terminal_texts() {
+        assert_eq!(terminal_heading("cmd.exe"), "ターミナル — cmd.exe");
+        assert_eq!(TERMINAL_EXITED_TAG, "[終了済み]");
+        assert_eq!(i301(0), "[プロセスは終了しました（終了コード 0）]");
+        assert_eq!(i301(-1), "[プロセスは終了しました（終了コード -1）]");
+        let cause = e301_cause(ErrorKind::Spawn, 2);
+        assert_eq!(
+            e301("cmd.exe", &cause),
+            "ターミナルを開けません。シェル「cmd.exe」を起動できませんでした。指定されたプログラムが見つからないか、起動できません。"
+        );
+        assert_eq!(E301_SUB, "設定でシェルを変更できます。");
+        assert_eq!(
+            e301_cause(ErrorKind::PermissionDenied, 5),
+            "アクセスが拒否されました。"
+        );
+        assert_eq!(
+            e301_cause(ErrorKind::Internal, 0x8007_0057),
+            "予期しないエラーが発生しました。"
+        );
+        // シェルの名前の制御文字はエスケープする（原則 V）。
+        assert!(!e301("a\u{202E}b", "x").contains('\u{202E}'));
+    }
+
+    #[test]
+    fn ms10_c009() {
+        assert_eq!(C009_MAIN, "ターミナルでコマンドが実行中です。");
+        assert_eq!(C009_SUB, "閉じると実行中のコマンドも終了します。");
+        assert_eq!(c009_running(&[]), None);
+        let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            c009_running(&n(&["PING.EXE"])).as_deref(),
+            Some("実行中：PING.EXE")
+        );
+        assert_eq!(
+            c009_running(&n(&["a.exe", "b.exe", "c.exe"])).as_deref(),
+            Some("実行中：a.exe、b.exe、c.exe")
+        );
+        assert_eq!(
+            c009_running(&n(&["a", "b", "c", "d", "e"])).as_deref(),
+            Some("実行中：a、b、c、ほか 2 件")
+        );
+    }
+
+    #[test]
+    fn ms11_terminal_ids_do_not_collide() {
+        assert_eq!(BTN_TERM_CLOSE, 131);
+        assert_eq!(BTN_TERM_CLOSE_LABEL, "閉じる(&C)");
+        assert_eq!((TERM_CLOSE_TAG, TERM_ERROR_TAG), (16, 17));
+        let existing = [
+            BTN_SAVE_CLOSE,
+            BTN_DISCARD_CLOSE,
+            BTN_CANCEL,
+            BTN_OVERWRITE,
+            BTN_OK,
+            BTN_RECYCLE,
+            BTN_DELETE_PERMANENT,
+            BTN_RESTORE,
+            BTN_DISCARD_RESTORE,
+        ];
+        assert!(!existing.contains(&BTN_TERM_CLOSE));
+        assert_eq!(TERM_MENU_COPY, (1, "コピー(C)", 'C'));
+        assert_eq!(TERM_MENU_PASTE, (2, "貼り付け(P)", 'P'));
     }
 }

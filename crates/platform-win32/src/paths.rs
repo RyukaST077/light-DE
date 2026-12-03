@@ -44,6 +44,13 @@ impl Paths for Win32Paths {
             .get_or_init(|| data_dir_from(std::env::var_os("LOCALAPPDATA")))
             .clone()
     }
+
+    /// `%USERPROFILE%`（絶対パスのときだけ。単位 #12）。存在の確認はしない（ターミナルの制御スレッドが行う）。
+    fn home_dir(&self) -> Option<PathBuf> {
+        std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    }
 }
 
 /// データ領域のフォルダ名（ADR-013）。

@@ -249,4 +249,8 @@ pub trait Paths: Send + Sync {
     fn data_dir(&self) -> Option<PathBuf> {
         None
     }
+    /// ユーザーのホームフォルダ（`%USERPROFILE%`。単位 #12：ターミナルの作業フォルダの代わり）。存在の確認はしない。既定は `None`。
+    fn home_dir(&self) -> Option<PathBuf> {
+        None
+    }
 }

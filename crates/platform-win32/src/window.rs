@@ -536,12 +536,21 @@ fn handle(inner: &Inner, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
             if prof {
                 perf::prof_paint_begin();
             }
+            // 無効領域（BeginPaint の前に取る。離れた 2 か所の無効化で間の帯を描かないため：render.rs）
+            // SAFETY: 空の領域を作って無効領域を写す。EndPaint の後に解放する。
+            let rgn = unsafe { CreateRectRgn(0, 0, 0, 0) };
+            let update = (!rgn.is_invalid()
+                && unsafe { GetUpdateRgn(hwnd, rgn, false) } == COMPLEXREGION)
+                .then_some(rgn);
             let mut ps = PAINTSTRUCT::default();
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-            let painted = on_paint(inner, hdc, ps.rcPaint);
+            let painted = on_paint(inner, hdc, ps.rcPaint, update);
             // 再入で描けなかったときも検証する（描画の連鎖を防ぐ）
             unsafe {
                 let _ = EndPaint(hwnd, &ps);
+                if !rgn.is_invalid() {
+                    let _ = DeleteObject(rgn.into());
+                }
             }
             // 測定時だけ：mark_perf で待っている印に、EndPaint の直後の QPC を記録する（描けたときだけ）
             if painted {
@@ -805,6 +814,15 @@ fn handle(inner: &Inner, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 def(hwnd, msg, wp, lp)
             }
         }
+        perf::WM_PERF_TERM => {
+            // 測定時だけ：ターミナルの測定の入口（単位 #12。wParam 1＝次の起動を失敗させる）。測定時でなければ既定の処理
+            if inner.probe_enabled {
+                with_handler(inner, |h, _| h.perf_term(wp.0 as u32));
+                LRESULT(0)
+            } else {
+                def(hwnd, msg, wp, lp)
+            }
+        }
         WM_QUERYENDSESSION => {
             // セッションの終了の前の退避（R-13）。借用できなければ何もせず、ダイアログも出さずに TRUE
             with_handler(inner, |h, w| h.session_ending(w));
@@ -931,7 +949,7 @@ fn on_ime(inner: &Inner, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
 }
 
 /// 描けたら true。再入（借用中）で描かなかったときは false。
-fn on_paint(inner: &Inner, hdc: HDC, rc: RECT) -> bool {
+fn on_paint(inner: &Inner, hdc: HDC, rc: RECT, update: Option<HRGN>) -> bool {
     // 再入のときは描かない（検証だけ）
     let Ok(mut handler) = inner.handler.try_borrow_mut() else {
         return false;
@@ -943,7 +961,9 @@ fn on_paint(inner: &Inner, hdc: HDC, rc: RECT) -> bool {
         return false;
     };
     let dpi = Window::dpi(inner);
-    let r = renderer.paint_frame(hdc, rc, dpi, &mut |r, dirty| handler.paint(inner, r, dirty));
+    let r = renderer.paint_frame(hdc, rc, update, dpi, &mut |r, dirty| {
+        handler.paint(inner, r, dirty)
+    });
     if let Err(e) = r {
         crate::debug_out(&format!("ULIDE: paint failed: {e}"));
     }
@@ -1035,7 +1055,7 @@ fn on_probe(inner: &Inner, hwnd: HWND, wp: WPARAM, lp: LPARAM) -> bool {
                         h.probe_popup(),
                         h.probe_watch(),
                         h.probe_conflict_bar(),
-                        (h.probe_recovery(), h.probe_errlog()),
+                        (h.probe_recovery(), h.probe_errlog(), h.probe_terminal()),
                     )
                 })
         })
@@ -1050,7 +1070,7 @@ fn on_probe(inner: &Inner, hwnd: HWND, wp: WPARAM, lp: LPARAM) -> bool {
         popup,
         watch,
         conflict_bar,
-        (recovery, errlog),
+        (recovery, errlog, terminal),
     )) = probe
     else {
         return false;
@@ -1077,6 +1097,7 @@ fn on_probe(inner: &Inner, hwnd: HWND, wp: WPARAM, lp: LPARAM) -> bool {
             conflict_bar,
             recovery,
             errlog,
+            terminal: terminal.as_ref(),
             marks: inner.perf_marks.values(),
         },
     );

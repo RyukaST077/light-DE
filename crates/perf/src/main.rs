@@ -3,7 +3,7 @@
 //! ```text
 //! ulide-perf startup [--runs 20] [--rammap <path>] [--exe <path>]
 //! ulide-perf idle    [--tabs <n> [--dirty <k>] | --s2] [--exe <path>]
-//! ulide-perf e2e     [--only shell|edit|file|tab|clip|ime|syntax|find|tree|ops|repaint|watch|recovery] [--exe <path>] [--shots <dir>]
+//! ulide-perf e2e     [--only shell|edit|file|tab|clip|ime|syntax|find|tree|ops|repaint|watch|recovery|terminal] [--exe <path>] [--shots <dir>]
 //! ulide-perf latency [--samples 100] [--lines 1000] [--during-open <path> | --tab-switch | --page [--two-tabs] | --file [<path>] | --s2] [--warm none|pin|sibling|other] [--exe <path>]
 //! ulide-perf tabmem  [--exe <path>]
 //! ulide-perf synmem  [--exe <path>]
@@ -18,6 +18,9 @@
 //! ulide-perf recoveryperf [--exe <path>]
 //! ulide-perf recoverykill [--runs 20] [--exe <path>]
 //! ulide-perf paintprof --scenario find|page|tab [--samples 100] [--gap <ms>] [--warm none|pin|sibling|other] [--no-dup] [--exe <path>]
+//! ulide-perf termbench [--bytes 10000000] [--runs 20]
+//! ulide-perf termperf  [--warm none|other] [--only tm1,tm2,...]
+//! ulide-perf termchild colors|progress|unsupported|wide|seq <n>|flood <bytes> [--per-char]|ignore-close|echo-ready
 //! ```
 //!
 //! 標準出力に 1 行の JSON、標準エラーに人が読む要約。終了コード：0＝合格、1＝不合格あり、2＝測定できなかった。
@@ -40,6 +43,7 @@ mod e2e_recovery;
 mod e2e_repaint;
 mod e2e_syntax;
 mod e2e_tab;
+mod e2e_term;
 mod e2e_tree;
 mod e2e_watch;
 mod findperf;
@@ -58,6 +62,9 @@ mod report;
 mod savekill;
 mod synmem;
 mod tabmem;
+mod termbench;
+mod termchild;
+mod termperf;
 mod treeopperf;
 mod treeperf;
 mod watchperf;
@@ -76,7 +83,7 @@ use windows::Win32::UI::HiDpi::{
 const USAGE: &str = "usage:
   ulide-perf startup [--runs N] [--rammap <path>] [--exe <path>]
   ulide-perf idle    [--tabs N [--dirty K] | --s2] [--exe <path>]
-  ulide-perf e2e     [--only shell|edit|file|tab|clip|ime|syntax|find|tree|ops|repaint|watch|recovery] [--exe <path>] [--shots <dir>]
+  ulide-perf e2e     [--only shell|edit|file|tab|clip|ime|syntax|find|tree|ops|repaint|watch|recovery|terminal] [--exe <path>] [--shots <dir>]
   ulide-perf latency [--samples N] [--lines N] [--during-open <path> | --tab-switch | --page [--two-tabs] | --file [<path>] | --s2] [--warm none|pin|sibling|other] [--exe <path>]
   ulide-perf tabmem  [--exe <path>]
   ulide-perf synmem  [--exe <path>]
@@ -91,6 +98,9 @@ const USAGE: &str = "usage:
   ulide-perf recoveryperf [--exe <path>]
   ulide-perf recoverykill [--runs N] [--exe <path>]
   ulide-perf paintprof --scenario find|page|tab [--samples N] [--gap <ms>] [--warm none|pin|sibling|other] [--no-dup] [--exe <path>]
+  ulide-perf termbench [--bytes N] [--runs N]
+  ulide-perf termperf  [--warm none|other] [--only tm1,...,tm8,tm10]
+  ulide-perf termchild colors|progress|unsupported|wide|seq <n>|flood <bytes> [--per-char]|ignore-close|echo-ready
 exit: 0 = pass, 1 = failure, 2 = could not measure";
 
 /// NFR-001：起動 → 編集可能状態の中央値の上限（ms）
@@ -124,6 +134,8 @@ enum Only {
     Repaint,
     /// 外部変更の検知・反映（E184〜E208：単位 #10）
     Watch,
+    /// ターミナル（E243〜E264：単位 #12）
+    Terminal,
     /// 未保存内容の退避・復元とエラーログ（E209〜E232：単位 #11）
     Recovery,
 }
@@ -230,6 +242,11 @@ enum Cmd {
         runs: usize,
         exe: Option<PathBuf>,
     },
+    /// ターミナルのモデルへ 10 MB を流し込む時間（単位 #12：contracts/perf-cli.md §4）
+    Termbench(termbench::Args),
+    Termperf(termperf::Args),
+    /// ターミナルの中で動かす試験用の子プログラム（単位 #12：contracts/perf-cli.md §1）。引数は `termchild` の後ろ
+    Termchild(Vec<String>),
     Help,
 }
 
@@ -239,6 +256,15 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
     };
     if sub == "paintprof" {
         return Ok(paintprof::parse_args(&args[1..])?.map_or(Cmd::Help, Cmd::Paintprof));
+    }
+    if sub == "termperf" {
+        return Ok(termperf::parse_args(&args[1..])?.map_or(Cmd::Help, Cmd::Termperf));
+    }
+    if sub == "termbench" {
+        return Ok(termbench::parse_args(&args[1..])?.map_or(Cmd::Help, Cmd::Termbench));
+    }
+    if sub == "termchild" {
+        return Ok(Cmd::Termchild(args[1..].to_vec()));
     }
     let mut runs = 20usize;
     let mut cycles = 30usize;
@@ -318,9 +344,10 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
                     "repaint" => Only::Repaint,
                     "watch" => Only::Watch,
                     "recovery" => Only::Recovery,
+                    "terminal" => Only::Terminal,
                     other => {
                         return Err(format!(
-                            "--only: shell, edit, file, tab, clip, ime, syntax, find, repaint, tree, ops, watch or recovery expected: {other}"
+                            "--only: shell, edit, file, tab, clip, ime, syntax, find, repaint, tree, ops, watch, recovery or terminal expected: {other}"
                         ));
                     }
                 }
@@ -745,6 +772,12 @@ fn e2e(exe: PathBuf, shots: Option<PathBuf>, only: Only) -> i32 {
     }
     if both || only == Only::Recovery {
         match e2e_recovery::run(&exe, shots.as_deref()) {
+            Ok(s) => steps.extend(s),
+            Err(e) => return cannot_measure("e2e", &format!("phase {}: {e}", steps.len())),
+        }
+    }
+    if both || only == Only::Terminal {
+        match e2e_term::run(&exe, shots.as_deref()) {
             Ok(s) => steps.extend(s),
             Err(e) => return cannot_measure("e2e", &format!("phase {}: {e}", steps.len())),
         }
@@ -1176,6 +1209,10 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // 試験用の子プログラムはターミナルの中で動く：測定ツールの後始末・DPI の設定をせずにすぐ実行する
+    if let Cmd::Termchild(a) = &cmd {
+        std::process::exit(termchild::run(a));
+    }
     // 前回の異常終了で残った子プロセス用の使い捨て AppData（data\appdata-*）を消す
     fixtures::cleanup_stale_appdata();
     fixtures::cleanup_stale_rc();
@@ -1188,6 +1225,9 @@ fn main() {
             println!("{USAGE}");
             0
         }
+        Cmd::Termbench(a) => termbench::run(&a),
+        Cmd::Termperf(a) => termperf::run(&default_exe(), &a),
+        Cmd::Termchild(a) => termchild::run(&a),
         Cmd::Startup { runs, rammap, exe } => {
             startup(runs, rammap, exe.unwrap_or_else(default_exe))
         }
@@ -1715,7 +1755,7 @@ mod tests {
         assert!(parse_args(&a(&["e2e", "--only", "op"])).is_err());
         assert!(parse_args(&a(&["idle", "--only", "ops"])).is_err());
         let err = parse_args(&a(&["e2e", "--only", "x"])).unwrap_err();
-        assert!(err.contains("watch or recovery"), "{err}");
+        assert!(err.contains("recovery or terminal"), "{err}");
         assert!(USAGE.contains("syntax|find|tree|ops"));
     }
 
@@ -1729,7 +1769,7 @@ mod tests {
                 only: Only::Repaint
             })
         );
-        assert!(USAGE.contains("|repaint|watch|recovery]"));
+        assert!(USAGE.contains("|repaint|watch|recovery|terminal]"));
         assert!(matches!(
             parse_args(&a(&["paintprof", "--scenario", "page"])),
             Ok(Cmd::Paintprof(_))
@@ -1748,7 +1788,7 @@ mod tests {
             })
         );
         assert!(parse_args(&a(&["e2e", "--only", "Watch"])).is_err());
-        assert!(USAGE.contains("|repaint|watch|recovery]"));
+        assert!(USAGE.contains("|repaint|watch|recovery|terminal]"));
         assert_eq!(
             parse_args(&a(&["watchperf"])),
             Ok(Cmd::Watchperf { exe: None })
@@ -2018,7 +2058,16 @@ mod tests {
         );
         assert!(parse_args(&a(&["e2e", "--only", "Recovery"])).is_err());
         assert!(parse_args(&a(&["e2e", "--only"])).is_err());
-        assert!(USAGE.contains("repaint|watch|recovery]"));
+        assert!(USAGE.contains("repaint|watch|recovery|terminal]"));
+        assert_eq!(
+            parse_args(&a(&["e2e", "--only", "terminal"])),
+            Ok(Cmd::E2e {
+                exe: None,
+                shots: None,
+                only: Only::Terminal
+            })
+        );
+        assert!(parse_args(&a(&["e2e", "--only", "Terminal"])).is_err());
     }
 
     #[test]

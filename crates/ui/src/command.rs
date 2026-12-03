@@ -18,7 +18,10 @@ pub struct CommandContext {
     pub active_read_only: bool,
     pub workspace_open: bool,
     pub tree_selection: TreeSel,
+    /// ターミナルのセッションがある（Running または Exited：単位 #12）。［閉じる］［コピー］の有効条件。
     pub terminal_running: bool,
+    /// ターミナルのシェルが終了済み（Exited）。［貼り付け］を無効にする（TF29）。
+    pub terminal_exited: bool,
     /// 開いているタブの数（`TabNext`／`TabPrev` はタブ 2 個以上で有効：単位 #4）。
     pub tab_count: usize,
     /// ツリーの操作中（名前入力・確認・実行中）。作成・名前変更・削除を無効にする（単位 #9：A-001、R-11）。
@@ -42,6 +45,7 @@ impl CommandContext {
             workspace_open: false,
             tree_selection: TreeSel::None,
             terminal_running: false,
+            terminal_exited: false,
             tab_count: 1,
             tree_busy: false,
             tree_selection_is_file: false,
@@ -205,7 +209,8 @@ impl Command {
     /// 単位 #4 で `TabClose`／`TabNext`／`TabPrev` と `Tab*Id`、
     /// 単位 #5 で `EditCut`／`EditCopy`／`EditPaste`／`TabCopyPath`、
     /// 単位 #7 で `EditFind`／`EditReplace`、
-    /// 単位 #9 で `TreeNewFile`／`TreeNewFolder`／`TreeRename`／`TreeDelete`／`TreeOpen`／`TreeCopyPath` が加わった。ない場合のメニュー項目はグレー、実行は何もしない。
+    /// 単位 #9 で `TreeNewFile`／`TreeNewFolder`／`TreeRename`／`TreeDelete`／`TreeOpen`／`TreeCopyPath`、
+    /// 単位 #12 で `TerminalOpen`／`TerminalClose`／`TerminalCopy`／`TerminalPaste` が加わった。ない場合のメニュー項目はグレー、実行は何もしない。
     pub const fn is_available(&self) -> bool {
         matches!(
             self,
@@ -239,6 +244,10 @@ impl Command {
                 | Command::ConflictKeep
                 | Command::ConflictReload
                 | Command::TabCopyPath(_)
+                | Command::TerminalOpen
+                | Command::TerminalClose
+                | Command::TerminalCopy
+                | Command::TerminalPaste
         ) || (TREE_OPS_WIRED
             && matches!(
                 self,
@@ -284,9 +293,9 @@ impl Command {
             }
             Command::TreeOpen => cx.tree_selection == TreeSel::Item && cx.tree_selection_is_file,
             Command::TreeCopyPath => cx.tree_selection != TreeSel::None,
-            Command::TerminalClose | Command::TerminalCopy | Command::TerminalPaste => {
-                cx.terminal_running
-            }
+            // TF29：未起動は［ターミナルを開く］だけ。Exited は［閉じる］［コピー］まで（貼り付けても送れない）
+            Command::TerminalClose | Command::TerminalCopy => cx.terminal_running,
+            Command::TerminalPaste => cx.terminal_running && !cx.terminal_exited,
             _ => true,
         }
     }
@@ -346,6 +355,7 @@ mod tests {
                 Command::ViewFocusNext,
                 Command::ViewFocusPrev,
                 Command::ViewResizePanel(0),
+                Command::TerminalOpen,
             ]
         );
         assert!(enabled.iter().all(Command::is_available));
@@ -533,6 +543,34 @@ mod tests {
     }
 
     #[test]
+    fn tf29_terminal_commands_follow_the_session_state() {
+        const SESSION: [Command; 3] = [
+            Command::TerminalClose,
+            Command::TerminalCopy,
+            Command::TerminalPaste,
+        ];
+        assert!(SESSION.iter().all(Command::is_available) && Command::TerminalOpen.is_available());
+        let none = CommandContext::for_this_unit();
+        assert!(Command::TerminalOpen.is_enabled(&none));
+        assert!(SESSION.iter().all(|c| !c.is_enabled(&none)), "未起動");
+        let running = CommandContext {
+            terminal_running: true,
+            ..none
+        };
+        assert!(Command::TerminalOpen.is_enabled(&running));
+        assert!(SESSION.iter().all(|c| c.is_enabled(&running)), "Running");
+        let exited = CommandContext {
+            terminal_running: true,
+            terminal_exited: true,
+            ..none
+        };
+        assert!(Command::TerminalOpen.is_enabled(&exited));
+        assert!(Command::TerminalClose.is_enabled(&exited));
+        assert!(Command::TerminalCopy.is_enabled(&exited));
+        assert!(!Command::TerminalPaste.is_enabled(&exited), "Exited");
+    }
+
+    #[test]
     fn unavailable_is_never_enabled() {
         let cx = CommandContext {
             has_tabs: true,
@@ -540,6 +578,7 @@ mod tests {
             workspace_open: true,
             tree_selection: TreeSel::Item,
             terminal_running: true,
+            terminal_exited: false,
             tab_count: 2,
             tree_busy: false,
             tree_selection_is_file: true,

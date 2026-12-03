@@ -79,6 +79,8 @@ pub struct ThreadCounts {
     scan: u32,
     /// 単位 #10 の監視のスレッド（`ulide-fswatch`。ワークスペースか外のタブがあるときだけ 1 つ）
     pub watch: u32,
+    /// 単位 #12 のターミナルのスレッド（`ulide-pty-`。ターミナルが動いている間だけ 2 つ）
+    pub pty: u32,
 }
 
 impl ThreadCounts {
@@ -118,6 +120,8 @@ pub fn thread_counts(pid: u32) -> Option<ThreadCounts> {
                             counts.io += u32::from(name == b"ulide-worker-io".map(u16::from));
                             counts.scan += u32::from(name == b"ulide-worker-scan".map(u16::from));
                             counts.watch += u32::from(name == b"ulide-fswatch".map(u16::from));
+                            counts.pty +=
+                                u32::from(name.starts_with(&b"ulide-pty-".map(u16::from)));
                             let _ = LocalFree(Some(HLOCAL(description.0.cast())));
                         }
                         counts.total += 1;
@@ -2358,6 +2362,7 @@ mod tests {
             io: 1,
             scan: 1,
             watch: 0,
+            pty: 0,
         };
         assert!(
             threads_verdict(

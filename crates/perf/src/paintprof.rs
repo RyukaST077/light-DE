@@ -782,6 +782,7 @@ fn run_inner(args: &Args, exe: &Path, in_log: &Path, paint_log: &Path) -> Result
                     gap_ms: args.gap,
                     dup,
                     before_samples: Some(Box::new(|i: &Ide| warmer.before(i.process_handle()))),
+                    setup: None,
                 };
                 if args.scenario == Scenario::Page {
                     latency::page_scenario(&mut ide, args.samples, &mut opts)

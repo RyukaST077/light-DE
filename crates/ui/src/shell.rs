@@ -245,6 +245,12 @@ pub struct Shell {
     caret_rect: Option<RectDip>,
     /// ツリー領域に背景と案内文を描くか（ワークスペースがあるときは `TreeView` が描くので false：単位 #8 の R-09）。
     tree_hint: bool,
+    /// ターミナルの見出しのシェル名（None＝既定の「ターミナル」。単位 #12：SCR-001 §2.4）。
+    term_name: Option<String>,
+    /// シェルが終了済み（見出しの右端に「[終了済み]」）。
+    term_exited: bool,
+    /// ターミナルの本文を `TerminalView` が描く（true の間、`paint_chrome` は本文を塗らない）。
+    term_attached: bool,
 }
 
 impl Shell {
@@ -272,6 +278,9 @@ impl Shell {
             notice_timed: false,
             caret_rect: None,
             tree_hint: true,
+            term_name: None,
+            term_exited: false,
+            term_attached: false,
         }
     }
 
@@ -384,6 +393,19 @@ impl Shell {
 
     pub fn focus(&self) -> Area {
         self.focus
+    }
+
+    /// ターミナルの見出し：`name`＝シェル名（None なら既定の「ターミナル」）、`exited`＝終了済み（右端に「[終了済み]」）。
+    /// 呼び出し側が見出しの矩形（`Layout::term_header`）を無効化する（単位 #12：TV02）。
+    pub fn set_terminal_header(&mut self, name: Option<String>, exited: bool) {
+        self.term_name = name;
+        self.term_exited = exited;
+    }
+
+    /// ターミナルの本文を `TerminalView` が描くか。true の間、`paint_chrome` は本文を塗らない
+    /// （app が `paint_chrome` の前に `TerminalView::paint` で描く。フォーカス枠は従来どおり最後に上から重ねる）。
+    pub fn set_terminal_attached(&mut self, on: bool) {
+        self.term_attached = on;
     }
 
     /// ツリー領域の背景と案内文を描くか（単位 #8、R-09）。ワークスペースを開いたら false にして、
@@ -617,18 +639,26 @@ impl Shell {
             && hd.intersects(&dirty)
         {
             r.fill_rect(hd, t.chrome_bg);
-            let o = self.centered_text_origin(r, messages::TERMINAL_HEADING, hd, TEXT_PAD);
-            r.draw_text(messages::TERMINAL_HEADING, FontRole::Ui, o, t.chrome_fg);
+            let title = match &self.term_name {
+                Some(name) => messages::terminal_heading(name),
+                None => messages::TERMINAL_HEADING.to_string(),
+            };
+            let o = self.centered_text_origin(r, &title, hd, TEXT_PAD);
+            r.draw_text(&title, FontRole::Ui, o, t.chrome_fg);
+            if self.term_exited {
+                let tag = messages::TERMINAL_EXITED_TAG;
+                let w = r.measure_text(tag, FontRole::Ui).w;
+                let mut o = self.centered_text_origin(r, tag, hd, TEXT_PAD);
+                o.x = (hd.right() - TEXT_PAD - w).max(hd.x);
+                r.draw_text(tag, FontRole::Ui, o, t.chrome_fg);
+            }
         }
+        // 本文：`TerminalView` が描く間（attached）は塗らない。未起動は背景だけ（案内文は出さない：A-004）
         if let Some(body) = l.terminal
+            && !self.term_attached
             && body.intersects(&dirty)
         {
             r.fill_rect(body, t.bg);
-            let o = PointDip {
-                x: body.x + TEXT_PAD,
-                y: body.y + TEXT_PAD,
-            };
-            r.draw_text(messages::TERMINAL_HINT, FontRole::Ui, o, t.fg);
         }
         if l.status.intersects(&dirty) {
             self.paint_status(r);

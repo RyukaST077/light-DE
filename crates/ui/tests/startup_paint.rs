@@ -105,7 +105,6 @@ fn startup_draws_hint_and_menu_titles_but_not_terminal() {
     }
     // ターミナルは非表示：見出し・案内・分割線を描かない。
     assert!(!tx.iter().any(|(s, _)| *s == messages::TERMINAL_HEADING));
-    assert!(!tx.iter().any(|(s, _)| *s == messages::TERMINAL_HINT));
     assert_eq!(s.title(), "無題-1 — Ultra Lightweight IDE");
 }
 
@@ -132,7 +131,7 @@ fn startup_draws_focus_border_on_editor_only() {
 }
 
 #[test]
-fn terminal_panel_paints_header_and_hint_when_visible() {
+fn terminal_panel_paints_header_and_plain_body_when_visible() {
     let mut s = startup_shell();
     s.apply(&Command::ViewToggleTerminal);
     assert_eq!(s.focus(), Area::Terminal);
@@ -147,7 +146,8 @@ fn terminal_panel_paints_header_and_hint_when_visible() {
     assert!(has_fill(&ops, l.term_splitter.unwrap(), t.chrome_hover.0));
     let tx = texts(&ops);
     assert!(tx.iter().any(|(s, _)| *s == messages::TERMINAL_HEADING));
-    assert!(tx.iter().any(|(s, _)| *s == messages::TERMINAL_HINT));
+    // 未起動の本体は背景だけ（案内文は出さない）。
+    assert!(!tx.iter().any(|(s, _)| s.contains("起動していません")));
 }
 
 fn band(y: f32, h: f32) -> RectDip {
@@ -234,4 +234,85 @@ fn empty_dirty_draws_nothing() {
         },
     );
     assert!(ops.is_empty());
+}
+
+// ---- 単位 #12：ターミナルの見出しと本体（TV02）----
+
+fn shown_terminal() -> Shell {
+    let mut s = startup_shell();
+    s.apply(&Command::ViewToggleTerminal);
+    s
+}
+
+#[test]
+fn tv02_heading_is_default_then_shell_name_then_exited_tag() {
+    let mut s = shown_terminal();
+    let l = *s.current_layout();
+    let hd = l.term_header.unwrap();
+
+    // 既定（未起動）
+    let tx = |ops: &[DrawOp]| {
+        texts(ops)
+            .iter()
+            .map(|(s, _)| s.to_string())
+            .collect::<Vec<_>>()
+    };
+    let ops = paint(&mut s, full());
+    assert!(tx(&ops).contains(&messages::TERMINAL_HEADING.to_string()));
+    assert!(!tx(&ops).contains(&messages::TERMINAL_EXITED_TAG.to_string()));
+
+    // Running／Starting：名前だけ
+    s.set_terminal_header(Some("cmd.exe".to_string()), false);
+    let ops = paint(&mut s, full());
+    assert!(tx(&ops).contains(&"ターミナル — cmd.exe".to_string()));
+    assert!(!tx(&ops).contains(&messages::TERMINAL_HEADING.to_string()));
+    assert!(!tx(&ops).contains(&messages::TERMINAL_EXITED_TAG.to_string()));
+
+    // Exited：右端に「[終了済み]」
+    s.set_terminal_header(Some("cmd.exe".to_string()), true);
+    let ops = paint(&mut s, full());
+    assert!(tx(&ops).contains(&"ターミナル — cmd.exe".to_string()));
+    let (_, o) = *texts(&ops)
+        .iter()
+        .find(|(s, _)| *s == messages::TERMINAL_EXITED_TAG)
+        .expect("終了済みの印");
+    // RecordingRenderer：1 文字 7 DIP。右余白 8 DIP で右寄せ
+    let w = messages::TERMINAL_EXITED_TAG.chars().count() as f32 * 7.0;
+    assert_eq!(o.x, hd.right() - 8.0 - w);
+}
+
+#[test]
+fn terminal_body_is_background_only_until_a_view_takes_over() {
+    let mut s = shown_terminal();
+    let body = s.current_layout().terminal.unwrap();
+    let t = s.theme();
+    let ops = paint(&mut s, full());
+    assert!(has_fill(&ops, body, t.bg.0));
+    // 案内文は出さない
+    assert!(
+        !texts(&ops)
+            .iter()
+            .any(|(s, _)| s.contains("起動していません"))
+    );
+
+    // 本文を `TerminalView` が描く間は shell は塗らない。フォーカス枠は従来どおり上から描く
+    s.set_terminal_attached(true);
+    let ops = paint(&mut s, full());
+    assert!(!has_fill(&ops, body, t.bg.0));
+    assert!(has_fill(
+        &ops,
+        s.current_layout().term_header.unwrap(),
+        t.chrome_bg.0
+    ));
+    let strokes: Vec<_> = ops
+        .iter()
+        .filter_map(|o| match o {
+            DrawOp::StrokeRect { r, .. } => Some(*r),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(strokes.len(), 1);
+    assert_eq!(s.focus(), Area::Terminal);
+    s.set_terminal_attached(false);
+    assert!(has_fill(&paint(&mut s, full()), body, t.bg.0));
 }

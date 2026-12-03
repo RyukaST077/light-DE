@@ -11,6 +11,7 @@ DirectWrite と GDI による描画を実装する（`Renderer`、フォント�
   - 表示前の 1 枚目だけは画面 1 枚分のメモリ DC に描き、最初の転送の後に解放する（M-38）。
 
 この方式（dwrite-gdi）は ADR-019 と仮置き M-04 による。Phase 0 の計測（`prototype/phase0/RESULTS.md` 第 2 回）で決めた。Direct2D・Direct3D・DXGI は使わない。
+- 単位 #12 の注記（specs/013-integrated-terminal、A-023）：`shape_grid_line` を足す。各文字の送り幅をセル幅の倍数にそろえる（`IDWriteTextLayout1::SetCharacterSpacing`。全角・絵文字でも格子の誤差 0.0 DIP：PW14）。太字の範囲は書式に入れ、書式のハッシュをキーに含める。ただし `draw_shaped` の `keyed_layout` はハッシュを見ないので、ターミナルは整形の直後に描く（キャッシュに頼らない）。
 
 ## 2. パッケージ/配置
 - **Package**：`ulide-platform-win32`
@@ -75,6 +76,7 @@ DirectWrite と GDI による描画を実装する（`Renderer`、フォント�
 - 画面 1 枚分のバッファは持たない。ほかのウィンドウが外れたときの描き直しは要らない（DWM がウィンドウの内容を保持する）。最小化からの復元などで `WM_PAINT` が来たときは、その領域を描き直す。
 - Phase 0 では、帯の境目に継ぎ目は出なかった。1 行の描き直しは p95 1.3 ms（受信から転送完了まで）だった。
 - 単位 #16 の注記（specs/012-fast-full-repaint e2e-report §5 の E238）：帯の原点は無効領域の上端ではなく、クライアントの上端からの固定の格子（128 px の倍数）に揃える。原点が無効領域によって変わると、144 DPI などで `top_px / scale` の丸めの差から同じ行が 1 px ずれて描かれ、部分の描き直しと全体の描き直しの画素が一致しなかった（既存の不具合）。帯の最初の部分は無効領域の上端から（原点より下）描いて転送する。
+- 単位 #12 の注記（specs/013-integrated-terminal の TM10）：無効領域が複数の矩形のとき（`GetUpdateRgn` が `COMPLEXREGION`）は、帯ごとに「帯 ∩ 無効領域」の外接矩形だけを塗り・描き（`f` に渡す矩形）・転送する。無効領域に掛からない帯は飛ばす。`rcPaint`（外接矩形）で切ると、離れた 2 か所（エディタの編集行とステータスバー）の間にあるターミナルの行まで毎回描き直し、ターミナルを表示したままのエディタの入力が p95 で約 1.9 ms 遅くなった。帯の原点（格子）は変えない。
 - 単位 #16 の測定点（測定モードだけ。`perf::prof_time`／`prof_count`、無効なら 1 回の分岐）：`fill_px` の `FillRect`、帯・全体の `BitBlt`、`draw_layout` の `Draw`、`draw_shaped` の回数、`apply_runs`、ブラシ・ペンの作成の回数、帯の数。テキストレンダラーの `TranslateColorGlyphRun` と `DrawGlyphRun`、`CreateTextLayout`（M-030 の行のレイアウトを含む）。
 
 ### 4.3 描画命令（`Renderer` の実装）
@@ -179,3 +181,4 @@ struct TextRenderer {
 | 1.3 | 2026-11-30 | 単位 #6（specs/006-syntax-highlight）の実装に合わせて注記：§4.3.1 の色オブジェクトは `windows-core` の `#[interface]` の 1 メソッドのインターフェース `IColorEffect { color() -> COLORREF }`（`#[implement]` の `ColorEffect`、`GdiRenderer.effects` に色ごとに 1 つ、線形探索、破棄しない）。`DrawGlyphRun` は効果が `IColorEffect` ならその色（COLR の `paletteIndex == 0xFFFF` の層も）。§4.4 のキーで引くレイアウトのキャッシュ項目に `runs_hash: u64`（最後に設定した色の範囲の FNV-1a）を持ち、違うときだけ `SetDrawingEffect` をやり直す（レイアウトは作り直さない。作り直したレイアウトは空の列のハッシュから始まる。キャッシュの容量・追い出し・キーは変えない）。適用の途中の失敗は無視して既定の色（R-08、A-009） | — |
 | 1.4 | 2026-11-30 | §4.4：キーで引くレイアウトのキャッシュを `(owner, line)` の枠ごとに 1 個にし、同じ行の新しいレイアウトが古いものを置き換える（M-11 の変更。specs/005-clipboard-ime A-023） | PO（PO 判断 2026-11-30） |
 | 1.5 | 2026-11-30 | 単位 #16（specs/012-fast-full-repaint）の実装に合わせて注記（§4.2）：帯の原点をクライアントの上端からの 128 px の格子に揃える（E238 の 1 px のずれの修正）、測定モードだけの段階別の計測点。F2（帯の境目を行に合わせる）・F3 は効果・条件が無く入れていない（research.md R-21） | — |
+| 1.6 | 2026-12-03 | 単位 #12：`shape_grid_line`（`SetCharacterSpacing` で格子にそろえる。A-023） | — |

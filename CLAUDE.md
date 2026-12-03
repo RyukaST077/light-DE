@@ -30,5 +30,5 @@ Claude Code 向けのプロジェクトガイド。
 <!-- SPECKIT START -->
 ## Active Spec Kit Feature
 
-- Implementation plan: `specs/007-find-replace/plan.md`
+- Implementation plan: `specs/013-integrated-terminal/plan.md`
 <!-- SPECKIT END -->

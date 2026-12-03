@@ -256,6 +256,27 @@ function commit(row, step, status) {
 }
 
 // ---------- unit ----------
+function syncClaudePlan(featureDir) {
+  const plan = path.posix.join(featureDir.replace(/\\/g, '/'), 'plan.md');
+  if (!fs.existsSync(path.join(ROOT, plan))) return;
+
+  const file = path.join(ROOT, 'CLAUDE.md');
+  const original = fs.readFileSync(file, 'utf8');
+  const newline = original.includes('\r\n') ? '\r\n' : '\n';
+  const block = [
+    '<!-- SPECKIT START -->',
+    '## Active Spec Kit Feature',
+    '',
+    '- Implementation plan: `' + plan + '`',
+    '<!-- SPECKIT END -->',
+  ].join(newline);
+  const markers = /<!-- SPECKIT START -->[\s\S]*?<!-- SPECKIT END -->/;
+  const updated = markers.test(original)
+    ? original.replace(markers, () => block)
+    : original.trimEnd() + newline + newline + block + newline;
+  if (updated !== original) fs.writeFileSync(file, updated);
+}
+
 async function runUnit(row, opts, cfg, st) {
   log(`■ unit #${row.num} ${row.unit}`);
   for (const step of STEPS) {
@@ -265,6 +286,7 @@ async function runUnit(row, opts, cfg, st) {
     if (step.name !== 'specify') {
       if (!fd) return { status: 'FAILED', reason: 'feature dir unknown (Feature dir column empty)' };
       fs.writeFileSync(FEATURE_JSON, JSON.stringify({ feature_directory: fd }, null, 2) + '\n');
+      syncClaudePlan(fd);
     }
 
     let res;
@@ -277,6 +299,7 @@ async function runUnit(row, opts, cfg, st) {
     }
 
     if (res.status === 'DONE') {
+      if (step.name === 'plan') syncClaudePlan(fd);
       s.done.push(step.name);
       if (res.feature_dir && res.feature_dir !== '-') s.featureDir = res.feature_dir;
       saveState(st);

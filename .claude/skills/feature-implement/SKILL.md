@@ -81,7 +81,7 @@ file-writing implementation to **Sonnet subagents** to maximize token efficiency
   write/edit the code, and return a concise report of what changed.
 
 **Dispatch protocol** — for each task (or parallel batch) spawn a subagent via the
-Agent tool with `subagent_type: "claude"` and `model: "sonnet"`. The prompt MUST be
+Agent tool with `subagent_type: "feature-implementer"` (configured for Sonnet at medium effort). The prompt MUST be
 self-contained and include:
   - The task ID(s) and exact description from tasks.md
   - The precise file path(s) to create or modify

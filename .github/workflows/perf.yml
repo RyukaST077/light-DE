@@ -42,7 +42,8 @@ jobs:
         run: cargo xtask package --check
 
       - name: Measure, judge and record
-        shell: pwsh
+        # 基準機に PowerShell 7 を入れない（Windows 標準の PowerShell 5.1 を使う）
+        shell: powershell
         run: >
           target/release/ulide-perf.exe run --kind $env:KIND
           --exe target/release/ulide.exe --package target/package

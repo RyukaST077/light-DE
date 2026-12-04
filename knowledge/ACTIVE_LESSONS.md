@@ -5,6 +5,21 @@ Route this file through quality-context.cjs; open reports only when DETAIL_REQUI
 
 ## Entries
 
+<!-- lesson:repeated-operation-pws-growth-check-volatile-cache-keys-cost-estimates-and-heap-type:start -->
+- [INC-20261204-001: 操作を繰り返すと IDE の PWS が増え続ける（変わり続ける文字列のレイアウトキャッシュと、従来ヒープの確保済みの増加）](./2026-12-04-pws-growth-status-cursor-layout-cache-and-legacy-heap.md)
+  - Severity: high
+  - Related paths: crates/ui/src/shell.rs, crates/app/src/controller.rs, crates/platform/src/ui.rs, crates/platform/src/fake.rs, crates/platform-win32/src/text.rs, crates/ui/src/overlays/find_bar.rs, crates/ui/src/overlays/quick_open.rs, crates/app/ulide.exe.manifest, crates/perf/src/soak.rs
+  - Applies: 画面に出す文字列が頻繁に変わる部品（行・列、件数、進捗）を足すとき、レイアウトやグリフのキャッシュの推定コストを決める・変えるとき、または長時間試験（soak）で操作の繰り返しに比例して PWS が増えるとき
+  - Lesson: 頻繁に変わる文字列を文字列キーのレイアウトキャッシュに入れない（枠 1 つを使い回すか、キャッシュしない描画にする）。推定コストは文字数だけでなく代替フォント（日本語・絵文字）を含めて実測で確かめる。使用中の量が一定で確保済みだけが増えるなら、従来ヒープの性質を疑い、マニフェストの heapType=SegmentHeap を試す。
+  - Preflight: 頻繁に変わる文字列を描く部品を足すときは、その文字列をキャッシュに入れない（枠の使い回し／transient）設計にし、レイアウトの推定コストを日本語の文字列でも実測して決める
+  - Gate: ulide-perf soak --minutes 3 が比 ≤ 1.10 で合格し、termperf TM7 のエディタ入力の対照（100 打鍵）が +0.5 MB 以内である証拠
+  - Detection: ulide-perf soak（L1：比 ≤ 1.10）と termperf TM7 の対照。text.rs の単体テスト（fallback_fonts_add_to_the_cost_estimate）、shell.rs の単体テスト（shaped_status_cursor_reuses_one_slot_and_reshapes_only_on_change）
+  - Recurrence: 1
+  - Prevention level: 3
+  - Promotion condition: 別の変わり続ける文字列（件数・進捗・タイトル）で同じ増加が再発したとき、文字列キーのキャッシュへ入れる経路を限定する（描画 API の既定を transient にする）
+  - Promotion candidate: UI の draw_text に渡す文字列の種類（固定ラベル／変わる値）を型で分けるか、soak を CI の週次に加えて検出を自動化する（perf.yml は設定済み）
+<!-- lesson:repeated-operation-pws-growth-check-volatile-cache-keys-cost-estimates-and-heap-type:end -->
+
 <!-- lesson:latency-measurement-must-verify-samples-reached-target:start -->
 - [INC-20261203-005: 入力遅延の測定（TM10）で打鍵がエディタの監視領域に届かず、測定が無効なまま数値が出る](./2026-12-03-latency-probe-keystrokes-not-reaching-editor.md)
   - Severity: medium

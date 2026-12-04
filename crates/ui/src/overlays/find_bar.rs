@@ -723,7 +723,8 @@ impl FindBar {
                 x: c.x + PAD,
                 y: c.y + ((c.h - line_h) / 2.0).max(0.0),
             };
-            r.draw_text(&text, FontRole::Ui, o, color);
+            // 件数は検索のたびに変わるのでキャッシュに入れない
+            r.draw_transient_text(&text, FontRole::Ui, o, color);
         }
         for (item, text) in [
             (FindItem::Prev, LABEL_PREV),
@@ -1421,6 +1422,23 @@ mod tests {
         );
         assert_eq!(strokes(&ops, LIGHT.error), [b.rects().items[0]]);
         assert!(b.probe().no_match);
+    }
+
+    #[test]
+    fn count_is_drawn_without_caching_its_layout() {
+        // 件数は検索のたびに変わる。キャッシュに入れると値ごとに UI のキャッシュが増える
+        let mut b = bar(FindMode::Find);
+        b.state.set_result(
+            Matches {
+                ranges: vec![MatchRange { start: 0, end: 3 }],
+                truncated: false,
+            },
+            (1, 1),
+            0,
+        );
+        let mut r = RecordingRenderer::new();
+        b.paint(&mut r, &MonoShaper, &LIGHT);
+        assert_eq!(r.transient, ["1/1"]);
     }
 
     #[test]

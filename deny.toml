@@ -1,0 +1,53 @@
+# cargo-deny の設定（M-039 §4.4、NFR-016、ADR-014）。
+# `cargo xtask audit` が使う。依存は最小・許可ライセンスのみ・ネットワーク系の crate は持ち込まない。
+
+[graph]
+# 配布物は Windows x64 のみ
+targets = ["x86_64-pc-windows-msvc"]
+# 開発専用の依存は検査しない（配布物に入らない）
+exclude-dev = true
+
+[advisories]
+# 既定のまま（助言 DB は実行時にネットワークから取得）。重大度の判定は xtask 側で CVSS から行う。
+
+[licenses]
+# 許可ライセンス（ADR-014）
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Zlib",
+    "ISC",
+    "Unicode-3.0",
+]
+# 現在の依存に出てこない許可ライセンスがあっても警告しない
+unused-allowed-license = "allow"
+
+# ワークスペースの crate も製品のライセンス（MIT：DEP-005、PO 決定 2026-12-04）で検査する
+
+[bans]
+# ネットワーク・Web 表示・非同期ランタイム・TLS 系は持ち込まない（ADR-014、CON：軽量・オフライン）
+deny = [
+    { crate = "reqwest", reason = "ネットワーク通信は持たない" },
+    { crate = "hyper", reason = "ネットワーク通信は持たない" },
+    { crate = "ureq", reason = "ネットワーク通信は持たない" },
+    { crate = "curl", reason = "ネットワーク通信は持たない" },
+    { crate = "isahc", reason = "ネットワーク通信は持たない" },
+    { crate = "surf", reason = "ネットワーク通信は持たない" },
+    { crate = "tokio", reason = "非同期ランタイムは持たない" },
+    { crate = "async-std", reason = "非同期ランタイムは持たない" },
+    { crate = "native-tls", reason = "TLS は持たない" },
+    { crate = "openssl", reason = "TLS は持たない" },
+    { crate = "openssl-sys", reason = "TLS は持たない" },
+    { crate = "rustls", reason = "TLS は持たない" },
+    { crate = "webview2", reason = "Web 表示部品は持たない" },
+    { crate = "webview2-com", reason = "Web 表示部品は持たない" },
+    { crate = "wry", reason = "Web 表示部品は持たない" },
+    { crate = "tao", reason = "Web 表示部品は持たない" },
+]
+
+[sources]
+# crates.io 以外の取得元は認めない
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -11,6 +11,9 @@
     <windowsSettings>
       <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
       <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+      <!-- 既定のヒープをセグメントヒープにする（Windows 10 2004 以降）。従来のヒープは使用中の量が一定でも確保済みの量が
+           操作の繰り返しで増え続け、長時間試験 L1（NFR-012：比 ≤ 1.10）を超えた。セグメントヒープは空きを OS へ返す -->
+      <heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType>
     </windowsSettings>
   </application>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">

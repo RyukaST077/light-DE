@@ -1,0 +1,19 @@
+# cargo-about の設定（FNC-040、TBL-007、ADR-014）。`cargo xtask licenses` が使う。
+# 配布物に入る crate（ulide-app の通常依存）だけを対象にする。
+
+# 許可ライセンス（deny.toml の allow と同じ）
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Zlib",
+    "ISC",
+    "Unicode-3.0",
+]
+targets = ["x86_64-pc-windows-msvc"]
+# 開発専用・ビルド専用の依存は配布物に入らない
+ignore-dev-dependencies = true
+ignore-build-dependencies = true
+# ワークスペースの crate（ulide-*）は第三者ではない
+private = { ignore = true }

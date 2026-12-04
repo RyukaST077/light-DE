@@ -9,6 +9,7 @@
 - **Package**：`ulide-app`（bin、実行ファイル名 `ulide.exe`：仮置き M-01）
 - **File**：`crates/app/src/main.rs`
 - **リンカ設定**：`build.rs` でマニフェスト（`asInvoker`、PerMonitorV2、comctl32 v6、`activeCodePage=UTF-8`）とバージョン情報を埋め込む。`/SUBSYSTEM:WINDOWS`、`/DELAYLOAD:shell32.dll;ole32.dll;comdlg32.dll;propsys.dll`（03 §6.2）。
+- 調査項目の修正の注記（2026-12-04、PWS の増加）：マニフェストに `heapType=SegmentHeap` を加え、既定のヒープをセグメントヒープにする。従来のヒープは使用中の量が一定でも確保済みの量が操作の繰り返しで増え続け（1 周あたり約 11 KB）、長時間試験 L1（NFR-012：比 ≤ 1.10）を超えた。`HeapCompact` では戻らない。
 - 実装の注記（単位 #3）：遅延ロードに `comctl32.dll`・`bcrypt.dll` を加える。`/DELAYLOAD` は `windows` crate の raw-dylib でも効いたため、A-014 の手動解決は不要（R-09）。
 
 ## 3. 依存関係 (Dependencies)

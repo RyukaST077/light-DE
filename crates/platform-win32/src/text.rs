@@ -66,6 +66,22 @@ pub(crate) fn layout_cost(utf16_len: usize) -> usize {
     256 + 64 * utf16_len
 }
 
+/// 代替フォント（日本語など、既定のフォントに無い文字）を使うレイアウト 1 個の増加の推定（バイト）。
+/// 実測（温めた後、1 文字列あたりの PWS）：ASCII 8 文字 ≈ 1.2 KB に対し、日本語 8 文字 ≈ 6.5 KB・40 文字 ≈ 8.5 KB
+/// （文字数によらない約 6 KB が加わる）。数えないと日本語の多い UI・エディタの行でキャッシュが上限の数倍の実メモリを持つ。
+pub(crate) const FALLBACK_COST: usize = 6 * 1024;
+
+/// 文字列のレイアウトの推定コスト（[`layout_cost`] ＋ 代替フォントを使うなら [`FALLBACK_COST`]）。
+pub(crate) fn text_cost(s: &str, utf16_len: usize) -> usize {
+    layout_cost(utf16_len) + if needs_fallback(s) { FALLBACK_COST } else { 0 }
+}
+
+/// 既定のフォント（UI：Segoe UI、エディタ・ターミナル：等幅フォント）に無く代替フォントを使う文字を含むか。
+/// U+2E80 以降（CJK・かな・ハングル・全角・サロゲート（絵文字など））で判定する。
+fn needs_fallback(s: &str) -> bool {
+    s.chars().any(|c| c as u32 >= 0x2E80)
+}
+
 /// 色の範囲（`SetDrawingEffect`）1 つあたりのレイアウトの増加の推定（バイト）。実測で 1 範囲 ≈ 127 バイト
 /// （120 文字・1 文字ごとの色で 1 レイアウト ≈ 15 KB 増）。数えないとターミナルの 24 ビット色の行のレイアウトが
 /// キャッシュの上限の数倍の実メモリを持ってしまう（TM6）。
@@ -741,7 +757,7 @@ impl TextEngine {
         }
         let wide: Vec<u16> = s.encode_utf16().collect();
         let layout = self.uncached_layout(&wide, font)?;
-        self.strs[slot].insert(s.to_owned(), layout.clone(), layout_cost(wide.len()));
+        self.strs[slot].insert(s.to_owned(), layout.clone(), text_cost(s, wide.len()));
         Ok(layout)
     }
 
@@ -811,7 +827,9 @@ impl TextEngine {
 
     /// 枠（`(owner, line)`）に入れる。同じ枠の古いレイアウトは置き換えて捨てる。
     fn insert_line(&mut self, key: LayoutKey, c: CachedLine, utf16_len: usize) {
-        let cost = layout_cost(utf16_len) + 2 * c.line.handle.text.len() + 8 * c.line.stops.len();
+        let cost = text_cost(&c.line.handle.text, utf16_len)
+            + 2 * c.line.handle.text.len()
+            + 8 * c.line.stops.len();
         self.keyed.insert(LayoutSlot::from(&key), c, cost);
     }
 
@@ -1287,6 +1305,39 @@ mod tests {
     fn cost_estimate() {
         assert_eq!(layout_cost(0), 256);
         assert_eq!(layout_cost(10), 896);
+    }
+
+    #[test]
+    fn fallback_fonts_add_to_the_cost_estimate() {
+        // 日本語・絵文字は代替フォントを使い、1 レイアウトあたり約 6 KB 多い（FALLBACK_COST の実測）
+        assert_eq!(text_cost("abc", 3), layout_cost(3));
+        assert_eq!(
+            text_cost("é ü ñ Ω Я", 9),
+            layout_cost(9),
+            "ラテン・ギリシャ・キリルは既定のフォント"
+        );
+        assert_eq!(text_cost("行 1、列 2", 7), layout_cost(7) + FALLBACK_COST);
+        assert_eq!(
+            text_cost("ｱ", 1),
+            layout_cost(1) + FALLBACK_COST,
+            "半角カナ"
+        );
+        assert_eq!(
+            text_cost("a😀", 3),
+            layout_cost(3) + FALLBACK_COST,
+            "絵文字"
+        );
+    }
+
+    #[test]
+    fn japanese_strings_fill_the_ui_cache_with_fewer_entries() {
+        let mut e = TextEngine::new(96).unwrap();
+        for i in 0..400 {
+            e.layout(&format!("行 {i}"), FontRole::Ui).unwrap();
+        }
+        // 推定の合計は上限内、1 項目あたり FALLBACK_COST 以上
+        assert!(e.strs[0].total() <= UI_STR_CAP);
+        assert!(e.strs[0].len() <= UI_STR_CAP / FALLBACK_COST);
     }
 
     #[test]
@@ -1956,7 +2007,7 @@ mod tests {
     fn line_cost(e: &TextEngine, k: &LayoutKey) -> usize {
         let c = e.keyed.get_ref(&LayoutSlot::from(k)).unwrap();
         let t = &c.line.handle.text;
-        layout_cost(t.encode_utf16().count()) + 2 * t.len() + 8 * c.line.stops.len()
+        text_cost(t, t.encode_utf16().count()) + 2 * t.len() + 8 * c.line.stops.len()
     }
 
     #[test]

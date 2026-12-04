@@ -1457,6 +1457,7 @@ impl WindowHandler for AppHandler {
         }
         // ターミナルの本体（開いた後だけ）。ツリーと同じく周りの領域の前に描く（`paint_chrome` は本体を塗らない）
         terminal_flow::paint(st, win, r, dirty);
+        st.shell.shape_status(win.shaper()); // カーソル位置は枠 1 つを使い回す（キャッシュを増やさない）
         st.shell.paint_chrome(r, dirty);
         // ファイル名検索はツリーとエディタにまたがるので最後（R-09）
         if let Some(qo) = st.quick_open.as_mut()
@@ -2535,7 +2536,7 @@ impl AppHandler {
 mod tests {
     use super::*;
     use ulide_platform::fake::{FakeFs, FakePaths, FakeRecycle, FakeWindow, RecordingRenderer};
-    use ulide_platform::ui::{MouseButton, MouseKind, PopupEntry};
+    use ulide_platform::ui::{FontRole, MouseButton, MouseKind, PopupEntry};
     use ulide_ui::{Area, LIGHT};
 
     use crate::file_flow::CLOSE_CONFIRM_TAG;
@@ -3843,20 +3844,21 @@ mod tests {
         assert!(r.ops.iter().any(|o| matches!(o,
             DrawOp::DrawShaped { text, origin, c, .. }
                 if text == "ab" && *c == t.fg && origin.x == v.x + 40.0 && origin.y == v.y)));
-        // ステータスバー：右寄せ（右余白 8 DIP）、chrome_fg（RecordingRenderer は 1 文字 7 DIP）
+        // ステータスバー：右寄せ（右余白 8 DIP）、chrome_fg。カーソル位置は整形した行（枠 1 つを使い回す）で描く
         let st = h.state().shell.current_layout().status;
         let want = "行 1, 列 3";
-        let x = st.right() - 8.0 - want.chars().count() as f32 * 7.0;
+        let x = st.right() - 8.0 - w.shaper().measure(want, FontRole::Ui).w;
         assert!(r.ops.iter().any(|o| matches!(o,
-            DrawOp::DrawText { s, origin, c, .. }
-                if s == want && *c == t.chrome_fg && (origin.x - x).abs() < 0.01)));
+            DrawOp::DrawShaped { text, origin, c, .. }
+                if text == want && *c == t.chrome_fg && (origin.x - x).abs() < 0.01)));
         // フォーカスがなければキャレットもカーソル位置もない
         h.key_down(&w, key(0x75, false, false));
         let r = paint_full(&mut h, &w);
         assert!(!r.ops.iter().any(|o| matches!(o,
             DrawOp::FillRect { c, r } if *c == t.caret && r.w == 2.0)));
         assert!(!r.ops.iter().any(|o| matches!(o,
-            DrawOp::DrawText { s, .. } if s.starts_with("行 "))));
+            DrawOp::DrawText { s: text, .. } | DrawOp::DrawShaped { text, .. }
+                if text.starts_with("行 "))));
     }
 
     #[test]
@@ -3872,7 +3874,7 @@ mod tests {
         let last_text = r
             .ops
             .iter()
-            .rposition(|o| matches!(o, DrawOp::DrawShaped { .. }))
+            .rposition(|o| matches!(o, DrawOp::DrawShaped { text, .. } if !text.starts_with("行 ")))
             .expect("本文・行番号");
         assert!(border > last_text);
         // 背景 → 本文 → 周りの領域の順（ツリーの案内は本文より後）

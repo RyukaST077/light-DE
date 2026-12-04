@@ -81,3 +81,12 @@ struct StepResult { name: &'static str, ok: bool, summary: String }
 ## 6. エラーハンドリング
 - 外部コマンドが見つからない（`cargo-deny`、`cargo-about` 未導入）→ 導入方法を表示して終了コード 2（ワークフローではキャッシュ付きで事前に導入する）。
 - 検査の失敗は終了コード 1。どの規則・ファイル・行で失敗したかを `file:line: rule-id` の形で出す。
+
+## 7. 実装の注記（単位 #15：specs/016-perf-ci-package）
+- §2・§5：外部の crate を使わない（`regex`・`serde_json`・`zip` なし。A-016）。依存は `ulide-core`（`settings::toml::parse` で `scan-rules.toml` を読む）だけ。ファイルは `main.rs`・`ci.rs`・`scan.rs`・`deps.rs`・`decisions.rs`・`audit.rs`・`cvss.rs`・`licenses.rs`・`sha256.rs`・`package.rs`・`util.rs`。JSON の読み取りは `crates/perf/src/json.rs` を `#[path]` で共有。`cargo xtask` は `.cargo/config.toml` の別名。
+- §4.1：段は失敗しても全部実行して結果を出す。全体は fail ＞ error ＞ ok。
+- §4.2：`RegGetValueW` の実装の位置は `crates/platform-win32/src/theme.rs`（読み取りは規則の対象外：書き込み系だけを検出する）。テスト専用の `crates/term/tests/vt23_memory.rs`（割り当て器）の `unsafe` を例外にする。`perf` は配布物外のため registry-write・process-exec・network の対象外。
+- §4.4：CVSS は cargo-deny の JSON の `advisory.cvss`（ベクトル）から v3.x の式で計算（`cvss.rs`）。v3 以外・無しは 7.0 以上として扱う。`deny.toml` に `[licenses.private] ignore = true`（workspace の crate は `publish = false` でライセンスの欄が無い：DEP-005 が未決のため）と `unused-allowed-license = "allow"`。（2026-12-04 追記：製品のライセンスが MIT に決まり、各 crate に `license = "MIT"`（ワークスペースの `license`）を付けたので `[licenses.private] ignore` は外した。自前の crate も検査の対象）
+- §4.5：zip は Windows 標準の `tar.exe`（`%SystemRoot%\System32\tar.exe -a -c -f`、A-015）。zip は `target/ulide-<版>-x86_64-windows.zip`。`LICENSE`（MIT：DEP-005、2026-12-04 決定）が無ければ zip を作らず 1、`--check` は警告で続ける（A-005）。README の原本は `xtask/package/README.txt`。
+- §4.6：基点は `git merge-base`（分岐点）。差分なしは合格（A-014）。手元では作業中の変更・未追跡のファイルも対象。判定記録のテンプレート 3 つ（`docs/decisions/_template_*.md`）を置いた（A-017）。
+- §2 ワークフロー：`.github/workflows/ci.yml`（windows-latest、`actions/checkout`・`actions/cache`・`actions/upload-artifact` だけ）、`.github/workflows/perf.yml`（自前ランナー、push で auto・週 1 回で soak）。GitHub 上での実行の確認は push の後（A-002）。

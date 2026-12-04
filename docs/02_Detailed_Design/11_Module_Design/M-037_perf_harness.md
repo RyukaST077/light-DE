@@ -42,6 +42,8 @@ Release ビルドの IDE を別プロセスとして起動し、TBL-005 §2.6 �
 - 単位 #8 の注記（specs/008-workspace-file-tree、R-14、A-019）：probe JSON に `tree`・`quick_open`・`marks`（`tree`・`index`・`cands` の時刻）を足した。サブコマンド `treeperf`（TP1〜TP5）と `idle --s2`・`latency --s2`、E2E の E134〜E158（`e2e --only tree`）を足した。
 - 単位 #9 では `e2e --only ops`（E159〜E183）と `treeopperf`（TO1〜TO9）を追加する。probe は `tree.op`・`tree.editing`・`tabs[].missing`・`popup`・`marks.treeop` を返し、名前入力は文字数・選択範囲・行位置などの状態だけを記録する（specs/009-tree-file-ops、R-12）。
 
+- 単位 #15 の注記（specs/016-perf-ci-package）：`run`（§4.6）は既存のサブコマンドを子プロセスで順に呼び、標準出力の最後の 1 行の JSON から `RawMetric` を作る（`harness.rs`、R-01・R-02）。子の終了コード 2・JSON の欠けは、その子が受け持つ指標の失敗。データ領域は退避せず、子ごとに使い捨ての `LOCALAPPDATA`（§4.1 手順 1 の読み替え：R-04）。追加：`startup --cold`（`NtSetSystemInformation` を `ntdll` から直接呼ぶ。`SeProfileSingleProcessPrivilege` が無ければ 2：`coldstart.rs`）、`idle --s2d`（S2D）、`idle` の全モードで `gpu_*`・`total_ws_mb`、`latency --s2` に `input_latency_ms`・`input_latency_e2e_ms`・`failures`、`termperf --exe` と TM2 の `h2_input_p50_ms`・`h2_input_max_ms`、TM4 の `s4_total_mb`、`fixtures::ensure_h1`（50,000,000 バイト）。`soak`（L1：`soak.rs`）はターミナルを Ctrl+Shift+T（表示の切り替え）で開き、シェルが `running` になるのを待つ（ワークスペースを開いているとプロンプトの文字列が変わるため）。H1・H2 の入力遅延は入力ログの区間（受信 → 転送完了）の値（§4.3 との差分：R-02）。測定機の設定が無いときは `machine_id` ＝ コンピューター名・`is_reference=false`・`storage="unknown"`（§4.4）。
+
 ## 4. 公開メソッド/関数定義
 ### 4.1 `launch`（IDE の起動）
 #### 引数
@@ -115,6 +117,7 @@ Release ビルドの IDE を別プロセスとして起動し、TBL-005 §2.6 �
 - `build`：`rustc -V`、プロファイル、ターゲット。`commit`・`app_version` はワークフローの環境変数（`GITHUB_SHA`）と `Cargo.toml`。
 - 単位 #13 の注記（specs/014-settings-theme-font、A-016）：probe の JSON に `"settings"` オブジェクトを足す（フォント名・シェルは FNV-1a 64 のハッシュだけで文字列は出さない。カウンターは applies／saves／save_failures／font_sets／full_invalidations、ほかに寸法）。E2E の番号は E265〜E284（`ulide-perf e2e --only settings`）、`settingsperf` は SP1〜SP6。`ulide-perf` は IDE を起動するたびに、開発者の `settings.toml` を退避し、終了後に戻す。
 - 単位 #14 の注記（specs/015-exit-multi-instance）：probe の `tabs` に `exiting`（0＝なし、1＝C-001、2＝保存中、3＝C-002）。E2E の番号は E285〜E299（`ulide-perf e2e --only exit`）、`exitperf` は EX1〜EX2（終了の指示からウィンドウが消えるまで・プロセスの終了まで、前のビルドと交互）。`paintprof` に `--scenario type`（`latency` の文字入力と同じ準備・標本。画面の取り込みが使えない時の入力遅延の代わりの測り方）。`proc::Ide::close()` と `dialog::close_ide` は終了の確認（C-001・C-002）に「保存せずに終了」「終了する」で答える。
+- AC-076・AC-105 の補い（2026-12-04）：`ulide-perf e2e --only keys` は E300〜E306（ほかの群が押していなかった Ctrl+Shift+Z・Ctrl+H・Ctrl+Shift+S・Shift+F6・Ctrl+Shift+←・Ctrl+@ と、Alt＋アクセスキーの 5 つのメニュー・Shift+F10 の文脈メニュー）。E303・E304 はツリーが要るので一時フォルダを `ULIDE_PERF_WORKSPACE` で開いた 2 つ目の IDE で行う。キーと E2E の対応は `docs/test-records/AC-076_AC-105.md`。`termperf` の TM8（b）は終了の確認に C-001＝Alt+N、C-002＝Alt+E で答える。
 
 ### 4.5 `fixtures`（測定用ファイルの生成）
 | 名前 | 内容 |
@@ -155,3 +158,5 @@ pub struct RawMetric { pub metric: &'static str, pub scenario: &'static str, pub
 | 1.6 | 2026-12-01 | 単位 #16 の PO 判断 2026-12-01 を注記（§4.2：描画の速さの予算は `--warm other` で判定し、冷えた CPU の値は参考。`findperf`・`latency --page`／`--tab-switch` に `--warm`） | PO |
 | 1.7 | 2026-12-03 | 単位 #13（specs/014-settings-theme-font）の実装に合わせて注記（§4.3 probe の `settings`・E265〜E284・`settingsperf`・設定ファイルの退避） | — |
 | 1.8 | 2026-12-04 | 単位 #14（specs/015-exit-multi-instance）の実装に合わせて注記（§4.3 probe の `exiting`・E285〜E299・`exitperf`・`paintprof --scenario type`・閉じるときの確認への応答） | — |
+| 1.9 | 2026-12-04 | 単位 #15（specs/016-perf-ci-package）の実装に合わせて注記（run・append・soak、startup --cold、idle --s2d、出力の追加、データ領域の扱い） | — |
+| 1.10 | 2026-12-04 | `e2e --only keys`（E300〜E306：AC-076・AC-105 の補い）と TM8（b）の終了の確認への応答を注記 | — |

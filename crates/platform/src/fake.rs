@@ -1868,6 +1868,8 @@ pub enum DrawOp {
 #[derive(Default)]
 pub struct RecordingRenderer {
     pub ops: Vec<DrawOp>,
+    /// `draw_transient_text` で描いた文字列（キャッシュに入れない描画。`ops` にも `DrawText` として入る）
+    pub transient: Vec<String>,
 }
 
 impl RecordingRenderer {
@@ -1879,6 +1881,10 @@ impl RecordingRenderer {
 impl Renderer for RecordingRenderer {
     fn fill_rect(&mut self, r: RectDip, c: Color) {
         self.ops.push(DrawOp::FillRect { r, c });
+    }
+    fn draw_transient_text(&mut self, s: &str, font: FontRole, origin: PointDip, c: Color) {
+        self.transient.push(s.to_owned());
+        self.draw_text(s, font, origin, c);
     }
     fn draw_text(&mut self, s: &str, font: FontRole, origin: PointDip, c: Color) {
         self.ops.push(DrawOp::DrawText {

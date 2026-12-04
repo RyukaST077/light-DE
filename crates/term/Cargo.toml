@@ -3,6 +3,7 @@ name = "ulide-term"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "light-DE のターミナルの画面のモデル（VT の解釈・グリッド・スクロールバック・キー・貼り付け・セッション）。OS・GUI に依存しない（M-017〜M-019）"
 
 [dependencies]

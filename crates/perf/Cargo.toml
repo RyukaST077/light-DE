@@ -3,6 +3,7 @@ name = "ulide-perf"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "開発用の E2E・性能測定ツール（配布物に含めない：M-037）"
 
 [[bin]]

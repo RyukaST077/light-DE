@@ -557,7 +557,8 @@ impl QuickOpen {
                 x: c.x + TEXT_PAD,
                 y: text_y(c),
             };
-            r.draw_text(&text, FontRole::Ui, o, theme.chrome_fg);
+            // 件数は入力のたびに変わるのでキャッシュに入れない
+            r.draw_transient_text(&text, FontRole::Ui, o, theme.chrome_fg);
         }
         if rect.h > INPUT_ROW_H {
             let y = rect.y + INPUT_ROW_H;
@@ -774,6 +775,10 @@ mod tests {
         assert!(has_text(&o, "2 件"));
         assert!(has_text(&o, "src"));
         assert!(has_text(&o, "docs"));
+        // 件数は入力のたびに変わるのでキャッシュに入れない（ファイル名はキャッシュする）
+        let mut r = RecordingRenderer::new();
+        q.paint(&mut r, &MonoShaper, &LIGHT);
+        assert_eq!(r.transient, ["2 件"]);
     }
 
     #[test]

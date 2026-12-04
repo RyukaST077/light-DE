@@ -24,6 +24,7 @@
 | 1.1 | 2026/11/27 | Claude（ドラフト） | Phase 0 の結果を反映：TBD-001 を Closed（ADR-019）、決定事項・用語を更新 | PO 判断（Phase 0 第 2 回） |
 | 1.2 | 2026/11/27 | Claude（ドラフト） | Phase 0 第 3 回の結果を反映：TBD-002 を Closed（ASM-082）、決定事項を追加 | PO 判断（Phase 0 第 3 回） |
 | 1.3 | 2026/11/27 | Claude（ドラフト） | TBD-003 を Closed（基準機を確定）、TBD-007 を更新（非公開に決定、2026/11/28 にリポジトリを作成・push 済み）、決定事項を追加 | PO 判断（Phase 0 完了時） |
+| 1.4 | 2026/12/04 | Claude | TBD-004〜007 を Closed（PO 判断：TBD-004・005 は実装どおり、署名なし、自前ランナーは基準機と兼用） | PO 判断（2026/12/04） |
 
 ### 0.3 参照ドキュメント（予定含む）
 
@@ -134,7 +135,7 @@
 | FNC-036 | 開く操作の非実行保証 | FG-09 / ui、core | ワークスペース・ファイルを開く操作、ツリー操作でファイルを実行しない（関連付け起動を使わない） | 利用者が指示していない実行をしない（BREQ-006） | 開く・ツリーの操作全般 | システム | — | — | IDE 以外の新しいプロセスが起動しない | Must | Approved |
 | FNC-037 | 性能の自動測定 | FG-10 / perf（配布物外） | main への取り込みごとに Release ビルドを S1〜S4 で測定し、BRL-018 で合格／超過／回帰／判定不能を出力する。長時間試験モード（BAT-005）を持つ | 性能劣化を変更ごとに検出（BREQ-008） | main への取り込み（BAT-001） | 自動測定、PO | ROLE-003（出力のみ）、ROLE-002（判定） | 自前ランナーが稼働 | 測定値と判定結果が出力される | Must | Approved |
 | FNC-038 | 測定記録の追記 | FG-10 / perf | 測定記録を追記専用ブランチの JSON Lines に追記する。既存の記録は変更しない（訂正は訂正記録の追記） | 基準値の改ざん防止（BREQ-008、SOD-003） | FNC-037 の完了、PO の正式測定 | 自動測定、PO | ROLE-002、ROLE-003 | — | 差分が追加行のみ | Must | Approved |
-| FNC-039 | CI 品質ゲート | FG-10 / CI | Pull Request と main への取り込みごとに rustfmt・clippy、自動テスト（決定表）、依存監査、サイズ検査を行う | 回帰・脆弱性・予算超過の早期検出（BREQ-008） | Pull Request、main への取り込み（BAT-003、BAT-004） | 自動測定（CI） | ROLE-002（結果の確認） | GitHub リポジトリ（TBD-007） | 全ゲートの合否が出力される | Must | Approved |
+| FNC-039 | CI 品質ゲート | FG-10 / CI | Pull Request と main への取り込みごとに rustfmt・clippy、自動テスト（決定表）、依存監査、サイズ検査を行う | 回帰・脆弱性・予算超過の早期検出（BREQ-008） | Pull Request、main への取り込み（BAT-003、BAT-004） | 自動測定（CI） | ROLE-002（結果の確認） | GitHub リポジトリ（TBD-007：Closed） | 全ゲートの合否が出力される | Must | Approved |
 | FNC-040 | 配布パッケージ作成 | FG-10 / xtask | Release ビルドから zip（実行ファイル、LICENSE、第三者ライセンス一覧、README）を作り、サイズを検査する | ポータブル配布（CON-009） | リリース判定（BP-103）の前 | PO | ROLE-002 | 品質ゲート合格 | zip が作成され、展開後 ≤ 20 MB | Must | Approved |
 
 ### 3.2 機能一覧テーブル（関連・トレース）
@@ -154,7 +155,7 @@
 | FNC-011 | NAME_INDEX、SETTINGS、USER_FILE | SCR-002 | | IF-009 | 大規模フォルダの索引メモリ（ASM-104） | 自動テスト（BRL-011） | FR-012、FR-013／AC-018、AC-019 |
 | FNC-012 | TAB、BUFFER、SETTINGS | SCR-001 | | | — | — | FR-015／AC-021 |
 | FNC-013 | TAB、BUFFER、USER_FILE | SCR-001、SCR-002、SCR-015、SCR-018 | | IF-007、IF-009 | 50 MB 読み込み中の応答性 | 性能SLO（NFR-007、NFR-009）、自動テスト（BRL-001）、データ保護 | FR-016〜FR-020／AC-022〜027 |
-| FNC-014 | TAB、BUFFER、USER_FILE、RECOVERY、ERROR_LOG | SCR-001、SCR-009、SCR-011、SCR-017、SCR-018 | | IF-007、IF-009 | 一時ファイルを作れない場所（TBD-005） | データ保護（例外承認対象外）、自動テスト（BRL-003） | FR-032〜FR-035／AC-040〜044 |
+| FNC-014 | TAB、BUFFER、USER_FILE、RECOVERY、ERROR_LOG | SCR-001、SCR-009、SCR-011、SCR-017、SCR-018 | | IF-007、IF-009 | 一時ファイルを作れない場所（TBD-005：Closed、保存失敗 E-104） | データ保護（例外承認対象外）、自動テスト（BRL-003） | FR-032〜FR-035／AC-040〜044 |
 | FNC-015 | BUFFER、SETTINGS、USER_FILE | SCR-001 | | IF-009 | — | データ保護、自動テスト（BRL-002） | FR-036、FR-037／AC-045〜048 |
 | FNC-016 | BUFFER、TAB | SCR-001 | | | — | 性能SLO（NFR-005）、自動テスト（バッファ操作）、キーボード操作 | FR-021、FR-022／AC-028、AC-029 |
 | FNC-017 | BUFFER | SCR-001 | | IF-003 | — | 性能SLO（NFR-005） | FR-023／AC-030 |
@@ -166,7 +167,7 @@
 | FNC-023 | BUFFER | SCR-001 | | IF-005 | 他社製 IME（RSK-105） | 性能SLO（NFR-005） | FR-039／AC-050 |
 | FNC-024 | BUFFER、SETTINGS、WINDOW | SCR-001 | | IF-008 | 描画バックエンド（ADR-019。高 DPI の表示品質は Phase 0 で確認） | 互換性（NFR-021） | FR-040、FR-041／AC-051、AC-052 |
 | FNC-025 | USER_FILE、TREE_NODE、TAB | SCR-001、SCR-018 | | IF-009 | — | 自動テスト（BRL-009）、キーボード操作 | FR-042〜FR-044／AC-053〜055 |
-| FNC-026 | USER_FILE、TREE_NODE、TAB | SCR-012、SCR-013、SCR-018 | | IF-004、IF-009 | ゴミ箱へ移動できないことの検出（TBD-004） | データ保護 | FR-045、FR-046／AC-056、AC-057 |
+| FNC-026 | USER_FILE、TREE_NODE、TAB | SCR-012、SCR-013、SCR-018 | | IF-004、IF-009 | ゴミ箱へ移動できないことの検出（TBD-004：Closed、2 段の検出） | データ保護 | FR-045、FR-046／AC-056、AC-057 |
 | FNC-027 | TREE_NODE、USER_FILE、ERROR_LOG | SCR-018 | | IF-009 | — | — | FR-047／AC-058 |
 | FNC-028 | TREE_NODE、TAB、BUFFER、NAME_INDEX、USER_FILE | SCR-001、SCR-010、SCR-011 | | IF-002、IF-009 | 通知の取りこぼし（RSK-103、ASM-109） | データ保護（例外承認対象外）、自動テスト（BRL-005） | FR-048〜FR-051／AC-059〜062 |
 | FNC-029 | TERMINAL、SETTINGS、WORKSPACE | SCR-001、SCR-018 | | IF-001 | — | 性能SLO（NFR-008）、外部プロセス | FR-052、FR-059／AC-063、AC-064、AC-072 |
@@ -180,7 +181,7 @@
 | FNC-037 | MEASUREMENT_RECORD | — | RPT-001、RPT-002 | BAT-001、BAT-005、IF-006 | 入力遅延の判定区間（ASM-082）、測定誤差（RSK-008） | 性能SLO（NFR-001〜009、NFR-012）、自動テスト（BRL-018） | FR-070／AC-083、AC-084、AC-086〜094、AC-097 |
 | FNC-038 | MEASUREMENT_RECORD | — | RPT-002 | IF-006 | — | 追記のみ（SOD-003） | FR-071／AC-085 |
 | FNC-039 | — | — | | BAT-003、BAT-004 | ホスト型ランナーの料金（03 §11） | 自動テスト（NFR-019）、依存管理（NFR-016）、サイズ（NFR-003、NFR-006） | NFR-003、NFR-006、NFR-016、NFR-019／AC-088、AC-091、AC-101、AC-104 |
-| FNC-040 | — | — | RPT-004 | BAT-004 | コード署名（TBD-006） | サイズ（NFR-006）、配布（CON-009） | NFR-006、CON-002、CON-009／AC-091、AC-107、AC-109 |
+| FNC-040 | — | — | RPT-004 | BAT-004 | コード署名（TBD-006：Closed、MVP は署名なし） | サイズ（NFR-006）、配布（CON-009） | NFR-006、CON-002、CON-009／AC-091、AC-107、AC-109 |
 
 ### 3.3 記入ガイド
 
@@ -573,10 +574,10 @@ graph LR
 | TBD-001 | 描画バックエンド（GPU / CPU）と GPU メモリの予算 | FNC-001、FNC-024、SCR-001 | Phase 0 完了時 | PO | Closed（2026/11/27：dwrite-gdi、ADR-019） |
 | TBD-002 | 入力遅延の測定方法 | FNC-037、RPT-001、RPT-002 | Phase 0 完了時 | PO | Closed（2026/11/27：アプリ内の区間で判定、ASM-082） |
 | TBD-003 | 基準機の構成と性能測定ランナーとの兼用 | FNC-037、BAT-001、BAT-005 | Phase 0 完了時 | PO | Closed（2026/11/27：Phase 0 の計測に使った PC、01 DEP-001。ランナーとの兼用は TBD-007 へ） |
-| TBD-004 | ゴミ箱へ移動できないことの検出方法 | FNC-026、SCR-012、SCR-013 | 詳細設計 | PO | Open |
-| TBD-005 | 一時ファイルを作れない場所・リンクの保存時の扱い | FNC-014 | 詳細設計 | PO | Open |
-| TBD-006 | コード署名の要否 | FNC-040 | MVP リリース判定前 | PO | Open |
-| TBD-007 | 基準機を性能測定の自前ランナーと兼用するか（GitHub の非公開リポジトリは 2026/11/28 に作成・push 済み） | FNC-037〜040、BAT-001、BAT-003〜005 | Phase 1 で CI を組む前 | PO | Open |
+| TBD-004 | ゴミ箱へ移動できないことの検出方法 | FNC-026、SCR-012、SCR-013 | 詳細設計 | PO | Closed（2026/12/04：`SHQueryRecycleBinW` の失敗と `PreDeleteItem` の `TSF_DELETE_RECYCLE_IF_POSSIBLE` の 2 段で検出、03 §12.5） |
+| TBD-005 | 一時ファイルを作れない場所・リンクの保存時の扱い | FNC-014 | 詳細設計 | PO | Closed（2026/12/04：仮置き I-17 どおり。作れなければ E-104、リンクは最終的なパスで置換、03 §12.5） |
+| TBD-006 | コード署名の要否 | FNC-040 | MVP リリース判定前 | PO | Closed（2026/12/04：MVP は署名なし、01 DEP-006） |
+| TBD-007 | 基準機を性能測定の自前ランナーと兼用するか（GitHub の非公開リポジトリは 2026/11/28 に作成・push 済み） | FNC-037〜040、BAT-001、BAT-003〜005 | Phase 1 で CI を組む前 | PO | Closed（2026/12/04：基準機を自前ランナーと兼用。リポジトリは MVP のリリース時に公開：01 DEP-005） |
 | RSK-101 | OS 標準ダイアログ・シェル API のレジストリ書き込みと NFR-017 の関係 | FNC-009、FNC-013、FNC-014、FNC-026、SCR-015〜017 | Phase 0 完了時 | PO | Open |
 
 ### 9.2 決定事項（Decision Log）

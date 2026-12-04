@@ -1,9 +1,9 @@
 //! ulide-perf：開発用の E2E・性能測定ツール（配布物に含めない：M-037 の部分集合。contracts/perf-cli.md）。
 //!
 //! ```text
-//! ulide-perf startup [--runs 20] [--rammap <path>] [--exe <path>]
-//! ulide-perf idle    [--tabs <n> [--dirty <k>] | --s2] [--exe <path>]
-//! ulide-perf e2e     [--only shell|edit|file|tab|clip|ime|syntax|find|tree|ops|repaint|watch|recovery|terminal|settings|exit] [--exe <path>] [--shots <dir>]
+//! ulide-perf startup [--runs 20] [--rammap <path> | --cold] [--exe <path>]
+//! ulide-perf idle    [--tabs <n> [--dirty <k>] | --s2 | --s2d] [--exe <path>]
+//! ulide-perf e2e     [--only shell|edit|file|tab|clip|ime|syntax|find|tree|ops|repaint|watch|recovery|terminal|settings|exit|keys] [--exe <path>] [--shots <dir>]
 //! ulide-perf latency [--samples 100] [--lines 1000] [--during-open <path> | --tab-switch | --page [--two-tabs] | --file [<path>] | --s2] [--warm none|pin|sibling|other] [--exe <path>]
 //! ulide-perf tabmem  [--exe <path>]
 //! ulide-perf synmem  [--exe <path>]
@@ -22,6 +22,9 @@
 //! ulide-perf settingsperf [--exe <path>] [--baseline <path>] [--only sp1,sp2,...]
 //! ulide-perf exitperf  [--exe <path>] [--baseline <path>] [--only ex1,ex2]
 //! ulide-perf termperf  [--warm none|other] [--only tm1,tm2,...]
+//! ulide-perf append  baseline --source <MR-id> --machine <id> --reason <text> | correction --target <id> --reason <text> | raw <file>  [--records <remote>] [--no-push]
+//! ulide-perf soak    [--minutes 480] [--exe <path>]
+//! ulide-perf run     [--kind auto|formal|soak] [--exe <path>] [--package <dir>] [--config <toml>] [--records <remote>] [--no-push|--push] [--quick] [--minutes <n>] [--baseline-file <jsonl>] [--out <file>]
 //! ulide-perf termchild colors|progress|unsupported|wide|seq <n>|flood <bytes> [--per-char]|ignore-close|echo-ready
 //! ```
 //!
@@ -30,6 +33,7 @@
 
 mod capture;
 mod clip;
+mod coldstart;
 mod dialog;
 mod dpi;
 mod dpi_sim;
@@ -41,6 +45,7 @@ mod e2e_exit;
 mod e2e_file;
 mod e2e_find;
 mod e2e_ime;
+mod e2e_keys;
 mod e2e_ops;
 mod e2e_recovery;
 mod e2e_repaint;
@@ -53,20 +58,24 @@ mod e2e_watch;
 mod exitperf;
 mod findperf;
 mod fixtures;
+mod harness;
 mod ime;
 mod input;
+mod json;
 mod latency;
 mod layout;
 mod open;
 mod paintprof;
 mod probe;
 mod proc;
+mod record;
 mod recoveryperf;
 mod recyclebin;
 mod report;
 mod savekill;
 mod settings_guard;
 mod settingsperf;
+mod soak;
 mod synmem;
 mod tabmem;
 mod termbench;
@@ -74,6 +83,7 @@ mod termchild;
 mod termperf;
 mod treeopperf;
 mod treeperf;
+mod verdict;
 mod watchperf;
 
 use std::path::PathBuf;
@@ -88,9 +98,9 @@ use windows::Win32::UI::HiDpi::{
 };
 
 const USAGE: &str = "usage:
-  ulide-perf startup [--runs N] [--rammap <path>] [--exe <path>]
-  ulide-perf idle    [--tabs N [--dirty K] | --s2] [--exe <path>]
-  ulide-perf e2e     [--only shell|edit|file|tab|clip|ime|syntax|find|tree|ops|repaint|watch|recovery|terminal|settings|exit] [--exe <path>] [--shots <dir>]
+  ulide-perf startup [--runs N] [--rammap <path> | --cold] [--exe <path>]
+  ulide-perf idle    [--tabs N [--dirty K] | --s2 | --s2d] [--exe <path>]
+  ulide-perf e2e     [--only shell|edit|file|tab|clip|ime|syntax|find|tree|ops|repaint|watch|recovery|terminal|settings|exit|keys] [--exe <path>] [--shots <dir>]
   ulide-perf latency [--samples N] [--lines N] [--during-open <path> | --tab-switch | --page [--two-tabs] | --file [<path>] | --s2] [--warm none|pin|sibling|other] [--exe <path>]
   ulide-perf tabmem  [--exe <path>]
   ulide-perf synmem  [--exe <path>]
@@ -108,7 +118,12 @@ const USAGE: &str = "usage:
   ulide-perf termbench [--bytes N] [--runs N]
   ulide-perf settingsperf [--exe <path>] [--baseline <path>] [--only sp1,...,sp6]
   ulide-perf exitperf  [--exe <path>] [--baseline <path>] [--only ex1,ex2]
-  ulide-perf termperf  [--warm none|other] [--only tm1,...,tm8,tm10]
+  ulide-perf termperf  [--warm none|other] [--only tm1,...,tm8,tm10] [--exe <path>]
+  ulide-perf append baseline --source <MR-id> --machine <id> --reason <text> [--records <remote>] [--no-push]
+  ulide-perf append correction --target <id> --reason <text> [--records <remote>] [--no-push]
+  ulide-perf append raw <file> [--records <remote>] [--no-push]
+  ulide-perf soak    [--minutes N] [--exe <path>]
+  ulide-perf run     [--kind auto|formal|soak] [--exe <path>] [--package <dir>] [--config <toml>] [--records <remote>] [--no-push | --push] [--quick] [--minutes N] [--baseline-file <jsonl>] [--out <file>]
   ulide-perf termchild colors|progress|unsupported|wide|seq <n>|flood <bytes> [--per-char]|ignore-close|echo-ready
 exit: 0 = pass, 1 = failure, 2 = could not measure";
 
@@ -124,7 +139,7 @@ const MB: f64 = 1024.0 * 1024.0;
 /// ワークスペース・ツリー・ファイル名検索（E134〜E158）・ツリーのファイル操作（E159〜E183）
 #[derive(Debug, PartialEq, Clone, Copy)]
 enum Only {
-    /// 指定なし：E01〜E299 すべて
+    /// 指定なし：E01〜E306 すべて
     Both,
     Shell,
     Edit,
@@ -149,6 +164,8 @@ enum Only {
     Settings,
     /// 終了の確認・複数のウィンドウ（E285〜E299：単位 #14）
     Exit,
+    /// ショートカット・マウスなしの操作の補い（E300〜E306：AC-076・AC-105）
+    Keys,
     /// 未保存内容の退避・復元とエラーログ（E209〜E232：単位 #11）
     Recovery,
 }
@@ -158,6 +175,8 @@ enum Cmd {
     Startup {
         runs: usize,
         rammap: Option<PathBuf>,
+        /// `--cold`：各試行の前に NtSetSystemInformation でスタンバイリストを破棄する（単位 #15：R-03）
+        cold: bool,
         exe: Option<PathBuf>,
     },
     Idle {
@@ -221,6 +240,8 @@ enum Cmd {
     },
     /// `idle --s2`：S2 のワークスペースを開いて `srcig.rs` を開いたまま放置する（単位 #8：contracts/perf-cli.md §4）
     IdleS2 {
+        /// `--s2d`：開いた文書に 1 文字入力して 6 秒待ってから測る（S2D：単位 #15）
+        dirty: bool,
         exe: Option<PathBuf>,
     },
     /// `latency --s2`：同じ起動で `big.rs` に文字を入力する（単位 #8：contracts/perf-cli.md §4）
@@ -261,6 +282,15 @@ enum Cmd {
     /// 設定・テーマ・フォントの測定 SP1〜SP6（単位 #14：contracts/perf-cli.md §3）
     Settingsperf(settingsperf::Args),
     Exitperf(exitperf::Args),
+    /// 長時間試験 L1（単位 #15：contracts/perf-cli.md §3）
+    Soak {
+        minutes: u64,
+        exe: Option<PathBuf>,
+    },
+    /// 自動測定の一括実行（単位 #15：contracts/perf-cli.md §1）
+    Run(harness::Args),
+    /// 測定記録の追記（単位 #16：contracts/perf-cli.md §2）
+    Append(record::AppendArgs),
     /// ターミナルの中で動かす試験用の子プログラム（単位 #12：contracts/perf-cli.md §1）。引数は `termchild` の後ろ
     Termchild(Vec<String>),
     Help,
@@ -285,6 +315,12 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
     if sub == "termbench" {
         return Ok(termbench::parse_args(&args[1..])?.map_or(Cmd::Help, Cmd::Termbench));
     }
+    if sub == "run" {
+        return Ok(harness::parse_args(&args[1..])?.map_or(Cmd::Help, Cmd::Run));
+    }
+    if sub == "append" {
+        return record::parse_append_args(&args[1..]).map(Cmd::Append);
+    }
     if sub == "termchild" {
         return Ok(Cmd::Termchild(args[1..].to_vec()));
     }
@@ -297,7 +333,8 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
     let (mut tabs, mut dirty, mut tab_switch) = (None::<usize>, None::<usize>, false);
     let (mut page, mut two_tabs) = (false, false);
     let mut lat_file: Option<PathBuf> = None;
-    let mut s2 = false;
+    let (mut s2, mut s2d, mut cold) = (false, false, false);
+    let mut minutes = 480u64;
     let mut warm = Warm::None;
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
@@ -325,6 +362,16 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
                 rammap = Some(PathBuf::from(value("--rammap")?))
             }
             ("idle" | "latency", "--s2") => s2 = true,
+            ("idle", "--s2d") => s2d = true,
+            ("startup", "--cold") => cold = true,
+            ("soak", "--minutes") => {
+                let v = value("--minutes")?;
+                minutes = v
+                    .parse()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| format!("--minutes: positive integer expected: {v}"))?;
+            }
             ("latency", "--tab-switch") => tab_switch = true,
             ("latency", "--page") => page = true,
             ("latency", "--two-tabs") => two_tabs = true,
@@ -369,9 +416,10 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
                     "terminal" => Only::Terminal,
                     "settings" => Only::Settings,
                     "exit" => Only::Exit,
+                    "keys" => Only::Keys,
                     other => {
                         return Err(format!(
-                            "--only: shell, edit, file, tab, clip, ime, syntax, find, repaint, tree, ops, watch, recovery, terminal, settings or exit expected: {other}"
+                            "--only: shell, edit, file, tab, clip, ime, syntax, find, repaint, tree, ops, watch, recovery, terminal, settings, exit or keys expected: {other}"
                         ));
                     }
                 }
@@ -390,7 +438,7 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
             (
                 "startup" | "idle" | "e2e" | "latency" | "dpi" | "open" | "savekill" | "tabmem"
                 | "ime" | "synmem" | "findperf" | "treeperf" | "treeopperf" | "watchperf"
-                | "recoveryperf" | "recoverykill",
+                | "recoveryperf" | "recoverykill" | "soak",
                 "--exe",
             ) => exe = Some(PathBuf::from(value("--exe")?)),
             ("e2e" | "ime", "--shots") => shots = Some(PathBuf::from(value("--shots")?)),
@@ -399,11 +447,21 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
         }
     }
     match sub.as_str() {
-        "startup" => Ok(Cmd::Startup { runs, rammap, exe }),
-        "idle" if s2 && (tabs.is_some() || dirty.is_some()) => {
-            Err("--s2 cannot be combined with --tabs or --dirty".into())
+        "startup" if cold && rammap.is_some() => {
+            Err("--cold cannot be combined with --rammap".into())
         }
-        "idle" if s2 => Ok(Cmd::IdleS2 { exe }),
+        "startup" => Ok(Cmd::Startup {
+            runs,
+            rammap,
+            cold,
+            exe,
+        }),
+        "idle" if s2 && s2d => Err("--s2 cannot be combined with --s2d".into()),
+        "idle" if (s2 || s2d) && (tabs.is_some() || dirty.is_some()) => {
+            Err("--s2 and --s2d cannot be combined with --tabs or --dirty".into())
+        }
+        "idle" if s2 || s2d => Ok(Cmd::IdleS2 { dirty: s2d, exe }),
+        "soak" => Ok(Cmd::Soak { minutes, exe }),
         "idle" => match (tabs, dirty) {
             (None, Some(_)) => Err("--dirty needs --tabs".into()),
             (Some(n), d) if d.unwrap_or(0) > n => {
@@ -496,12 +554,22 @@ fn cannot_measure(kind: &str, why: &str) -> i32 {
     2
 }
 
-fn startup(runs: usize, rammap: Option<PathBuf>, exe: PathBuf) -> i32 {
-    let cold = rammap.is_some();
+fn startup(runs: usize, rammap: Option<PathBuf>, cold_purge: bool, exe: PathBuf) -> i32 {
+    let cold = rammap.is_some() || cold_purge;
+    if cold_purge && let Err(e) = coldstart::enable_privilege() {
+        return cannot_measure("startup", &e);
+    }
     let mut vals: Vec<f64> = Vec::new();
     let mut failures = 0usize;
     let mut last_err = String::new();
     for i in 0..runs {
+        if cold_purge {
+            // スタンバイリストを自分で破棄する（SeProfileSingleProcessPrivilege が必要：R-03）
+            if let Err(e) = coldstart::purge_standby() {
+                return cannot_measure("startup", &format!("run {}: {e}", i + 1));
+            }
+            sleep(Duration::from_millis(500));
+        }
         if let Some(r) = &rammap {
             // スタンバイリストを空にしてコールドにする（管理者権限が必要）
             match Command::new(r).arg("-Et").status() {
@@ -569,15 +637,16 @@ fn startup(runs: usize, rammap: Option<PathBuf>, exe: PathBuf) -> i32 {
 }
 
 fn idle(exe: PathBuf, tabs: Option<(usize, usize)>) -> i32 {
-    idle_run(exe, tabs, false)
+    idle_run(exe, tabs, false, false)
 }
 
 /// `idle --s2`：S2 のワークスペースを開いて `srcig.rs` を開いたまま放置する（`.opened` から 10 秒後を起点に 60 秒：ASM-081）
-fn idle_s2(exe: PathBuf) -> i32 {
-    idle_run(exe, None, true)
+fn idle_s2(exe: PathBuf, dirty: bool) -> i32 {
+    idle_run(exe, None, true, dirty)
 }
 
-fn idle_run(exe: PathBuf, tabs: Option<(usize, usize)>, s2: bool) -> i32 {
+/// `dirty`（`idle --s2d`）：S2 で `.opened` の後に 1 文字入力して未保存にし、退避の書き込み（5 秒）が済む 6 秒を待つ
+fn idle_run(exe: PathBuf, tabs: Option<(usize, usize)>, s2: bool, dirty: bool) -> i32 {
     let s2_env = if s2 {
         match treeperf::s2_env() {
             Ok(e) => Some(e),
@@ -607,6 +676,13 @@ fn idle_run(exe: PathBuf, tabs: Option<(usize, usize)>, s2: bool) -> i32 {
                 ".opened did not arrive within 30 s (or the IDE exited)",
             );
         }
+        if dirty {
+            if let Err(e) = make_s2_dirty(&ide) {
+                return cannot_measure("idle", &e);
+            }
+            eprintln!("idle --s2d: typed 1 character; waiting 6 s for the recovery write");
+            sleep(Duration::from_secs(6));
+        }
     }
     eprintln!(
         "idle: READY in {:.1} ms; waiting 10 s, then sampling for 60 s",
@@ -630,12 +706,10 @@ fn idle_run(exe: PathBuf, tabs: Option<(usize, usize)>, s2: bool) -> i32 {
         last = Some(point);
     }
     let children = ide.children();
-    // GPU メモリは内訳として記録する（`--s2` だけ。typeperf で `GPU Process Memory` を 1 回読む。読めなければ null）
-    let gpu = if s2 {
-        treeperf::gpu_memory_mb(ide.pid)
-    } else {
-        None
-    };
+    // IDE ＋ 子孫の PWS の合計（単位 #15 の total_mem_mb：IDE は 60 秒の最大、子孫は終了直前の値）
+    let desc_ws = termperf::descendants_pws(ide.pid);
+    // GPU メモリは内訳として記録する（全モード。typeperf で `GPU Process Memory` を 1 回読む。読めなければ null）
+    let gpu = treeperf::gpu_memory_mb(ide.pid);
     let exited = ide.close();
     let ((c0, q0), (c1, q1)) = (first.expect("sampled"), last.expect("sampled"));
     let wall_ms = proc::qpc_ms(q0, q1);
@@ -656,27 +730,30 @@ fn idle_run(exe: PathBuf, tabs: Option<(usize, usize)>, s2: bool) -> i32 {
     let mut tabs_json = tabs.map_or(String::new(), |(n, k)| {
         format!(",\"tabs\":{n},\"dirty\":{k}")
     });
+    let opt = |v: Option<f64>| v.map_or("null".to_string(), json_num);
     if s2 {
-        let opt = |v: Option<f64>| v.map_or("null".to_string(), json_num);
-        tabs_json = format!(
-            ",\"workspace\":\"s2\",\"gpu_dedicated_mb\":{},\"gpu_shared_mb\":{}",
-            opt(gpu.map(|g| g.0)),
-            opt(gpu.map(|g| g.1))
-        );
+        tabs_json = format!(",\"workspace\":\"{}\"", if dirty { "s2d" } else { "s2" });
     }
+    tabs_json.push_str(&format!(
+        ",\"gpu_dedicated_mb\":{},\"gpu_shared_mb\":{}",
+        opt(gpu.map(|g| g.0)),
+        opt(gpu.map(|g| g.1))
+    ));
+    let total_ws_mb = pws_mb + desc_ws as f64 / MB;
     println!(
-        "{{\"kind\":\"idle\"{tabs_json},\"pws_max_mb\":{},\"commit_max_mb\":{},\"cpu_avg_pct\":{},\"cpu_core_pct\":{},\"logical_cpus\":{cpus},\"children\":{children},\"exe_bytes\":{exe_bytes},\"pass\":{{\"pws\":{},\"cpu\":{},\"children\":{}}}}}",
+        "{{\"kind\":\"idle\"{tabs_json},\"pws_max_mb\":{},\"commit_max_mb\":{},\"cpu_avg_pct\":{},\"cpu_core_pct\":{},\"logical_cpus\":{cpus},\"children\":{children},\"exe_bytes\":{exe_bytes},\"total_ws_mb\":{},\"pass\":{{\"pws\":{},\"cpu\":{},\"children\":{}}}}}",
         json_num(pws_mb),
         json_num(commit_mb),
         json_num(cpu_pct),
         json_num(core_pct),
+        json_num(total_ws_mb),
         p_pws.map_or("null", json_bool),
         json_bool(p_cpu),
         json_bool(p_ch),
     );
-    if s2 {
+    {
         eprintln!(
-            "idle --s2: GPU memory (recorded only) dedicated {:?} MB, shared {:?} MB",
+            "idle: GPU memory (recorded only) dedicated {:?} MB, shared {:?} MB",
             gpu.map(|g| g.0),
             gpu.map(|g| g.1)
         );
@@ -694,6 +771,44 @@ fn idle_run(exe: PathBuf, tabs: Option<(usize, usize)>, s2: bool) -> i32 {
     } else {
         1
     }
+}
+
+/// `idle --s2d`：開いている文書へ 1 文字入力して未保存にする（`.opened` の後。キーボードだけで操作する）
+fn make_s2_dirty(ide: &proc::Ide) -> Result<(), String> {
+    if ide.hwnd.0.is_null() {
+        return Err(format!(
+            "main window (class {}) not found",
+            proc::MAIN_CLASS
+        ));
+    }
+    if !probe::ProbeWindow::available(ide.hwnd) {
+        return Err(
+            "the IDE window has no ULIDE.EditorProbe property (EditorProbe not implemented?)"
+                .into(),
+        );
+    }
+    let win = probe::ProbeWindow::new().ok_or("cannot create the probe window")?;
+    if !input::ensure_foreground(ide.hwnd) {
+        return Err("could not bring the IDE window to the foreground".into());
+    }
+    let before = win
+        .probe(ide.hwnd, 0)
+        .ok_or("EditorProbe did not answer")?
+        .len;
+    // フォーカスがツリーにあるときは届かないので、F6 でエディタへ移して打ち直す（latency の go_to_line_500 と同じ）
+    for attempt in 0..2 {
+        if attempt == 1 {
+            input::tap(windows::Win32::UI::Input::KeyboardAndMouse::VK_F6);
+        }
+        input::type_text("x");
+        for _ in 0..20 {
+            sleep(Duration::from_millis(100));
+            if win.probe(ide.hwnd, 0).is_some_and(|p| p.len > before) {
+                return Ok(());
+            }
+        }
+    }
+    Err("the typed character did not reach the editor (the document did not become dirty)".into())
 }
 
 /// `idle --tabs n --dirty k`：タブを `n` 個にして先頭から `k` 個を未保存にする（キーボードだけで操作する）
@@ -814,6 +929,12 @@ fn e2e(exe: PathBuf, shots: Option<PathBuf>, only: Only) -> i32 {
     }
     if both || only == Only::Exit {
         match e2e_exit::run(&exe, shots.as_deref()) {
+            Ok(s) => steps.extend(s),
+            Err(e) => return cannot_measure("e2e", &format!("phase {}: {e}", steps.len())),
+        }
+    }
+    if both || only == Only::Keys {
+        match e2e_keys::run(&exe, shots.as_deref()) {
             Ok(s) => steps.extend(s),
             Err(e) => return cannot_measure("e2e", &format!("phase {}: {e}", steps.len())),
         }
@@ -968,10 +1089,14 @@ fn latency_s2(exe: PathBuf, samples: usize) -> i32 {
     let ws_env = [(env[0].0, env[0].1.as_str())];
     match latency::run_env(&exe, samples, 1000, false, Some(&big), &ws_env, Warm::None) {
         Ok(r) => {
+            let base = r
+                .to_json()
+                .replacen("\"kind\":\"latency\"", "\"kind\":\"latency_s2\"", 1);
+            // 末尾の `}` の前へ項目を足す（既存の項目はそのまま）
             println!(
-                "{}",
-                r.to_json()
-                    .replacen("\"kind\":\"latency\"", "\"kind\":\"latency_s2\"", 1)
+                "{},{}}}",
+                base.trim_end_matches('}'),
+                r.s2_extra_json().trim_start_matches(',')
             );
             let s = &r.stats;
             eprintln!(
@@ -1249,6 +1374,10 @@ fn main() {
     if let Cmd::Termchild(a) = &cmd {
         std::process::exit(termchild::run(a));
     }
+    // 記録の追記は IDE を起動しない：測定の準備（後始末・DPI・設定の退避）をせずに実行する
+    if let Cmd::Append(a) = &cmd {
+        std::process::exit(record::run_append(a));
+    }
     // 前回の異常終了で残った子プロセス用の使い捨て AppData（data\appdata-*）を消す
     fixtures::cleanup_stale_appdata();
     fixtures::cleanup_stale_rc();
@@ -1259,7 +1388,8 @@ fn main() {
     // IDE を起動するすべての測定は、開始時に本物の設定ファイルを退避して既定の設定で走らせる（A-016）。
     // `process::exit` は `Drop` を走らせないので、終了コードを得た後で明示的に元へ戻す
     let guard = match &cmd {
-        Cmd::Help | Cmd::Termbench(_) | Cmd::Termchild(_) => None,
+        // `run` は自分では IDE を操作しない（子が各自で退避する。描画方式の確認は使い捨ての LOCALAPPDATA）
+        Cmd::Help | Cmd::Termbench(_) | Cmd::Termchild(_) | Cmd::Append(_) | Cmd::Run(_) => None,
         _ => match settings_guard::SettingsGuard::new() {
             Ok(g) => Some(g),
             Err(e) => {
@@ -1274,7 +1404,10 @@ fn main() {
             0
         }
         Cmd::Termbench(a) => termbench::run(&a),
-        Cmd::Termperf(a) => termperf::run(&default_exe(), &a),
+        Cmd::Termperf(a) => {
+            let exe = a.exe.clone().unwrap_or_else(default_exe);
+            termperf::run(&exe, &a)
+        }
         Cmd::Settingsperf(a) => {
             let exe = a.exe.clone().unwrap_or_else(default_exe);
             settingsperf::run(&exe, &a)
@@ -1284,11 +1417,17 @@ fn main() {
             exitperf::run(&exe, &a)
         }
         Cmd::Termchild(a) => termchild::run(&a),
-        Cmd::Startup { runs, rammap, exe } => {
-            startup(runs, rammap, exe.unwrap_or_else(default_exe))
-        }
+        Cmd::Append(a) => record::run_append(&a),
+        Cmd::Startup {
+            runs,
+            rammap,
+            cold,
+            exe,
+        } => startup(runs, rammap, cold, exe.unwrap_or_else(default_exe)),
+        Cmd::Soak { minutes, exe } => soak::run(minutes, &exe.unwrap_or_else(default_exe)),
+        Cmd::Run(a) => harness::run(&a),
         Cmd::Idle { exe, tabs } => idle(exe.unwrap_or_else(default_exe), tabs),
-        Cmd::IdleS2 { exe } => idle_s2(exe.unwrap_or_else(default_exe)),
+        Cmd::IdleS2 { dirty, exe } => idle_s2(exe.unwrap_or_else(default_exe), dirty),
         Cmd::LatencyS2 { samples, exe } => latency_s2(exe.unwrap_or_else(default_exe), samples),
         Cmd::Treeperf { rammap, exe } => treeperf_cmd(exe.unwrap_or_else(default_exe), rammap),
         Cmd::Treeopperf { warm, exe } => treeopperf_cmd(exe.unwrap_or_else(default_exe), warm),
@@ -1371,15 +1510,36 @@ mod tests {
     }
 
     #[test]
+    fn parses_append() {
+        assert!(matches!(
+            parse_args(&a(&["append", "raw", "f.jsonl", "--no-push"])),
+            Ok(Cmd::Append(_))
+        ));
+        assert!(parse_args(&a(&["append", "baseline"])).is_err());
+    }
+
+    #[test]
     fn parses_startup() {
         assert_eq!(
             parse_args(&a(&["startup"])),
             Ok(Cmd::Startup {
                 runs: 20,
                 rammap: None,
+                cold: false,
                 exe: None
             })
         );
+        assert_eq!(
+            parse_args(&a(&["startup", "--cold", "--runs", "2"])),
+            Ok(Cmd::Startup {
+                runs: 2,
+                rammap: None,
+                cold: true,
+                exe: None
+            })
+        );
+        assert!(parse_args(&a(&["startup", "--cold", "--rammap", "r.exe"])).is_err());
+        assert!(parse_args(&a(&["idle", "--cold"])).is_err());
         assert_eq!(
             parse_args(&a(&[
                 "startup",
@@ -1393,6 +1553,7 @@ mod tests {
             Ok(Cmd::Startup {
                 runs: 5,
                 rammap: Some("C:\\r.exe".into()),
+                cold: false,
                 exe: Some("x.exe".into())
             })
         );
@@ -1812,7 +1973,7 @@ mod tests {
         assert!(parse_args(&a(&["e2e", "--only", "op"])).is_err());
         assert!(parse_args(&a(&["idle", "--only", "ops"])).is_err());
         let err = parse_args(&a(&["e2e", "--only", "x"])).unwrap_err();
-        assert!(err.contains("settings or exit"), "{err}");
+        assert!(err.contains("settings, exit or keys"), "{err}");
         assert!(USAGE.contains("syntax|find|tree|ops"));
     }
 
@@ -1826,7 +1987,7 @@ mod tests {
                 only: Only::Repaint
             })
         );
-        assert!(USAGE.contains("|repaint|watch|recovery|terminal|settings|exit]"));
+        assert!(USAGE.contains("|repaint|watch|recovery|terminal|settings|exit|keys]"));
         assert!(matches!(
             parse_args(&a(&["paintprof", "--scenario", "page"])),
             Ok(Cmd::Paintprof(_))
@@ -1845,7 +2006,7 @@ mod tests {
             })
         );
         assert!(parse_args(&a(&["e2e", "--only", "Watch"])).is_err());
-        assert!(USAGE.contains("|repaint|watch|recovery|terminal|settings|exit]"));
+        assert!(USAGE.contains("|repaint|watch|recovery|terminal|settings|exit|keys]"));
         assert_eq!(
             parse_args(&a(&["watchperf"])),
             Ok(Cmd::Watchperf { exe: None })
@@ -1911,11 +2072,43 @@ mod tests {
     fn parses_s2_for_idle_and_latency() {
         assert_eq!(
             parse_args(&a(&["idle", "--s2"])),
-            Ok(Cmd::IdleS2 { exe: None })
+            Ok(Cmd::IdleS2 {
+                dirty: false,
+                exe: None
+            })
         );
+        assert_eq!(
+            parse_args(&a(&["idle", "--s2d"])),
+            Ok(Cmd::IdleS2 {
+                dirty: true,
+                exe: None
+            })
+        );
+        assert!(parse_args(&a(&["idle", "--s2d", "--s2"])).is_err());
+        assert!(parse_args(&a(&["idle", "--s2d", "--tabs", "3"])).is_err());
+        assert_eq!(
+            parse_args(&a(&["soak"])),
+            Ok(Cmd::Soak {
+                minutes: 480,
+                exe: None
+            })
+        );
+        assert_eq!(
+            parse_args(&a(&["soak", "--minutes", "1", "--exe", "u.exe"])),
+            Ok(Cmd::Soak {
+                minutes: 1,
+                exe: Some("u.exe".into())
+            })
+        );
+        assert!(parse_args(&a(&["soak", "--minutes", "0"])).is_err());
+        assert!(matches!(
+            parse_args(&a(&["run", "--quick"])),
+            Ok(Cmd::Run(_))
+        ));
         assert_eq!(
             parse_args(&a(&["idle", "--exe", "u.exe", "--s2"])),
             Ok(Cmd::IdleS2 {
+                dirty: false,
                 exe: Some("u.exe".into())
             })
         );
@@ -1959,7 +2152,7 @@ mod tests {
                 tabs: None
             })
         );
-        assert!(USAGE.contains("[--tabs N [--dirty K] | --s2]"));
+        assert!(USAGE.contains("[--tabs N [--dirty K] | --s2 | --s2d]"));
         assert!(USAGE.contains("--file [<path>] | --s2]"));
     }
 
@@ -2114,8 +2307,16 @@ mod tests {
             })
         );
         assert!(parse_args(&a(&["e2e", "--only", "Recovery"])).is_err());
+        assert_eq!(
+            parse_args(&a(&["e2e", "--only", "keys"])),
+            Ok(Cmd::E2e {
+                exe: None,
+                shots: None,
+                only: Only::Keys
+            })
+        );
         assert!(parse_args(&a(&["e2e", "--only"])).is_err());
-        assert!(USAGE.contains("repaint|watch|recovery|terminal|settings|exit]"));
+        assert!(USAGE.contains("repaint|watch|recovery|terminal|settings|exit|keys]"));
         assert_eq!(
             parse_args(&a(&["e2e", "--only", "terminal"])),
             Ok(Cmd::E2e {

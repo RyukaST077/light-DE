@@ -1,0 +1,57 @@
+# 性能の自動測定（BAT-001：main への取り込みごと）と長時間試験（BAT-005：週 1 回）。FNC-037・038、M-037・M-038、ADR-016。
+# 自前ランナーは基準機（DEP-001）と兼用する（TBD-007：2026-12-04 PO 決定。測定中は基準機で他の作業をしない）。測定機の設定（perf-runner.toml）はリポジトリ外に置き、
+# ランナーの環境変数 PERF_RUNNER_CONFIG でパスを渡す（M-037 §4.4）。
+name: perf
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    # 月曜 03:00 JST（日曜 18:00 UTC）に長時間試験
+    - cron: "0 18 * * 0"
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: "auto / formal / soak"
+        required: true
+        default: auto
+
+permissions:
+  # perf-records ブランチへの記録の追記（IF-006）だけに使う
+  contents: write
+
+concurrency:
+  group: perf
+  cancel-in-progress: false
+
+jobs:
+  measure:
+    runs-on: [self-hosted, windows, perf]
+    timeout-minutes: 540
+    env:
+      KIND: ${{ github.event_name == 'schedule' && 'soak' || github.event.inputs.kind || 'auto' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build
+        run: cargo build --release -p ulide-app -p ulide-perf
+
+      - name: Package (size check)
+        run: cargo xtask package --check
+
+      - name: Measure, judge and record
+        shell: pwsh
+        run: >
+          target/release/ulide-perf.exe run --kind $env:KIND
+          --exe target/release/ulide.exe --package target/package
+          --config $env:PERF_RUNNER_CONFIG --push
+          --out target/ulide-perf/perf-record.jsonl
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: perf-record
+          path: target/ulide-perf/perf-record.jsonl
+          if-no-files-found: ignore

@@ -1,0 +1,11 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "開発用のタスクランナー：品質ゲート・依存監査・配布パッケージ（配布物に含めない：M-039）"
+
+[dependencies]
+# TOML の読み取り（xtask/scan-rules.toml）に core の既存の読み取りを使う（依存を増やさない：R-11）
+ulide-core = { workspace = true }

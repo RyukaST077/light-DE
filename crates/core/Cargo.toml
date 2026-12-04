@@ -3,6 +3,7 @@ name = "ulide-core"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "light-DE の編集コア（Buffer・Undo・EditorState）。OS・GUI に依存しない"
 
 [dependencies]

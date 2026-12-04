@@ -97,3 +97,10 @@ pub struct Metric { pub metric: String, pub scenario: String, pub unit: Unit, pu
 - 既存行の解析失敗：その行を飛ばして基準値の選択を続け、ジョブのログに警告を出す（記録の正本は変更しない）。
 - 追記のみの検査の失敗・push の失敗：§4.6 の 5。
 - 判定の単体テスト：BRL-018 の各条件列（`indeterminate`（失敗・ばらつき）、`over_budget`、`regression`（median・p95 それぞれ）、`pass`、基準値なし、基準値 0）を 1 列 1 テストで用意する（NFR-019）。
+
+## 7. 実装の注記（単位 #15：specs/016-perf-ci-package）
+- §3：`serde_json` は使わず、自前の小さな JSON の読み取り（`crates/perf/src/json.rs`。`xtask` と共有）で記録の行を読む（R-06、A-016）。
+- §5：指標の表は `soak_mem_ratio` を含めて 17 行（`[MetricDef; 17]`）。`not_responding_count` の単位は `count`（TBL-005 §2.5 に追記）。
+- §4.5：記録に `quick`（試行数を減らした手元の確認用の測定。基準値に指定できない：A-013）を足す。手元の実行は既定で送信しない（CI の `GITHUB_ACTIONS=true` のときだけ送信：A-004）。`--records <remote>`・`--no-push`・`--push`・`--baseline-file` を足す（contracts/perf-cli.md §1）。
+- §4.6：worktree は `target/ulide-perf/` の下の一時フォルダ。送信しないときはローカルの `perf-records` ブランチを進める（次の追記がつながるように）。
+- 判定の単体テスト：V01〜V14、基準値の選択 B01〜B05、記録の行 R01〜R06、追記のみの検査 A01〜A05（contracts/perf-cli.md §6）。

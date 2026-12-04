@@ -485,6 +485,20 @@ impl Report {
         self.stats.input_p95 <= BUDGET_MS
     }
 
+    /// `latency --s2` の出力へ足す項目（単位 #15：`run` が時間系の指標を作る。既存の項目は変えない）
+    pub fn s2_extra_json(&self) -> String {
+        let s = &self.stats;
+        format!(
+            ",\"input_latency_ms\":{{\"p50\":{},\"p95\":{},\"max\":{}}},\"input_latency_e2e_ms\":{{\"p50\":{},\"p95\":{}}},\"failures\":{}",
+            json_num(s.input_p50),
+            json_num(s.input_p95),
+            json_num(s.input_max),
+            json_num(s.e2e_p50),
+            json_num(s.e2e_p95),
+            self.failures
+        )
+    }
+
     pub fn to_json(&self) -> String {
         let s = &self.stats;
         if let Some(file) = &self.file {

@@ -1,0 +1,8 @@
+{{!-- TBL-007 の素材を出力するテンプレート。体裁（連番の 1 始まり化・桁揃え・Generated 行・CRLF）は xtask 側で整える --}}
+Ultra Lightweight IDE - Third Party Licenses
+@@LIST
+{{#each licenses}}{{#each used_by}}{{{crate.name}}}|{{{crate.version}}}|{{{crate.license}}}|{{@../index}}
+{{/each}}{{/each}}@@BODY
+{{#each licenses}}==== [L{{@index}}] {{{id}}} ====
+{{{text}}}
+{{/each}}

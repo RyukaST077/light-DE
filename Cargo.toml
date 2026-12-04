@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/*"]
+members = ["crates/*", "xtask"]
 exclude = ["prototype"]
 resolver = "3"
 
@@ -7,6 +7,8 @@ resolver = "3"
 edition = "2024"
 version = "0.1.0"
 publish = false
+# 製品のライセンス（DEP-005：PO 決定 2026-12-04）。ルートの LICENSE
+license = "MIT"
 
 [workspace.dependencies]
 windows = { version = "0.61", default-features = false }

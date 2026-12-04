@@ -1,0 +1,11 @@
+# 測定機の設定の見本（M-037 §4.4、data-model §1.7）。実物はリポジトリ外に置き、
+# `ulide-perf run --config <path>`（CI ではランナーの環境変数 PERF_RUNNER_CONFIG）で渡す。
+# 無ければ machine_id ＝ コンピューター名、is_reference ＝ false、storage ＝ "unknown"。
+
+# 測定機の識別名（≤ 64 文字）。基準値は測定機ごとに持つ（TBL-005 §2.3）
+machine_id = "perf-runner-01"
+# 基準機（DEP-001）か。true の測定だけを合否の正式判定に使う（ASM-014）。
+# 自前ランナーは基準機と兼用する（TBD-007）ので、ランナーの実物の設定では true にする
+is_reference = false
+# ストレージの種類（01 §8.2）
+storage = "NVMe SSD"

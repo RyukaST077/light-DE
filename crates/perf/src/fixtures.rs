@@ -510,6 +510,15 @@ fn ensure_sized(path: &Path, size: u64, make: fn(u64) -> Vec<u8>) -> Result<(), 
     fs::write(path, make(size)).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// `run` の H1 用：ちょうど 50,000,000 バイト（`MAX_BYTES`）のファイル（無ければ作る。`Fixtures` の `max.txt` と同じ内容）
+pub fn ensure_h1() -> Result<PathBuf, String> {
+    let dir = absolute(data_dir());
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let p = dir.join("max.txt");
+    ensure_sized(&p, MAX_BYTES, ascii_lines)?;
+    Ok(p)
+}
+
 /// `open` サブコマンド用：S3 のファイル（無ければ作る）
 pub fn ensure_s3() -> Result<PathBuf, String> {
     let dir = absolute(data_dir());

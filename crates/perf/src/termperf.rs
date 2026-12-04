@@ -39,7 +39,7 @@ use crate::latency::parse_input_log;
 use crate::paintprof::{Warm, Warmer};
 use crate::probe::TermInfo;
 use crate::proc;
-use crate::report::{json_bool, json_num, percentile};
+use crate::report::{json_bool, json_num, median, percentile};
 use crate::termchild;
 use crate::watchperf::cpu_pct;
 
@@ -48,12 +48,15 @@ pub struct Args {
     pub warm: Warm,
     /// 実行する項目（空ならすべて）
     pub only: Vec<String>,
+    /// `--exe`（単位 #15 で追加。省略すると既定の IDE）
+    pub exe: Option<std::path::PathBuf>,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
     let mut a = Args {
         warm: Warm::Other,
         only: Vec::new(),
+        exe: None,
     };
     let mut it = args.iter();
     while let Some(x) = it.next() {
@@ -67,6 +70,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
                     .map(|s| s.trim().to_ascii_lowercase())
                     .collect();
             }
+            "--exe" => a.exe = Some(it.next().ok_or("--exe needs a value")?.into()),
             "--help" | "-h" => return Ok(None),
             other => return Err(format!("unknown argument for 'termperf': {other}")),
         }
@@ -79,7 +83,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
 
 const MB: f64 = 1024.0 * 1024.0;
 
-fn pid_pws(pid: u32) -> Option<u64> {
+pub(crate) fn pid_pws(pid: u32) -> Option<u64> {
     // SAFETY: 問い合わせだけのハンドル。閉じる
     unsafe {
         let hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
@@ -96,6 +100,14 @@ fn pid_pws(pid: u32) -> Option<u64> {
         r.ok()?;
         Some(c.PrivateWorkingSetSize as u64)
     }
+}
+
+/// `root` の子孫すべての PWS（プライベート）の合計（バイト）。`run` の total_mem_mb 用
+pub(crate) fn descendants_pws(root: u32) -> u64 {
+    e2e_term::descendants(root)
+        .iter()
+        .filter_map(|(pid, _)| pid_pws(*pid))
+        .sum()
 }
 
 fn pws_mb(tm: &Term) -> f64 {
@@ -586,14 +598,25 @@ fn tm8(exe: &Path, tc: &Path, home: &str) -> Result<(usize, String), String> {
         tm.run(&tm.tc_cmd("ignore-close"))?;
         tm.wait_t("READY", WAIT_MS, |t| t.row_hash.contains(&h("READY")))?;
         let rec = tm.descendants();
-        let t0 = Instant::now();
         tm.ed.fg()?;
         input::chord(Mods::ALT, VK_F4);
-        // C-004（未保存）が出たら保存しない
-        sleep(Duration::from_millis(500));
-        if crate::dialog::task_dialog(&tm.ed.ide).is_some() {
+        // 単位 #14 から終了の確認が出る：未保存のタブがあれば C-001（保存せずに終了＝Alt+N）、実行中のコマンドが
+        // あれば C-002（終了する＝Alt+E）。以前は Alt+N だけを送っていて C-002 に答えず、IDE が終わらないまま
+        // 子が残ったように見えていた。C-002 に答えた時から 4 秒を数える
+        let mut t0 = None;
+        for _ in 0..2 {
+            let f = tm.ed.wait("C-001 or C-002", WAIT_MS, |f| {
+                f.dialog_is("C-001") || f.dialog_is("C-002")
+            })?;
+            sleep(Duration::from_millis(150));
+            if f.dialog_is("C-002") {
+                t0 = Some(Instant::now());
+                crate::dialog::Answer::Alt(VK_E).send(&tm.ed.ide);
+                break;
+            }
             crate::dialog::Answer::ALT_N.send(&tm.ed.ide);
         }
+        let t0 = t0.ok_or("C-002 did not appear after C-001")?;
         let left = wait_gone(&rec, t0);
         d.push_str(&format!("ide exit: {} of {} left; ", left.len(), rec.len()));
         orphans += left.len();
@@ -757,6 +780,9 @@ pub fn run(exe: &Path, a: &Args) -> i32 {
                     v.len()
                 );
                 fields.push(format!("\"h2_input_p95_ms\":{}", ms(p)));
+                // 追加：`run` が時間系の指標（median・p95・max）を作る（単位 #15）
+                fields.push(format!("\"h2_input_p50_ms\":{}", ms(median(&v))));
+                fields.push(format!("\"h2_input_max_ms\":{}", ms(percentile(&v, 100))));
                 fields.push(format!("\"h2_samples\":{}", v.len()));
                 fields.push(format!("\"h2_hangs\":{hangs}"));
                 pass &= hangs == 0 && p.is_some_and(|x| x <= 100.0);
@@ -794,6 +820,11 @@ pub fn run(exe: &Path, a: &Args) -> i32 {
                 );
                 fields.push(format!("\"s4_delta_mb\":{}", json_num(delta)));
                 fields.push(format!("\"shell_mem_mb\":{}", json_num(m.shell_mb)));
+                // 追加：IDE ＋ 子孫の PWS（MiB。単位 #15 の total_mem_mb）
+                fields.push(format!(
+                    "\"s4_total_mb\":{}",
+                    json_num(m.after_mb + m.shell_mb)
+                ));
                 fields.push(format!("\"idle_cpu_pct\":{}", json_num(m.idle_cpu)));
                 fields.push(format!("\"idle_paints\":{}", m.idle_paints));
                 fields.push(format!("\"idle_timer_fires\":{}", m.idle_timer_fires));
@@ -888,7 +919,10 @@ mod tests {
         assert_eq!(p.warm, Warm::None);
         assert_eq!(p.only, vec!["tm1", "tm3"]);
         assert!(parse_args(&a(&["--bogus"])).is_err());
+        assert_eq!(p.exe, None);
         assert!(parse_args(&a(&["--help"])).unwrap().is_none());
         assert!(want(&p, "tm1") && !want(&p, "tm2"));
+        let q = parse_args(&a(&["--exe", "u.exe"])).unwrap().unwrap();
+        assert_eq!(q.exe, Some("u.exe".into()));
     }
 }

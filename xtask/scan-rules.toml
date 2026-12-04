@@ -1,0 +1,44 @@
+# ソース検査の規則（M-039 §4.2、data-model §2.2）。ulide-core の TOML 読み取りで読む（文字列と文字列の配列のみ）。
+# kind: source（既定）= Rust のトークン検査 / forbid-attr = crate の入口に #![forbid(unsafe_code)] / cargo-feature = Cargo.toml の feature 名
+# ident = 完全一致、prefix = 前方一致、path = `::` 連結の経路（トークン列）。allow = 例外のファイル（`dir/**` か完全一致）。
+
+[rules.unsafe-code]
+ident = ["unsafe"]
+allow = [
+  "crates/platform-win32/**",
+  "crates/perf/**",
+  "crates/term/tests/vt23_memory.rs",
+]
+reason = "unsafe は platform-win32 と測定ツール（perf）に限る（テスト専用の計数アロケータを除く）"
+
+[rules.forbid-unsafe]
+kind = "forbid-attr"
+skip = ["platform-win32", "perf"]
+extra = ["xtask/src/main.rs"]
+reason = "unsafe を使わない crate は入口で #![forbid(unsafe_code)] を宣言する"
+
+[rules.registry-write]
+prefix = [
+  "RegSet", "RegCreate", "RegDelete", "RegRename", "RegCopy", "RegLoad", "RegSave",
+  "RegReplace", "RegRestore", "RegUnload", "RegFlush", "SHSetValue", "SHDeleteKey", "SHRegSet",
+]
+allow = ["crates/perf/**"]
+reason = "レジストリへの書き込み禁止（読み取りのみ）"
+
+[rules.process-exec]
+prefix = ["ShellExecute", "CreateProcess"]
+ident = ["WinExec"]
+allow = ["crates/platform-win32/src/pty.rs", "crates/perf/**"]
+reason = "外部プロセスの起動は ConPTY（pty.rs）に限る"
+
+[rules.network]
+path = ["std::net"]
+prefix = ["WSAStartup", "WinHttp", "InternetOpen", "InternetConnect", "URLDownloadToFile"]
+allow = ["crates/perf/**"]
+reason = "ネットワーク通信の禁止"
+
+[rules.net-features]
+kind = "cargo-feature"
+prefix = ["Win32_Networking_"]
+ident = ["Win32_System_Com_Urlmon"]
+reason = "windows crate のネットワーク系 feature の禁止"

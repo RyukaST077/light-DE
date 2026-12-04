@@ -1,0 +1,53 @@
+# 品質ゲート（BAT-003・BAT-004、FNC-039、M-039）。Pull Request と main への取り込みごと。
+# 手元でも同じ `cargo xtask ci` を実行できる。第三者の action は使わない（依存の最小化：R-12）。
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # 判定記録の検査（xtask decisions）で基点との分岐点が要る
+          fetch-depth: 0
+
+      - name: Cache cargo and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/cargo-deny.exe
+            ~/.cargo/bin/cargo-about.exe
+            target
+          key: ci-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: ci-${{ runner.os }}-
+
+      - name: Install cargo-deny and cargo-about
+        shell: pwsh
+        run: |
+          if (-not (Get-Command cargo-deny -ErrorAction SilentlyContinue)) { cargo install --locked cargo-deny }
+          if (-not (Get-Command cargo-about -ErrorAction SilentlyContinue)) { cargo install --locked cargo-about --features cli }
+
+      - name: Quality gate
+        run: cargo xtask ci
+
+      - name: Third party licenses
+        if: always()
+        run: cargo xtask licenses
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: third-party-licenses
+          path: target/package/THIRD_PARTY_LICENSES.txt
+          if-no-files-found: ignore

@@ -296,7 +296,8 @@ pub struct LayoutKey {
 /// | `0xFFFF_FF01` ／ `0xFFFF_FF02` | 検索バーの入力欄（検索・置換） | #7 |
 /// | `0xFFFF_FF03` | ファイル名検索の入力欄（[`QUICK_OPEN_INPUT`]） | #8 |
 /// | `0xFFFF_FF04` | 単位 #9：ツリーの名前入力（[`TREE_NAME_INPUT`]） | #9 |
-/// | `0xFFFF_FFxx`（xx＝05〜FF） | 予約（UI の入力欄など。新しい値はここに足す） | — |
+/// | `0xFFFF_FF05` | ステータスバーのカーソル位置（[`STATUS_CURSOR`]） | 調査項目（PWS の増加） |
+/// | `0xFFFF_FFxx`（xx＝06〜FF） | 予約（UI の入力欄など。新しい値はここに足す） | — |
 ///
 /// タブの番号は上位 24 ビットの `1..=0xFF_FFFE` に折り返す（0xFF_FFFF は予約域なので使わない）ため、
 /// 本文の値が他の用途と重ならない。折り返しで同じ値になっても、同じキーに別のテキストが来たら
@@ -318,6 +319,9 @@ pub mod layout_owner {
     pub const QUICK_OPEN_INPUT: u32 = 0xFFFF_FF03;
     /// ツリーの名前入力（新規作成・名前の変更：単位 #9、contracts/platform-fileops-recycle.md §3）。
     pub const TREE_NAME_INPUT: u32 = 0xFFFF_FF04;
+    /// ステータスバーのカーソル位置「行 N, 列 M」。打鍵ごとに変わるので文字列のキャッシュに入れず、
+    /// 1 つの枠を使い回す（文字列ごとに入れると UI のキャッシュが打鍵ごとに数 KB 増えた）。
+    pub const STATUS_CURSOR: u32 = 0xFFFF_FF05;
     /// UI の入力欄などの予約域の先頭（`0xFFFF_FF00..=0xFFFF_FFFF`）。本文の値はこの域に入らない。
     pub const RESERVED_UI_BASE: u32 = 0xFFFF_FF00;
 
@@ -355,7 +359,8 @@ pub mod layout_owner {
                         FIND_INPUT,
                         REPLACE_INPUT,
                         QUICK_OPEN_INPUT,
-                        TREE_NAME_INPUT
+                        TREE_NAME_INPUT,
+                        STATUS_CURSOR
                     ]
                     .contains(&o)
                 );
@@ -363,7 +368,13 @@ pub mod layout_owner {
             assert_eq!(text_owner(1), 0x101);
             assert_eq!(text_owner(0x00FF_FFFF), 0x101); // 折り返し
             // UI の入力欄は予約域の中で互いに重ならない
-            let ui = [FIND_INPUT, REPLACE_INPUT, QUICK_OPEN_INPUT, TREE_NAME_INPUT];
+            let ui = [
+                FIND_INPUT,
+                REPLACE_INPUT,
+                QUICK_OPEN_INPUT,
+                TREE_NAME_INPUT,
+                STATUS_CURSOR,
+            ];
             for (i, a) in ui.iter().enumerate() {
                 assert!(*a > RESERVED_UI_BASE);
                 assert!(!ui[i + 1..].contains(a));

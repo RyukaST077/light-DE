@@ -17,8 +17,8 @@ use crate::keymap::{self, KeyAction, KeyChord, vk};
 use crate::messages;
 use crate::theme::Theme;
 use ulide_platform::ui::{
-    CursorShape, FontRole, KeyEvent, MouseButton, MouseEvent, MouseKind, PointDip, PopupMenu,
-    RectDip, Renderer, SizeDip, TextShaper, TimerId, Window,
+    CursorShape, FontRole, KeyEvent, LayoutKey, MouseButton, MouseEvent, MouseKind, PointDip,
+    PopupMenu, RectDip, Renderer, ShapedLine, SizeDip, TextShaper, TimerId, Window, layout_owner,
 };
 
 mod menu;
@@ -235,6 +235,10 @@ pub struct Shell {
     menubar: menu::MenuBar,
     /// ステータスバーに出すカーソル位置の文字列（`行 {l}, 列 {c}`。エディタにフォーカスがあるときだけ：FR-013）。
     status_cursor: Option<String>,
+    /// `status_cursor` が変わるたびに 1 増やす（整形済みの行のキーの `revision`）。
+    status_cursor_rev: u64,
+    /// `status_cursor` を整形した行（[`Shell::shape_status`] が描画の前に作る。枠は 1 つで使い回す）。
+    status_cursor_shaped: Option<ShapedLine>,
     /// ステータスバー右側の文書の状態（文字コード・改行コード・未保存・読み取り専用）。
     status_doc: StatusDoc,
     /// ステータスバー左端の通知。
@@ -273,6 +277,8 @@ impl Shell {
             line_h: 0.0,
             menubar: menu::MenuBar::new(),
             status_cursor: None,
+            status_cursor_rev: 0,
+            status_cursor_shaped: None,
             status_doc: StatusDoc::default(),
             notice: None,
             notice_timed: false,
@@ -444,7 +450,37 @@ impl Shell {
             return None;
         }
         self.status_cursor = new;
+        self.status_cursor_rev += 1;
         Some(self.layout.status)
+    }
+
+    /// カーソル位置の文字列を整形しておく（描画の前に呼ぶ。変わっていなければ何もしない）。
+    /// 打鍵ごとに変わる文字列を文字列のキャッシュに入れないよう、[`layout_owner::STATUS_CURSOR`] の枠 1 つを使い回す。
+    pub fn shape_status(&mut self, shaper: &dyn TextShaper) {
+        let Some(text) = self.status_cursor.as_deref() else {
+            self.status_cursor_shaped = None;
+            return;
+        };
+        if self
+            .status_cursor_shaped
+            .as_ref()
+            .is_some_and(|s| s.handle.key.revision == self.status_cursor_rev)
+        {
+            return;
+        }
+        let key = LayoutKey {
+            owner: layout_owner::STATUS_CURSOR,
+            line: 0,
+            revision: self.status_cursor_rev,
+        };
+        self.status_cursor_shaped = Some(shaper.shape_line(key, text, FontRole::Ui));
+    }
+
+    /// `status_cursor` を整形した最新の行（無い・古ければ None）。
+    fn shaped_status(&self) -> Option<&ShapedLine> {
+        self.status_cursor_shaped
+            .as_ref()
+            .filter(|s| s.handle.key.revision == self.status_cursor_rev)
     }
 
     /// ステータスバー右側の文書の状態を設定する。前回と違うときだけ、ステータスバーの矩形を返す
@@ -703,12 +739,27 @@ impl Shell {
             [None; 5]
         };
         // 右寄せ（右余白 8 DIP）・縦中央。UI フォント、chrome_fg。
+        // カーソル位置（先頭の項目）は 1 打鍵ごとに変わるので、文字列のキャッシュに入れない
+        // （入れると打鍵ごとに数 KB ずつ UI のキャッシュが増える：backlog の調査項目）。
+        // `shape_status` で整形した枠 1 つの行を描く。整形されていなければ（試験の描画など）キャッシュしない描画
         let mut right = st.right() - STATUS_PAD;
-        for text in items.into_iter().flatten().filter(|s| !s.is_empty()) {
-            let w = r.measure_text(text, FontRole::Ui).w;
+        for (i, text) in items.into_iter().enumerate() {
+            let Some(text) = text.filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let shaped = if i == 0 { self.shaped_status() } else { None };
+            let w = match shaped {
+                Some(s) => s.width,
+                None if i == 0 => r.measure_transient_text(text, FontRole::Ui).w,
+                None => r.measure_text(text, FontRole::Ui).w,
+            };
             let mut o = self.centered_text_origin(r, text, st, 0.0);
             o.x = (right - w).max(st.x);
-            r.draw_text(text, FontRole::Ui, o, t.chrome_fg);
+            match shaped {
+                Some(s) => r.draw_shaped(s, o, t.chrome_fg, &[]),
+                None if i == 0 => r.draw_transient_text(text, FontRole::Ui, o, t.chrome_fg),
+                None => r.draw_text(text, FontRole::Ui, o, t.chrome_fg),
+            }
             right = o.x - STATUS_GAP;
         }
         if let Some(n) = &self.notice {
@@ -1848,6 +1899,74 @@ mod tests {
         assert!(near(o.x, st.right() - 8.0 - w), "{o:?}");
         assert!(near(o.y, st.y + (st.h - 16.0) / 2.0), "{o:?}");
         assert_eq!(c, LIGHT.chrome_fg);
+    }
+
+    #[test]
+    fn status_cursor_is_drawn_without_caching_but_fixed_items_are_cached() {
+        // カーソル位置は 1 打鍵ごとに変わる。キャッシュに入れると打鍵ごとに UI のキャッシュが増える
+        use ulide_platform::fake::RecordingRenderer;
+        let mut s = shell();
+        s.set_status_cursor(Some((3, 7)));
+        let mut rr = RecordingRenderer::new();
+        s.paint(
+            &mut rr,
+            RectDip {
+                x: 0.0,
+                y: 0.0,
+                w: 1200.0,
+                h: 800.0,
+            },
+        );
+        assert_eq!(rr.transient, ["行 3, 列 7"]);
+    }
+
+    #[test]
+    fn shaped_status_cursor_reuses_one_slot_and_reshapes_only_on_change() {
+        use ulide_platform::fake::{DrawOp, RecordingRenderer};
+        use ulide_platform::ui::MonoShaper;
+        let paint = |s: &mut Shell| {
+            let mut rr = RecordingRenderer::new();
+            s.paint(
+                &mut rr,
+                RectDip {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1200.0,
+                    h: 800.0,
+                },
+            );
+            rr
+        };
+        let mut s = shell();
+        s.set_status_cursor(Some((3, 7)));
+        s.shape_status(&MonoShaper);
+        let first = s.status_cursor_shaped.as_ref().unwrap().handle.key;
+        assert_eq!(first.owner, layout_owner::STATUS_CURSOR);
+        let rr = paint(&mut s);
+        assert!(rr.transient.is_empty(), "整形済みなら文字列として描かない");
+        let st = s.current_layout().status;
+        let drawn = rr.ops.iter().find_map(|o| match o {
+            DrawOp::DrawShaped { text, origin, .. } if text == "行 3, 列 7" => Some(*origin),
+            _ => None,
+        });
+        // MonoShaper は 1 文字 8 DIP。右余白 8 DIP で右寄せ
+        let w = "行 3, 列 7".chars().count() as f32 * 8.0;
+        assert!(near(
+            drawn.expect("整形した行を描く").x,
+            st.right() - 8.0 - w
+        ));
+        // 変わらなければ整形し直さない。変われば同じ枠（owner・line）の新しい revision
+        s.shape_status(&MonoShaper);
+        assert_eq!(s.status_cursor_shaped.as_ref().unwrap().handle.key, first);
+        s.set_status_cursor(Some((3, 8)));
+        assert!(s.shaped_status().is_none(), "古い整形は使わない");
+        s.shape_status(&MonoShaper);
+        let next = s.status_cursor_shaped.as_ref().unwrap().handle.key;
+        assert_eq!((next.owner, next.line), (first.owner, first.line));
+        assert!(next.revision > first.revision);
+        s.set_status_cursor(None);
+        s.shape_status(&MonoShaper);
+        assert!(s.status_cursor_shaped.is_none());
     }
 
     #[test]

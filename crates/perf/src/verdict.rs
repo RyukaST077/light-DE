@@ -181,6 +181,11 @@ pub static METRICS: [MetricDef; 17] = [
     ),
 ];
 
+/// 時間系でも「p95 > median×2 は判定不能」を適用しない（指標, シナリオ）の組（ASM-052 の例外：2026-12-04 PO 判断）。
+/// H1 は 10 MB のファイルを読み込んでいる最中の入力なので、ばらつくのは測る対象そのものの性質による
+/// （median 1.85・p95 8.09 ms、基準目標 100 ms）。failures ≥ 1、median・p95 の欠けは判定不能のまま
+const SPREAD_EXEMPT: [(&str, &str); 1] = [("heavy_input_latency_ms", "H1")];
+
 /// 指標名から定義を引く
 pub fn def(metric: &str) -> Option<&'static MetricDef> {
     METRICS.iter().find(|m| m.metric == metric)
@@ -401,9 +406,10 @@ pub fn judge_metric(raw: &RawMetric, base: Option<&BaselineMetric>) -> Metric {
     };
     // 2. 判定不能
     let judged = pick(df.value_of, raw.median, raw.p95, raw.max, raw.value);
+    let spread_exempt = SPREAD_EXEMPT.contains(&(raw.metric, raw.scenario));
     let unstable = df.time_based
         && match (raw.median, raw.p95) {
-            (Some(med), Some(p95)) => p95 > med * 2.0,
+            (Some(med), Some(p95)) => !spread_exempt && p95 > med * 2.0,
             _ => true,
         };
     let Some(v) = judged else {
@@ -507,6 +513,44 @@ mod tests {
         assert_eq!(
             judge_metric(&time("startup_cold_ms", 40.0, 80.0), None).result,
             Res::Pass
+        );
+    }
+
+    #[test]
+    fn v03_h1_heavy_input_is_exempt_from_spread_rule() {
+        let h = |sc, med, p95, failures| {
+            RawMetric::stat(
+                "heavy_input_latency_ms",
+                sc,
+                Some(med),
+                Some(p95),
+                Some(p95),
+                100,
+                failures,
+            )
+        };
+        // H1：p95 が median の 2 倍を超えても予算内なら合格、予算超えは超過
+        assert_eq!(
+            judge_metric(&h("H1", 1.85, 8.09, 0), None).result,
+            Res::Pass
+        );
+        assert_eq!(
+            judge_metric(&h("H1", 1.85, 100.1, 0), None).result,
+            Res::OverBudget
+        );
+        // H1 でも失敗があれば判定不能のまま
+        assert_eq!(
+            judge_metric(&h("H1", 1.85, 8.09, 1), None).result,
+            Res::Indeterminate
+        );
+        // H1 でも median・p95 が欠ければ判定不能のまま
+        let mut miss = h("H1", 1.85, 8.09, 0);
+        miss.median = None;
+        assert_eq!(judge_metric(&miss, None).result, Res::Indeterminate);
+        // H2 は従来どおり
+        assert_eq!(
+            judge_metric(&h("H2", 0.77, 1.55, 0), None).result,
+            Res::Indeterminate
         );
     }
 

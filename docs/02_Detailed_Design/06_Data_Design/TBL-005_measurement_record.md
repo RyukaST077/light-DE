@@ -109,7 +109,7 @@
 ## 4. 制約・トリガー
 - **追記のみ**：ハーネスは既存行を読み込み、末尾に 1 行追加したファイルをコミットする。コミット前に「既存部分のバイト列が変わっていない」ことを検査し、変わっていればコミットしない（SOD-003、AC-085）。
 - **判定（BRL-018）**：指標ごとに次の順で判定し、最も悪い結果を `verdict.overall` にする（悪い順：indeterminate ＞ over_budget ＞ regression ＞ pass。`recorded` は全体の判定に影響しない）。
-  1. `failures ≥ 1`、または時間系で `p95 > median × 2` → `indeterminate`
+  1. `failures ≥ 1`、または時間系で `p95 > median × 2` → `indeterminate`（例外：H1 の `heavy_input_latency_ms` には p95 の条件を適用しない。2026/12/04 PO）
   2. 判定に使う値 ＞ `budget` → `over_budget`（`env.is_reference=false` の自動測定でも判定は出すが、合否の正式判定は `formal` のみ：ASM-014）
   3. 基準値あり、かつ `(値 − 基準値) / 基準値 > 0.10`（時間系は median と p95 の両方で判定し、どちらかが超えたら）→ `regression`（ASM-051）
   4. それ以外 → `pass`

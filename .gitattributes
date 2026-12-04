@@ -1,0 +1,2 @@
+# 端末の録画（ConPTY の出力そのもの。CRLF を含む）は改行を変換しない
+crates/term/tests/data/*.bin -text

@@ -81,7 +81,7 @@ ulide-perf soak [--minutes 480] [--exe <path>]
 | -- | -- |
 | V01 | 記録のみの指標 → `recorded` |
 | V02 | failures ≥ 1 → `indeterminate` |
-| V03 | 時間系で p95 > median × 2 → `indeterminate`（= 2 倍ちょうどは対象外） |
+| V03 | 時間系で p95 > median × 2 → `indeterminate`（= 2 倍ちょうどは対象外）。H1 の `heavy_input_latency_ms` は対象外（失敗・欠けは判定不能のまま、H2 は対象：2026-12-04 PO） |
 | V04 | 判定値 ＞ budget → `over_budget`（= budget は pass） |
 | V05 | `not_responding_count` が 1 → `over_budget` |
 | V06 | median が基準値から +10% 超 → `regression`（+10% ちょうどは pass） |

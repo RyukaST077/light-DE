@@ -38,7 +38,7 @@ M-037 の測定値から統計値を求め、BRL-018 で指標ごと・全体の
 
 #### 処理フロー（BRL-018、TBL-005 §4 の順）
 1. 記録のみの指標（`budget` が null）→ `recorded`。
-2. `failures ≥ 1`、または時間系で `p95 > median × 2` → `indeterminate`。
+2. `failures ≥ 1`、または時間系で `p95 > median × 2` → `indeterminate`。p95 の条件は（指標, シナリオ）が `SPREAD_EXEMPT`（`heavy_input_latency_ms`, H1）なら適用しない（ASM-052 の例外、2026/12/04 PO）。median・p95 の欠けは判定不能のまま。
 3. 判定に使う値（median／p95／max／value：TBL-005 §2.6）が基準目標を超える → `over_budget`（`not_responding_count` は 0 を超えたら）。
 4. 基準値があり、`(値 − 基準値) / 基準値 > 0.10`（時間系は median と p95 の両方で調べ、どちらかが超えたら）→ `regression`。基準値が 0 の指標は回帰の判定をしない（仮置き M-59: 0 での割り算を避ける。0 が基準の指標（応答なし回数）は手順 3 で判定済み）。
 5. それ以外 → `pass`。

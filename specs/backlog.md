@@ -55,5 +55,20 @@ PO の未決事項（TBD-004〜007、RSK-101、DEP-005 の名称・OSS 公開、
 - [ ] 基準機を自前ランナーとして登録（TBD-007：`perf-runner.toml` は `is_reference = true`、ラベル `self-hosted, windows, perf`）。登録までは main への push ごとに `perf` が待ちのまま残る（24 時間で GitHub が取り消す。`gh run cancel` で取り消してよい）
   - [X] コミット・push と GitHub 上の CI（2026-12-04）：main に取り込み、`ci` 合格（run 47307515578）。初回はランナーの一時フォルダの ACL でテスト 1 件が失敗 → テストを直し、`xtask ci` の test に `--no-fail-fast`
 - [ ] 基準機で正式測定（`run --kind formal`、コールド起動は管理者権限）と 8 時間の長時間試験
+  - 試行（2026-12-04、Phase 0 の基準機 Inspiron 14 5440 を PO の指示で基準機として使用。設定はリポジトリ外の `perf-runner.toml`：`machine_id = "inspiron14-5440"`、`is_reference = true`）：
+    `run --kind formal --no-push`（約 9 分、MR-20261204T110208Z-ff761c9c、手元の `perf-records` だけ）は全体 indeterminate。
+    合格：アイドルの PWS S1 1.63・S2 3.11 MB、アイドルの CPU 0（S1・S2・S2D）、入力 p95 2.76 ms、10 MB を開く 17.7 ms、ターミナル +0.35 MB、H2 p95 1.22 ms、exe 2,440,704 B・配布物 2,457,422 B。
+    起動（ウォーム）中央値 47.7 ms（記録のみ）
+  - コールド起動：run の中では管理者権限がなく測れなかった。PO が管理者の PowerShell で `startup --cold --runs 20` を実行し、
+    中央値 54.9 ms、p95 76.3 ms、max 299.3 ms、失敗 0/20 で PASS（予算 100 ms）
+  - PO 判断（2026-12-04）：
+    - H1：p95 8.09 ms、中央値 1.85 ms、予算 100 ms。p95 が中央値の 2 倍を超えるため、V03 の規則で indeterminate になっていた（単位 #15 でも同じ）。
+      → H1 の `heavy_input_latency_ms` を「p95 ＞ 中央値 × 2」の対象から外した。失敗や値の欠けは判定不能のまま、H2 は対象のまま。
+      ASM-052（01 v1.6）・02・TBL-005・M-038・contracts V03 と `verdict.rs` の `SPREAD_EXEMPT` に反映した
+    - 主モニターが外部の 1920×1080（記録も 1920x1080@60 Hz）。DEP-001 の内蔵画面 1920×1200 とは違うが、この条件で測ってよい
+  - 残り：コールド起動を含めて全体 pass の記録を 1 回で取る（管理者の PowerShell で `run --kind formal` を実行する）
+  - 測定の準備で見つけた問題：VT の録画（`crates/term/tests/data/dir.bin`・`git_diff.bin`）の CR が、コミットのときに改行の変換で消えていた。
+    `core.autocrlf=input` の作業コピーでは vt30 が失敗し、GitHub のランナー（autocrlf=true）では合格していた。
+    `.gitattributes` で `*.bin -text` にし、CRLF に戻した
 - [ ] PO の受入試験と、判定記録（`docs/decisions/DEC-*.md`、release。署名なしを記録：DEP-006）
 - [ ] リリース時に GitHub リポジトリを公開する（DEP-005。操作は PO）

@@ -1,0 +1,4 @@
+name = "feature-implementer"
+description = "Implements an assigned task or parallel batch from /feature-implement."
+model_reasoning_effort = "medium"
+developer_instructions = "Implement the assigned tasks, verify their acceptance criteria, and report changed files and test results."

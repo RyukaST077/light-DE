@@ -11,3 +11,6 @@
 # Cargo のビルド成果物（製品ワークスペース）
 /target/
 /crates/*/target/
+
+# 単位の比較用の前のビルド（ulide-perf の A/B 測定）
+/baseline/

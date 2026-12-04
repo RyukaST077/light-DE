@@ -19,6 +19,7 @@ mod pty;
 mod pw_tests;
 mod recycle;
 mod render;
+mod settings_dialog;
 mod text;
 mod theme;
 mod window;

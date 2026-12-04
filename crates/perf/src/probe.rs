@@ -174,6 +174,69 @@ pub struct Full {
     pub errlog: Option<ErrlogProbe>,
     /// 単位 #12：ターミナルの状態（`terminal`）。古い IDE・`"terminal":null` の応答では None
     pub terminal: Option<TermInfo>,
+    /// 単位 #14：設定の状態（`settings`）。古い IDE・`"settings":null` の応答では None
+    pub settings: Option<SettingsProbe>,
+}
+
+/// 単位 #14：`settings`（specs/014-settings-theme-font/contracts/platform-settings.md §5）。
+/// 値の文字列（フォント名・シェル・除外対象）は含まず、ハッシュ（FNV-1a 64）と長さだけ
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SettingsProbe {
+    /// 0＝OS に従う、1＝ライト、2＝ダーク
+    pub theme: u64,
+    pub dark: bool,
+    pub editor_font_hash: u64,
+    pub editor_size: u64,
+    pub terminal_font_hash: u64,
+    pub terminal_size: u64,
+    /// 0＝LF、1＝CRLF
+    pub eol: u64,
+    pub shell_hash: u64,
+    pub exclude_len: u64,
+    pub unsaved: bool,
+    pub applies: u64,
+    pub saves: u64,
+    pub save_failures: u64,
+    pub dialog_open: bool,
+    /// `W-001`・`W-002`・空
+    pub notice: String,
+    pub editor_line_h: f64,
+    pub editor_digit_w: f64,
+    pub terminal_cell_w: f64,
+    pub terminal_cell_h: f64,
+    pub font_sets: u64,
+    pub full_invalidations: u64,
+    /// 起動時の `settings::load` の時間（µs。古い IDE では 0）
+    pub load_us: u64,
+}
+
+impl SettingsProbe {
+    pub fn brief(&self) -> String {
+        format!(
+            "theme {} dark {} editor {}pt h={:016x} line_h {:.2} digit_w {:.2}, terminal {}pt h={:016x} cell {:.2}x{:.2}, eol {}, shell h={:016x}, exclude_len {}, unsaved {}, applies {} saves {} save_failures {}, dialog_open {}, notice {:?}, font_sets {} full_inval {}",
+            self.theme,
+            self.dark,
+            self.editor_size,
+            self.editor_font_hash,
+            self.editor_line_h,
+            self.editor_digit_w,
+            self.terminal_size,
+            self.terminal_font_hash,
+            self.terminal_cell_w,
+            self.terminal_cell_h,
+            self.eol,
+            self.shell_hash,
+            self.exclude_len,
+            self.unsaved,
+            self.applies,
+            self.saves,
+            self.save_failures,
+            self.dialog_open,
+            self.notice,
+            self.font_sets,
+            self.full_invalidations
+        )
+    }
 }
 
 /// 単位 #12：`terminal`（specs/013-integrated-terminal/contracts/platform-pty.md §4）。内容・パスは含まない
@@ -655,7 +718,7 @@ pub fn parse_full(json: &str) -> Option<Full> {
         doc: parse_doc(json),
         dialog: json_string(json, "dialog"),
         dialog_kind: json_string(json, "dialog_kind"),
-        notice: json_string(json, "notice"),
+        notice: json_string(&without_object(json, "settings"), "notice"),
         load_done_qpc: json_u64(json, "load_done_qpc").map(|v| v as i64),
         tabs: parse_tabs(json),
         active: json_u64(json, "active"),
@@ -674,6 +737,7 @@ pub fn parse_full(json: &str) -> Option<Full> {
         recovery: parse_recovery(json),
         errlog: parse_errlog(json),
         terminal: parse_terminal(json),
+        settings: parse_settings(json),
         dialog_folder: json_bool(json, "dialog_folder"),
         dialog_unsaved: json_u64(json, "dialog_unsaved"),
         dialog_reason: json_string(json, "dialog_reason"),
@@ -1214,6 +1278,46 @@ fn parse_errlog(json: &str) -> Option<ErrlogProbe> {
         record_us_p95: json_u64(b, "record_us_p95").unwrap_or(0),
         write_ms_max: json_f64(b, "write_ms_max").unwrap_or(0.0),
         write_ms_last: json_f64(b, "write_ms_last").unwrap_or(0.0),
+    })
+}
+
+/// `"key":{…}` のオブジェクトを取り除いた JSON（`settings` の中の `notice` が最上位の `notice` と取り違えられないように）
+fn without_object(json: &str, key: &str) -> String {
+    match object_body(json, key) {
+        Some(body) => {
+            let at = body.as_ptr() as usize - json.as_ptr() as usize;
+            format!("{}null{}", &json[..at], &json[at + body.len()..])
+        }
+        None => json.to_string(),
+    }
+}
+
+/// `"settings":{…}`（無い・null・欠けたキーは None）
+fn parse_settings(json: &str) -> Option<SettingsProbe> {
+    let b = object_body(json, "settings")?;
+    Some(SettingsProbe {
+        theme: json_u64(b, "theme")?,
+        dark: json_bool(b, "dark")?,
+        editor_font_hash: json_u64(b, "editor_font_hash")?,
+        editor_size: json_u64(b, "editor_size")?,
+        terminal_font_hash: json_u64(b, "terminal_font_hash")?,
+        terminal_size: json_u64(b, "terminal_size")?,
+        eol: json_u64(b, "eol")?,
+        shell_hash: json_u64(b, "shell_hash")?,
+        exclude_len: json_u64(b, "exclude_len")?,
+        unsaved: json_bool(b, "unsaved")?,
+        applies: json_u64(b, "applies")?,
+        saves: json_u64(b, "saves")?,
+        save_failures: json_u64(b, "save_failures")?,
+        dialog_open: json_bool(b, "dialog_open")?,
+        notice: json_string(b, "notice")?,
+        editor_line_h: json_f64(b, "editor_line_h")?,
+        editor_digit_w: json_f64(b, "editor_digit_w")?,
+        terminal_cell_w: json_f64(b, "terminal_cell_w")?,
+        terminal_cell_h: json_f64(b, "terminal_cell_h")?,
+        font_sets: json_u64(b, "font_sets")?,
+        full_invalidations: json_u64(b, "full_invalidations")?,
+        load_us: json_u64(b, "load_us").unwrap_or(0),
     })
 }
 
@@ -2124,5 +2228,29 @@ mod tests {
         };
         assert_eq!(t.filled_rows(), 2);
         assert!(t.brief().contains("rows_filled 2"));
+    }
+
+    #[test]
+    fn parses_settings_and_absent_is_none() {
+        let body = concat!(
+            "{\"theme\":2,\"dark\":true,\"editor_font_hash\":18446744073709551615,\"editor_size\":11,",
+            "\"terminal_font_hash\":5,\"terminal_size\":16,\"eol\":1,\"shell_hash\":7,\"exclude_len\":9,",
+            "\"unsaved\":false,\"applies\":2,\"saves\":3,\"save_failures\":1,\"dialog_open\":true,",
+            "\"notice\":\"W-002\",\"editor_line_h\":17.5,\"editor_digit_w\":8.25,\"terminal_cell_w\":9.5,",
+            "\"terminal_cell_h\":19.0,\"font_sets\":4,\"full_invalidations\":6}"
+        );
+        let base = &RECOVERY_JSON[..RECOVERY_JSON.find(",\"recovery\"").unwrap()];
+        let f = parse_full(&format!("{base},\"settings\":{body}}}")).expect("parse");
+        let s = f.settings.expect("settings");
+        assert_eq!((s.theme, s.dark, s.editor_font_hash), (2, true, u64::MAX));
+        assert_eq!((s.terminal_size, s.eol, s.exclude_len), (16, 1, 9));
+        assert!(s.dialog_open && !s.unsaved);
+        assert_eq!(s.notice, "W-002");
+        assert_eq!((s.editor_line_h, s.terminal_cell_w), (17.5, 9.5));
+        assert_eq!((s.font_sets, s.full_invalidations), (4, 6));
+        let old = parse_full(&format!("{base}}}")).expect("parse");
+        assert!(old.settings.is_none());
+        let nul = parse_full(&format!("{base},\"settings\":null}}")).expect("parse");
+        assert!(nul.settings.is_none());
     }
 }

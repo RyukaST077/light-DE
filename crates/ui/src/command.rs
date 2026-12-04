@@ -233,6 +233,7 @@ impl Command {
                 | Command::ViewFocusPrev
                 | Command::ViewResizePanel(_)
                 | Command::AppExit
+                | Command::AppSettings
                 | Command::EditUndo
                 | Command::EditRedo
                 | Command::EditSelectAll
@@ -342,6 +343,7 @@ mod tests {
                 Command::TabSaveAsId(0),
                 Command::TabCopyPath(0),
                 Command::AppExit,
+                Command::AppSettings,
                 Command::EditUndo,
                 Command::EditRedo,
                 Command::EditCut,
@@ -568,6 +570,12 @@ mod tests {
         assert!(Command::TerminalClose.is_enabled(&exited));
         assert!(Command::TerminalCopy.is_enabled(&exited));
         assert!(!Command::TerminalPaste.is_enabled(&exited), "Exited");
+    }
+
+    #[test]
+    fn ui05_app_settings_is_always_available() {
+        assert!(Command::AppSettings.is_available());
+        assert!(Command::AppSettings.is_enabled(&CommandContext::for_this_unit()));
     }
 
     #[test]

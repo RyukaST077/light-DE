@@ -74,6 +74,7 @@
 1. テーマ・フォント：`shell.set_theme`、`shell.set_fonts`（全体を無効化して 1 回描画）。
 2. 除外対象：`workspace.set_excludes` → 展開済みフォルダの再列挙、名前一覧の破棄。
 3. シェル・改行：`AppState.settings` を置き換えるだけ（次回のターミナル起動・新規ファイルから有効）。
+- 単位 #13 の注記（specs/014-settings-theme-font、R-08）：設定の反映の手順は `app::settings_flow`（`crates/app/src/settings_flow.rs`）に置き、コントローラーはそれを呼ぶだけにする。
 
 ## 5. 内部構造 (Struct/Member)
 ```rust

@@ -340,6 +340,7 @@ fn main() {
             scroll: 0.0,
         }),
         dark,
+        &ulide_platform::ui::FontConfig::default(),
     )
     .expect("create");
     w.show_and_first_paint();

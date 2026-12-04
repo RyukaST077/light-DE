@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use ulide_core::close_flow::{Answer, Step, TabCloseFlow};
 use ulide_core::errlog::{ErrLog, Level, Record};
 use ulide_core::fileio::{SaveDecision, SaveTarget, plan_save};
+use ulide_core::settings::{LoadResult, Notice as SettingsNotice, Settings};
 use ulide_core::tabs::{TabId, Tabs};
 use ulide_core::{CoreError, EditCmd, EditOutcome, EditRejected, EditorState, Eol};
 use ulide_platform::ErrorKind;
@@ -28,10 +29,10 @@ use ulide_platform::clock::{Clock, UtcClock};
 use ulide_platform::fs::{FsOps, Paths, Recycle};
 use ulide_platform::pty::Pty;
 use ulide_platform::ui::{
-    CursorShape, DialogRequest, DialogResult, DocProbe, EditorProbe, FindProbe, ImeEvent, ImeProbe,
-    KeyEvent, MenuOutcome, MouseButton, MouseEvent, MouseKind, PerfMark, PointDip, PopupProbe,
-    QuickOpenProbe, RectDip, Renderer, SizeDip, SyntaxProbe, TabProbeItem, TabsProbe, TimerId,
-    TreeProbe, Window, WindowHandler,
+    CursorShape, DialogRequest, DialogResult, Display, DocProbe, EditorProbe, FindProbe, ImeEvent,
+    ImeProbe, KeyEvent, MenuOutcome, MouseButton, MouseEvent, MouseKind, PerfMark, PointDip,
+    PopupProbe, QuickOpenProbe, RectDip, Renderer, SettingsForm, SettingsProbe, SettingsReply,
+    SizeDip, SyntaxProbe, TabProbeItem, TabsProbe, TimerId, TreeProbe, Window, WindowHandler,
 };
 use ulide_ui::editor_view::{ImeAction, TIMER_SYNTAX, notify_highlighter};
 use ulide_ui::messages::{self, BTN_DISCARD_CLOSE, BTN_SAVE_CLOSE, ConfirmId, FileOp};
@@ -47,6 +48,7 @@ use crate::file_flow::{
 };
 use crate::find_flow::{self, FindJob, FindMemory};
 use crate::recovery_flow::{Out, RECOVERY_TAG, RecoveryFlow, TIMER_SNAPSHOT};
+use crate::settings_flow;
 use crate::terminal_flow::{self, NowFn, TerminalState};
 use crate::tree_ops::{self, TreeOpState, TreeOpsAux};
 use crate::workers::{EntryKind, Job, Notify, RecoveryNote, Workers};
@@ -81,7 +83,36 @@ pub(crate) struct TreeDialogDetails {
 }
 
 /// 起動から終了まで 1 つだけ持つ状態。
+/// 設定まわりの計数（probe 用。単位 #14）。
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SettingsStats {
+    pub applies: u32,
+    pub saves: u32,
+    pub save_failures: u32,
+    pub dialog_open: bool,
+    pub load_us: u32,
+    pub font_sets: u32,
+    pub full_invalidations: u32,
+}
+
+/// `with_display` が無いとき（テスト）の Display：OS のテーマは読めない（→ライト）。
+struct NoDisplay;
+impl Display for NoDisplay {
+    fn apps_use_light_theme(&self) -> Option<bool> {
+        None
+    }
+}
+
 pub struct AppState {
+    /// 現在の設定（起動時に読み込む。ファイルが無ければ既定値）。
+    pub(crate) settings: Settings,
+    /// 設定の変更を保存できていないか。
+    pub(crate) settings_unsaved: bool,
+    /// 起動時の読み込みの通知（設定ダイアログ／通知で後から出す）。
+    pub(crate) settings_notice: SettingsNotice,
+    pub(crate) settings_stats: SettingsStats,
+    /// フォントの有無・テーマの問い合わせ先。
+    pub(crate) display: Arc<dyn Display>,
     pub(crate) external: crate::external_flow::ExternalFlow,
     perf_hashes: std::cell::RefCell<std::collections::HashMap<TabId, (u64, u64)>>,
     pub(crate) watch: crate::watch_flow::WatchFlow,
@@ -226,6 +257,11 @@ impl AppState {
         recycle: Arc<dyn Recycle>,
     ) -> Self {
         Self {
+            settings: Settings::default(),
+            settings_unsaved: false,
+            settings_notice: SettingsNotice::None,
+            settings_stats: SettingsStats::default(),
+            display: Arc::new(NoDisplay),
             external: crate::external_flow::ExternalFlow::default(),
             perf_hashes: Default::default(),
             watch: crate::watch_flow::WatchFlow::default(),
@@ -299,6 +335,24 @@ impl AppHandler {
     #[allow(dead_code)]
     pub fn with_errlog(mut self, errlog: Arc<ErrLog>) -> Self {
         self.state.errlog = errlog;
+        self
+    }
+
+    /// 起動時に読んだ設定を取り込む。起動時の無題タブの新規改行コードも設定に合わせる。
+    pub fn with_settings(mut self, loaded: LoadResult, load_us: u32) -> Self {
+        if loaded.settings.new_file_eol != Eol::Lf {
+            // この時点のタブは起動直後の無題 1 つだけなので、作り直すのが最も単純
+            self.state.tabs = Tabs::with_startup(loaded.settings.new_file_eol);
+        }
+        self.state.settings = loaded.settings;
+        self.state.settings_notice = loaded.notice;
+        self.state.settings_stats.load_us = load_us;
+        self
+    }
+
+    /// フォントの有無・テーマの問い合わせ先を渡す（製品は `Win32Display`）。
+    pub fn with_display(mut self, display: Arc<dyn Display>) -> Self {
+        self.state.display = display;
         self
     }
 
@@ -705,6 +759,7 @@ impl AppHandler {
         let active = self.state.tabs.active_id();
         match cmd {
             Command::AppExit => self.close(win),
+            Command::AppSettings => settings_flow::open_dialog(self, win),
             Command::FileNew => self.flow_in(FlowIn::CmdNew, win),
             Command::FileOpen => self.flow_in(FlowIn::CmdOpen, win),
             Command::ConflictKeep | Command::ConflictReload => {
@@ -1017,7 +1072,7 @@ impl AppHandler {
                 Job::Load {
                     req,
                     path,
-                    new_file_eol: Eol::Lf,
+                    new_file_eol: self.state.settings.new_file_eol,
                 },
             ),
             Effect::SubmitSave {
@@ -1058,7 +1113,9 @@ impl AppHandler {
             Effect::StatTarget { req, path } => self.submit(win, Job::Stat { req, path }),
             Effect::OpenNewTab => {
                 self.save_active_view();
-                self.state.tabs.new_untitled(Eol::Lf);
+                self.state
+                    .tabs
+                    .new_untitled(self.state.settings.new_file_eol);
                 self.after_active_changed(win);
             }
             Effect::OpenLoadedTab(loaded, path) => {
@@ -1413,6 +1470,7 @@ impl WindowHandler for AppHandler {
         self.update_status();
         win.invalidate(None);
         self.sync_ime(win);
+        settings_flow::show_startup_notice(self, win); // 最初の 1 回だけ（通知は取り出して空にする）
     }
 
     fn key_down(&mut self, win: &dyn Window, e: KeyEvent) -> bool {
@@ -1780,6 +1838,22 @@ impl WindowHandler for AppHandler {
         self.sync_ime(win);
     }
 
+    fn settings_apply(&mut self, win: &dyn Window, form: SettingsForm) -> SettingsReply {
+        let r = settings_flow::apply(self, win, form);
+        self.sync_ime(win);
+        r
+    }
+
+    fn settings_reset(&mut self, win: &dyn Window) -> SettingsReply {
+        let r = settings_flow::reset(self, win);
+        self.sync_ime(win);
+        r
+    }
+
+    fn probe_settings(&self) -> Option<SettingsProbe> {
+        Some(settings_flow::probe(self))
+    }
+
     fn probe(&self, line: usize) -> Option<EditorProbe> {
         let tab = self.state.tabs.active()?;
         let ed = &tab.editor;
@@ -2003,6 +2077,12 @@ impl WindowHandler for AppHandler {
     fn dialog_done(&mut self, win: &dyn Window, tag: u32, result: DialogResult) {
         if let Some(i) = self.state.dialogs.iter().position(|p| p.tag == tag) {
             self.state.dialogs.remove(i);
+        }
+        // 設定画面（単位 #14：tag 18）
+        if tag == messages::SETTINGS_TAG {
+            settings_flow::dialog_done(self);
+            self.sync_ime(win);
+            return;
         }
         // ターミナル（単位 #12：tag 16・17）
         if terminal_flow::on_dialog_done(&mut self.state, win, tag, &result) {
@@ -3150,7 +3230,8 @@ mod tests {
     #[test]
     fn unavailable_command_does_nothing() {
         let (mut h, w) = setup();
-        h.dispatch(Command::AppSettings, &w);
+        // ターミナルが無いときの `TerminalCopy` は何もしない（利用可能でも対象が無い）
+        h.dispatch(Command::TerminalCopy, &w);
         assert!(w.invalidations.borrow().is_empty());
         assert_eq!(w.close_requests.get(), 0);
     }
@@ -3840,6 +3921,33 @@ mod tests {
             final_path: PathBuf::from("C:/t/x.txt"),
         };
         h.state.tabs.open_loaded(PathBuf::from("C:/t/x.txt"), l);
+    }
+
+    #[test]
+    fn sf13_new_file_eol_setting_applies_to_new_tabs_and_loads_only() {
+        let (mut h, w, fs) = setup_fs();
+        fs.put("C:/t/plain.txt", "abc");
+        let first = h.state().tabs.active().unwrap().id;
+        let old = h.state.settings.clone();
+        let mut new = old.clone();
+        new.new_file_eol = Eol::CrLf;
+        crate::settings_flow::apply_changes(&mut h, &w, &old, new);
+        // 既存タブは変わらない
+        assert_eq!(
+            h.state().tabs.get(first).unwrap().editor.buffer.new_eol(),
+            Eol::Lf
+        );
+        h.dispatch(Command::FileNew, &w);
+        assert_eq!(
+            h.state().tabs.active().unwrap().editor.buffer.new_eol(),
+            Eol::CrLf
+        );
+        // 改行の無いファイルを開くと設定の改行（Job::Load に配られる）
+        open_file(&mut h, &w, "C:/t/plain.txt");
+        assert_eq!(
+            h.state().tabs.active().unwrap().editor.buffer.new_eol(),
+            Eol::CrLf
+        );
     }
 
     #[test]

@@ -290,6 +290,9 @@ pub(crate) fn probe_json_full(
         j.push_str(&errlog_json_field(e));
     }
     j.push_str(&terminal_json_field(unit8.terminal));
+    if let Some(s) = unit8.settings {
+        j.push_str(&settings_json_field(s));
+    }
     let watch_mark = unit8
         .watch
         .map_or_else(String::new, |_| format!(",\"fsapply\":{}", unit8.marks[4]));
@@ -400,8 +403,39 @@ pub(crate) struct Unit8Probe<'a> {
     pub errlog: Option<ErrlogProbe>,
     /// 単位 #12：ターミナルの要約（`None` なら `"terminal":null`）
     pub terminal: Option<&'a TerminalProbe>,
+    /// 単位 #14：設定の要約（`Some` のときだけ出す。文字列はハッシュのみ）
+    pub settings: Option<&'a ulide_platform::ui::SettingsProbe>,
     /// `[TreeListed, IndexDone, Candidates, TreeOp]` の順
     pub marks: [i64; MARK_KINDS],
+}
+
+/// 単位 #14：設定の要約（契約 platform-settings.md §5。値の文字列は出さずハッシュだけ）。
+fn settings_json_field(s: &ulide_platform::ui::SettingsProbe) -> String {
+    format!(
+        ",\"settings\":{{\"theme\":{},\"dark\":{},\"editor_font_hash\":{},\"editor_size\":{},\"terminal_font_hash\":{},\"terminal_size\":{},\"eol\":{},\"shell_hash\":{},\"exclude_len\":{},\"unsaved\":{},\"applies\":{},\"saves\":{},\"save_failures\":{},\"dialog_open\":{},\"notice\":{},\"editor_line_h\":{:.3},\"editor_digit_w\":{:.3},\"terminal_cell_w\":{:.3},\"terminal_cell_h\":{:.3},\"font_sets\":{},\"full_invalidations\":{},\"load_us\":{}}}",
+        s.theme,
+        s.dark,
+        s.editor_font_hash,
+        s.editor_size,
+        s.terminal_font_hash,
+        s.terminal_size,
+        s.eol,
+        s.shell_hash,
+        s.exclude_len,
+        s.unsaved,
+        s.applies,
+        s.saves,
+        s.save_failures,
+        s.dialog_open,
+        json_str(&s.notice),
+        s.editor_line_h,
+        s.editor_digit_w,
+        s.terminal_cell_w,
+        s.terminal_cell_h,
+        s.font_sets,
+        s.full_invalidations,
+        s.load_us,
+    )
 }
 
 /// 単位 #12：ターミナルの要約（契約 platform-pty.md §4。キーは `TerminalProbe` のフィールド名、

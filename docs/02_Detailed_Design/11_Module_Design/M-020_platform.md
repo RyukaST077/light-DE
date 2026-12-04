@@ -5,6 +5,7 @@
 ## 1. 概要
 OS の機能を抽象化したトレイト（インターフェース）と、共通のエラー型・偽実装を持つ crate。`core`・`term`・`ui` はこの crate のトレイトだけを使い、`platform-win32`（M-021〜M-028）が実装を提供する（ADR-001）。単体テストでは偽実装に差し替えて OS の失敗を再現する（00_Module_Common §1.7）。`unsafe` は書かない（`#![forbid(unsafe_code)]`）。
 - 単位 #12 の注記（specs/013-integrated-terminal、A-021、A-022）：`pty` モジュールを足す（`PtySpec`・`SpawnInfo`・`PtyEnd`／`EndReason`・`PtySink`・`PtyControl`・`Pty: Send + Sync`。§の `PtyParts { reader, writer, control }` の代わり）。`TextShaper::shape_grid_line`（セルの格子にそろえた整形）、`layout_owner::TERMINAL = 0x04`（`terminal_owner(n)`）、`Paths::home_dir`（既定 `None`、Win32 は `%USERPROFILE%`）、測定用の `WindowHandler::probe_terminal`・`perf_term` と `TerminalProbe`（行は FNV-1a のハッシュだけ：FR-040）を足す。
+- 単位 #13 の注記（specs/014-settings-theme-font、A-012、R-08）：`FontRole::Terminal` を足す（ターミナルは自前のフォントの枠を持つ）。`Window::set_fonts(&FontConfig)`、`Display::font_exists`・`font_families` を実装する。文字列のキャッシュは既存の予算の中で Ui 1 MB／Editor 384 KB／Terminal 128 KB に分ける。フォントの代替は Cascadia Mono → Consolas。
 
 ## 2. パッケージ/配置
 - **Package**：`ulide-platform`
@@ -173,3 +174,4 @@ pub enum PickResult { Selected(PathBuf), Cancelled }
 | 1.5 | 2026-11-30 | 単位 #6（specs/006-syntax-highlight）の実装に合わせて注記：`Window::input_pending()`（既定 false。win32 は `GetQueueStatus(QS_INPUT)` の上位 16 ビット）、`ColorRun` の意味（表示用テキストの UTF-8 範囲・昇順・重ならない）、`EditorProbe.syntax: SyntaxProbe { rust, pending }`、偽実装の `FakeWindow.input_pending`・`DrawOp::DrawShaped.runs`、タイマー番号 3＝続きの構文解析 | — |
 | 1.6 | 2026-12-03 | 単位 #11（specs/011-recovery-errlog）の実装に合わせて注記（`FsOps::write_atomic_parts` A-021・`write_atomic_stream` deviations.md #25、`LockClaim::Missing` A-027、`Clock`（`now_unix_ms`・`local_parts`）、`WindowHandler` の `session_ending`・`perf_fault`・`probe_recovery`・`probe_errlog`、タイマー番号 4＝退避） | — |
 | 1.7 | 2026-12-03 | 単位 #12：`pty` モジュール・`shape_grid_line`・`layout_owner::TERMINAL`・`home_dir`・`TerminalProbe`（A-021・A-022） | — |
+| 1.8 | 2026-12-03 | 単位 #13（specs/014-settings-theme-font）の実装に合わせて注記（`FontRole::Terminal`・`set_fonts`・`Display::font_exists`／`font_families`・キャッシュの分割） | — |

@@ -3,11 +3,12 @@
 use std::path::Path;
 
 use ulide_core::CoreError;
+use ulide_core::settings::Field;
 use ulide_core::workspace::delete::DeletePlan;
 use ulide_core::workspace::escape_display;
 use ulide_core::workspace::name::NameReason;
 use ulide_platform::ErrorKind;
-use ulide_platform::ui::{TaskIcon, TaskSpec};
+use ulide_platform::ui::{SettingsTexts, TaskIcon, TaskSpec};
 
 /// 製品名（タイトルバー・ダイアログのタイトル）。
 pub const PRODUCT_NAME: &str = "Ultra Lightweight IDE";
@@ -740,6 +741,118 @@ pub fn c009_task(names: &[String]) -> TaskSpec {
     }
 }
 
+/// W-001：設定ファイルを読み込めなかった（SCR-001 の通知）。
+pub const NOTICE_W001: &str = "W-001";
+pub const W001_TEXT: &str = "設定ファイルを読み込めないため、既定の設定で起動しました。";
+/// W-002：設定ファイルの一部の項目が正しくない。
+pub const NOTICE_W002: &str = "W-002";
+/// 項目名は最大 5 件、超過は「ほか {n} 件」。
+pub fn w002(keys: &[String]) -> String {
+    let shown: Vec<&str> = keys.iter().take(5).map(String::as_str).collect();
+    let mut s = format!(
+        "設定ファイルの次の項目が正しくないため、既定値を使っています：{}",
+        shown.join("、")
+    );
+    if keys.len() > 5 {
+        s.push_str(&format!(" ほか {} 件", keys.len() - 5));
+    }
+    s
+}
+
+/// 設定ダイアログ（SCR-004）の TaskDialog 用タグ。
+pub const SETTINGS_TAG: u32 = 18;
+
+/// E-401 のダイアログ（SCR-004 §4.1：項目名と許容範囲。OK だけ）。
+pub fn e401_task(field: Field) -> TaskSpec {
+    let (name, range) = match field {
+        Field::EditorSize => (
+            "エディタの文字サイズ".to_string(),
+            "6〜72 の整数を入力してください。",
+        ),
+        Field::TerminalSize => (
+            "ターミナルの文字サイズ".to_string(),
+            "6〜72 の整数を入力してください。",
+        ),
+        Field::Shell => (
+            "シェル".to_string(),
+            "1〜260 文字で入力してください。制御文字と \" は使えません。",
+        ),
+        Field::ExcludeCount => (
+            "表示・検索の除外対象".to_string(),
+            "100 行以内で入力してください。",
+        ),
+        Field::ExcludeLine(n) => (
+            format!("表示・検索の除外対象（{n} 行目）"),
+            "1 行 260 文字以内で入力してください。先頭・末尾の /、..、\\ は使えません。",
+        ),
+        Field::EditorFont => ("エディタのフォント".to_string(), "一覧から選んでください。"),
+        Field::TerminalFont => (
+            "ターミナルのフォント".to_string(),
+            "一覧から選んでください。",
+        ),
+    };
+    TaskSpec {
+        icon: TaskIcon::Error,
+        title: PRODUCT_NAME.to_string(),
+        main: format!("「{name}」の値が正しくありません。"),
+        content: range.to_string(),
+        expanded: Some("コード: E-401".to_string()),
+        buttons: vec![(BTN_OK, "OK".to_string())],
+        default: BTN_OK,
+        on_cancel: Some(BTN_OK),
+    }
+}
+
+/// E-402 のダイアログ（設定を保存できなかった。OK だけ）。
+pub fn e402_task(kind: ErrorKind, code: u32) -> TaskSpec {
+    TaskSpec {
+        icon: TaskIcon::Error,
+        title: PRODUCT_NAME.to_string(),
+        main: "設定を保存できませんでした。".to_string(),
+        content: format!(
+            "{}／変更は IDE を終了するまで有効です。",
+            cause_text(kind, code)
+        ),
+        expanded: Some(format!(
+            "コード: E-402 ／ 種別: {} ／ OS エラー: 0x{code:08X}",
+            kind.name()
+        )),
+        buttons: vec![(BTN_OK, "OK".to_string())],
+        default: BTN_OK,
+        on_cancel: Some(BTN_OK),
+    }
+}
+
+/// 設定ダイアログの文言（SCR-004 §2）。
+pub fn settings_texts() -> SettingsTexts {
+    let s = |t: &str| t.to_string();
+    SettingsTexts {
+        title: s("設定"),
+        group_view: s("表示"),
+        group_editor: s("エディタ"),
+        group_terminal: s("ターミナル"),
+        group_workspace: s("ワークスペース"),
+        label_theme: s("テーマ(&H):"),
+        label_editor_font: s("フォント(&F):"),
+        label_editor_size: s("文字サイズ(&S):"),
+        label_eol: s("新規ファイルの改行(&L):"),
+        label_terminal_font: s("フォント(&O):"),
+        label_terminal_size: s("文字サイズ(&Z):"),
+        label_shell: s("シェル(&E):"),
+        label_exclude: s("表示・検索の除外対象(&X)（1 行に 1 つ。.git は常に除外）:"),
+        units: s("ポイント（6〜72）"),
+        browse: s("参照(&B)…"),
+        reset: s("既定に戻す(&D)"),
+        ok: s("OK"),
+        cancel: s("キャンセル"),
+        apply: s("適用(&A)"),
+        browse_title: s("シェルを選択"),
+        theme_items: [s("Windows の設定に従う"), s("ライト"), s("ダーク")],
+        eol_items: [s("LF"), s("CRLF")],
+        exe_filter: (s("実行ファイル (*.exe)"), s("*.exe")),
+    }
+}
+
 /// ターミナルの右クリックメニュー（SCR-001 §4.5）：(ID, ラベル, アクセスキー)。
 pub const TERM_MENU_COPY: (u32, &str, char) = (1, "コピー(C)", 'C');
 pub const TERM_MENU_PASTE: (u32, &str, char) = (2, "貼り付け(P)", 'P');
@@ -1364,6 +1477,122 @@ mod tests {
             [NOTICE_W101, NOTICE_W102, NOTICE_W103, NOTICE_W104],
             ["W-101", "W-102", "W-103", "W-104"]
         );
+    }
+
+    #[test]
+    fn ui01_w002_caps_at_five_keys() {
+        let k = |n: usize| -> Vec<String> {
+            ["a", "b", "c", "d", "e", "f", "g"][..n]
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        };
+        let head = "設定ファイルの次の項目が正しくないため、既定値を使っています：";
+        assert_eq!(w002(&k(4)), format!("{head}a、b、c、d"));
+        assert_eq!(w002(&k(5)), format!("{head}a、b、c、d、e"));
+        assert_eq!(w002(&k(6)), format!("{head}a、b、c、d、e ほか 1 件"));
+        assert_eq!(w002(&k(7)), format!("{head}a、b、c、d、e ほか 2 件"));
+        assert_eq!((NOTICE_W001, NOTICE_W002), ("W-001", "W-002"));
+    }
+
+    #[test]
+    fn ui02_e401_texts_for_every_field() {
+        let r = "6〜72 の整数を入力してください。";
+        let cases = [
+            (Field::EditorSize, "エディタの文字サイズ", r.to_string()),
+            (Field::TerminalSize, "ターミナルの文字サイズ", r.to_string()),
+            (
+                Field::Shell,
+                "シェル",
+                "1〜260 文字で入力してください。制御文字と \" は使えません。".to_string(),
+            ),
+            (
+                Field::ExcludeCount,
+                "表示・検索の除外対象",
+                "100 行以内で入力してください。".to_string(),
+            ),
+            (
+                Field::ExcludeLine(3),
+                "表示・検索の除外対象（3 行目）",
+                "1 行 260 文字以内で入力してください。先頭・末尾の /、..、\\ は使えません。"
+                    .to_string(),
+            ),
+            (
+                Field::EditorFont,
+                "エディタのフォント",
+                "一覧から選んでください。".to_string(),
+            ),
+            (
+                Field::TerminalFont,
+                "ターミナルのフォント",
+                "一覧から選んでください。".to_string(),
+            ),
+        ];
+        for (f, name, content) in cases {
+            let t = e401_task(f);
+            assert_eq!(t.main, format!("「{name}」の値が正しくありません。"));
+            assert_eq!(t.content, content);
+            assert_eq!(t.buttons.len(), 1);
+            assert!(matches!(t.icon, TaskIcon::Error));
+        }
+    }
+
+    #[test]
+    fn ui03_e402_has_cause_and_suffix() {
+        let t = e402_task(ErrorKind::PermissionDenied, 5);
+        assert_eq!(t.main, "設定を保存できませんでした。");
+        assert_eq!(
+            t.content,
+            "アクセスが拒否されました。／変更は IDE を終了するまで有効です。"
+        );
+        assert_eq!(t.buttons.len(), 1);
+    }
+
+    #[test]
+    fn ui04_settings_access_keys_are_unique() {
+        let t = settings_texts();
+        let labels = [
+            &t.label_theme,
+            &t.label_editor_font,
+            &t.label_editor_size,
+            &t.label_eol,
+            &t.label_terminal_font,
+            &t.label_terminal_size,
+            &t.label_shell,
+            &t.label_exclude,
+            &t.browse,
+            &t.reset,
+            &t.apply,
+        ];
+        let mut keys = Vec::new();
+        for l in labels {
+            let i = l.find('&').expect("アクセスキーがある");
+            keys.push(l[i + 1..].chars().next().unwrap().to_ascii_uppercase());
+        }
+        let mut u = keys.clone();
+        u.sort_unstable();
+        u.dedup();
+        assert_eq!(u.len(), keys.len(), "{keys:?}");
+        for l in [
+            &t.title,
+            &t.group_view,
+            &t.group_editor,
+            &t.group_terminal,
+            &t.group_workspace,
+            &t.units,
+            &t.ok,
+            &t.cancel,
+            &t.browse_title,
+        ] {
+            assert!(!l.is_empty());
+        }
+        assert!(
+            t.theme_items
+                .iter()
+                .chain(t.eol_items.iter())
+                .all(|x| !x.is_empty())
+        );
+        assert_eq!(SETTINGS_TAG, 18);
     }
 
     #[test]

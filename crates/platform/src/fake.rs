@@ -6,9 +6,9 @@ use crate::fs::{
 };
 use crate::pty::{EndReason, Pty, PtyControl, PtyEnd, PtySink, PtySpec, SpawnInfo};
 use crate::ui::{
-    Clipboard, Color, ColorRun, CursorShape, DialogRequest, FontMetrics, FontRole, ImeControl,
-    LayoutHandle, LayoutKey, MenuStyle, PerfMark, PointDip, PopupMenu, RectDip, Renderer,
-    ShapedLine, SizeDip, TextShaper, TimerId, UiWaker, Window,
+    Clipboard, Color, ColorRun, CursorShape, DialogRequest, Display, FontConfig, FontFamily,
+    FontMetrics, FontRole, ImeControl, LayoutHandle, LayoutKey, MenuStyle, PerfMark, PointDip,
+    PopupMenu, RectDip, Renderer, ShapedLine, SizeDip, TextShaper, TimerId, UiWaker, Window,
 };
 use crate::watch::{FsWatch, WatchEvent, WatchFilter, WatchId, WatchSink};
 use crate::{ErrorKind, PlatformError};
@@ -160,6 +160,8 @@ pub struct FakeWindow {
     pub input_pending: Cell<bool>,
     /// `mark_perf` の呼び出しの記録（単位 #8）。
     pub marks: RefCell<Vec<PerfMark>>,
+    /// `set_fonts` の呼び出しの記録（feature 014）。
+    pub fonts_set: RefCell<Vec<FontConfig>>,
 }
 
 impl FakeWindow {
@@ -192,6 +194,7 @@ impl FakeWindow {
             ime: FakeIme::default(),
             input_pending: Cell::new(false),
             marks: RefCell::new(Vec::new()),
+            fonts_set: RefCell::new(Vec::new()),
         }
     }
 }
@@ -203,6 +206,10 @@ impl Default for FakeWindow {
 }
 
 impl Window for FakeWindow {
+    fn set_fonts(&self, f: &FontConfig) {
+        self.fonts_set.borrow_mut().push(f.clone());
+        FONT_CONFIG.with(|c| *c.borrow_mut() = f.clone());
+    }
     fn invalidate(&self, rect: Option<RectDip>) {
         self.invalidations.borrow_mut().push(rect);
     }
@@ -1468,11 +1475,63 @@ pub struct GridCall {
 }
 
 thread_local! {
+    /// `FakeShaper` の現在のフォント設定（`FakeWindow::set_fonts` が更新。既定は 11 pt）。
+    static FONT_CONFIG: RefCell<FontConfig> = RefCell::new(FontConfig::default());
     /// `FakeShaper` は値のない型（`Copy`）なので、記録はスレッドごとに持つ（試験は 1 スレッドで動く）。
     static GRID_CALLS: RefCell<Vec<GridCall>> = const { RefCell::new(Vec::new()) };
 }
 
+/// テスト用の偽の `Display`（ライト設定とフォント一覧）。
+#[derive(Clone, Debug)]
+pub struct FakeDisplay {
+    pub light: Option<bool>,
+    pub fonts: Vec<FontFamily>,
+}
+
+impl Default for FakeDisplay {
+    fn default() -> Self {
+        let f = |name: &str, mono: bool| FontFamily {
+            name: name.to_owned(),
+            mono,
+        };
+        Self {
+            light: Some(true),
+            fonts: vec![
+                f("Cascadia Mono", true),
+                f("Consolas", true),
+                f("Segoe UI", false),
+            ],
+        }
+    }
+}
+
+impl Display for FakeDisplay {
+    fn apps_use_light_theme(&self) -> Option<bool> {
+        self.light
+    }
+    fn font_exists(&self, name: &str) -> bool {
+        self.fonts.iter().any(|f| f.name == name)
+    }
+    fn font_families(&self) -> Vec<FontFamily> {
+        self.fonts.clone()
+    }
+}
+
+/// 寸法の基準の文字サイズ（pt）。この大きさで line_h 20・digit_w 8。
+const BASE_PT: f32 = 11.0;
+
 impl FakeShaper {
+    /// 役割ごとの寸法の倍率（Ui は 1。Editor・Terminal は size_pt / 11）。
+    fn scale(font: FontRole) -> f32 {
+        FONT_CONFIG.with(|c| {
+            let c = c.borrow();
+            match font {
+                FontRole::Ui => 1.0,
+                FontRole::Editor => f32::from(c.editor.size_pt) / BASE_PT,
+                FontRole::Terminal => f32::from(c.terminal.size_pt) / BASE_PT,
+            }
+        })
+    }
     /// このスレッドで記録された `shape_grid_line` の呼び出し（古い順）。
     pub fn grid_calls() -> Vec<GridCall> {
         GRID_CALLS.with(|c| c.borrow().clone())
@@ -1510,23 +1569,25 @@ impl FakeShaper {
 }
 
 impl TextShaper for FakeShaper {
-    fn font_metrics(&self, _font: FontRole) -> FontMetrics {
+    fn font_metrics(&self, font: FontRole) -> FontMetrics {
+        let k = Self::scale(font);
         FontMetrics {
-            line_h: 20.0,
-            ascent: 15.0,
-            digit_w: 8.0,
-            space_w: 8.0,
+            line_h: 20.0 * k,
+            ascent: 15.0 * k,
+            digit_w: 8.0 * k,
+            space_w: 8.0 * k,
         }
     }
     fn shape_line(&self, key: LayoutKey, text: &str, font: FontRole) -> ShapedLine {
+        let k = Self::scale(font);
         let g = Self::graphemes(text);
         let mut stops = Vec::with_capacity(g.len());
         let mut x = 0.0f32;
         for (pos, first) in g {
             stops.push((pos as u32, x));
             match first {
-                Some('\t') => x = ((x / 32.0).floor() + 1.0) * 32.0,
-                Some(c) => x += Self::width(c),
+                Some('\t') => x = ((x / (32.0 * k)).floor() + 1.0) * 32.0 * k,
+                Some(c) => x += Self::width(c) * k,
                 None => {}
             }
         }
@@ -1568,7 +1629,7 @@ impl TextShaper for FakeShaper {
         };
         SizeDip {
             w: self.shape_line(key, text, font).width,
-            h: 20.0,
+            h: 20.0 * Self::scale(font),
         }
     }
 }
@@ -1859,6 +1920,63 @@ impl Renderer for RecordingRenderer {
 
 #[cfg(test)]
 mod tests {
+    // PF01: FakeDisplay の font_exists・font_families
+    #[test]
+    fn pf01_fake_display_fonts() {
+        let d = FakeDisplay::default();
+        assert!(d.font_exists("Consolas"));
+        assert!(!d.font_exists("NoSuchFont"));
+        let fams = d.font_families();
+        assert_eq!(fams.len(), 3);
+        assert!(fams.iter().any(|f| f.name == "Consolas" && f.mono));
+        assert!(fams.iter().any(|f| f.name == "Segoe UI" && !f.mono));
+        assert_eq!(d.apps_use_light_theme(), Some(true));
+    }
+
+    // PF02: set_fonts の記録と Terminal の寸法が size_pt に比例
+    #[test]
+    fn pf02_set_fonts_recorded_and_scaled() {
+        use crate::ui::FontSpec;
+        let win = FakeWindow::default();
+        let base = win.shaper().font_metrics(FontRole::Terminal);
+        assert_eq!(base.digit_w, 8.0);
+        assert_eq!(base.line_h, 20.0);
+        let cfg = FontConfig {
+            terminal: FontSpec {
+                family: "Consolas".to_owned(),
+                size_pt: 22,
+            },
+            ..FontConfig::default()
+        };
+        win.set_fonts(&cfg);
+        assert_eq!(
+            win.fonts_set.borrow().as_slice(),
+            std::slice::from_ref(&cfg)
+        );
+        let t = win.shaper().font_metrics(FontRole::Terminal);
+        assert_eq!(t.digit_w, 16.0);
+        assert_eq!(t.line_h, 40.0);
+        // Editor（11 pt のまま）と Ui は変わらない
+        assert_eq!(win.shaper().font_metrics(FontRole::Editor).digit_w, 8.0);
+        assert_eq!(win.shaper().font_metrics(FontRole::Ui).digit_w, 8.0);
+        assert_eq!(win.shaper().measure("ab", FontRole::Terminal).w, 32.0);
+    }
+
+    // PF03: DialogRequest::Settings の tag()
+    #[test]
+    fn pf03_settings_dialog_tag() {
+        use crate::ui::{SettingsForm, SettingsTexts};
+        let req = DialogRequest::Settings {
+            form: SettingsForm::default(),
+            texts: SettingsTexts::default(),
+            tag: 77,
+        };
+        assert_eq!(req.tag(), 77);
+        let win = FakeWindow::default();
+        win.request_dialog(req.clone());
+        assert_eq!(win.dialogs.borrow().as_slice(), &[req]);
+    }
+
     #[test]
     fn fw01_fake_watch_tracks_calls_and_live_ids() {
         let mut watch = super::FakeWatch::new(std::sync::Arc::new(|_| {}));

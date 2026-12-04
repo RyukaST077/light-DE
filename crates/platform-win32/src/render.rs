@@ -154,6 +154,11 @@ impl GdiRenderer {
         })
     }
 
+    /// 背景色を替える（`set_dark_titlebar` から。無効化は呼び出し側）。
+    pub(crate) fn set_bg(&mut self, bg: Color) {
+        self.bg = bg.0;
+    }
+
     /// 描画に使う dpi を、`Win32Window` が保持する値に合わせる（単一の出どころ）。
     fn sync_dpi(&mut self, dpi: u32) {
         self.dpi = if dpi == 0 { 96 } else { dpi };

@@ -62,6 +62,143 @@ pub struct Color(pub u32);
 pub enum FontRole {
     Ui,
     Editor,
+    /// 統合ターミナル（設定画面で Editor と別に選べる：feature 014）。
+    Terminal,
+}
+
+/// 1 つの役割のフォント指定（ファミリー名と pt）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontSpec {
+    pub family: String,
+    pub size_pt: u8,
+}
+
+/// Editor・Terminal のフォント設定。既定は両方 Cascadia Mono 11 pt。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontConfig {
+    pub editor: FontSpec,
+    pub terminal: FontSpec,
+}
+
+impl Default for FontConfig {
+    fn default() -> Self {
+        let spec = FontSpec {
+            family: "Cascadia Mono".to_owned(),
+            size_pt: 11,
+        };
+        Self {
+            editor: spec.clone(),
+            terminal: spec,
+        }
+    }
+}
+
+/// 設定画面の一覧に出すフォントファミリー（`mono`＝等幅）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontFamily {
+    pub name: String,
+    pub mono: bool,
+}
+
+/// 設定画面の入力値（文字列のまま。検証は `settings_apply` 側）。
+/// `theme`＝0 System／1 Light／2 Dark、`eol`＝0 LF／1 CRLF。
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct SettingsForm {
+    pub theme: u8,
+    pub editor_font: String,
+    pub editor_size: String,
+    pub eol: u8,
+    pub terminal_font: String,
+    pub terminal_size: String,
+    pub shell: String,
+    pub exclude: String,
+}
+
+/// 設定画面のコントロールの種類（エラーの場所の指定に使う）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsControl {
+    Theme,
+    EditorFont,
+    EditorSize,
+    Eol,
+    TerminalFont,
+    TerminalSize,
+    Shell,
+    Exclude,
+}
+
+/// ［適用］［OK］［既定に戻す］への返事。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SettingsReply {
+    Applied,
+    Invalid {
+        control: SettingsControl,
+        line: Option<u32>,
+        msg: TaskSpec,
+    },
+    SaveFailed {
+        msg: TaskSpec,
+    },
+    Reset {
+        form: SettingsForm,
+        save_failed: Option<TaskSpec>,
+    },
+}
+
+/// 設定画面の文言一式（platform-win32 は ui の文言に依存しない）。
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct SettingsTexts {
+    pub title: String,
+    pub group_view: String,
+    pub group_editor: String,
+    pub group_terminal: String,
+    pub group_workspace: String,
+    pub label_theme: String,
+    pub label_editor_font: String,
+    pub label_editor_size: String,
+    pub label_eol: String,
+    pub label_terminal_font: String,
+    pub label_terminal_size: String,
+    pub label_shell: String,
+    pub label_exclude: String,
+    pub units: String,
+    pub browse: String,
+    pub reset: String,
+    pub ok: String,
+    pub cancel: String,
+    pub apply: String,
+    pub browse_title: String,
+    pub theme_items: [String; 3],
+    pub eol_items: [String; 2],
+    /// ［参照］のファイル種類（表示名, パターン）。
+    pub exe_filter: (String, String),
+}
+
+/// 設定の状態の観測値（測定モードの probe 用。文字列はハッシュのみ）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SettingsProbe {
+    pub theme: u8,
+    pub dark: bool,
+    pub editor_font_hash: u64,
+    pub editor_size: u8,
+    pub terminal_font_hash: u64,
+    pub terminal_size: u8,
+    pub eol: u8,
+    pub shell_hash: u64,
+    pub exclude_len: u32,
+    pub unsaved: bool,
+    pub applies: u32,
+    pub saves: u32,
+    pub save_failures: u32,
+    pub dialog_open: bool,
+    pub notice: String,
+    pub editor_line_h: f32,
+    pub editor_digit_w: f32,
+    pub terminal_cell_w: f32,
+    pub terminal_cell_h: f32,
+    pub font_sets: u32,
+    pub full_invalidations: u32,
+    pub load_us: u32,
 }
 
 /// キー入力。`composing`＝IME 変換中。
@@ -398,16 +535,31 @@ pub enum PickResult {
 }
 
 /// 後回しで実行するダイアログ（R-07）。`tag` は呼び出し側が結果の照合に使う。
+// Settings は設定画面を開くときだけ作る（まれ）ので、大きさの差は許す。
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DialogRequest {
-    Task { spec: TaskSpec, tag: u32 },
-    Pick { spec: PickSpec, tag: u32 },
+    Task {
+        spec: TaskSpec,
+        tag: u32,
+    },
+    Pick {
+        spec: PickSpec,
+        tag: u32,
+    },
+    Settings {
+        form: SettingsForm,
+        texts: SettingsTexts,
+        tag: u32,
+    },
 }
 
 impl DialogRequest {
     pub fn tag(&self) -> u32 {
         match self {
-            DialogRequest::Task { tag, .. } | DialogRequest::Pick { tag, .. } => *tag,
+            DialogRequest::Task { tag, .. }
+            | DialogRequest::Pick { tag, .. }
+            | DialogRequest::Settings { tag, .. } => *tag,
         }
     }
 }
@@ -669,6 +821,8 @@ pub enum MenuOutcome {
 
 /// ウィンドウ操作（ハンドラーの各呼び出しに `&dyn Window` で渡される）。
 pub trait Window {
+    /// Editor・Terminal のフォントを替える（無効化は呼び出し側）。
+    fn set_fonts(&self, _f: &FontConfig) {}
     /// None＝全体。すぐには描かない。
     fn invalidate(&self, rect: Option<RectDip>);
     fn client_size(&self) -> SizeDip;
@@ -799,10 +953,30 @@ pub trait Renderer {
 pub trait Display {
     /// アプリのライトテーマ設定。読めなければ None（→ライト）。
     fn apps_use_light_theme(&self) -> Option<bool>;
+    /// 名前のフォントがあるか。確かめられないときは true。
+    fn font_exists(&self, _name: &str) -> bool {
+        true
+    }
+    /// 全ファミリー（等幅が先、名前順）。
+    fn font_families(&self) -> Vec<FontFamily> {
+        Vec::new()
+    }
 }
 
 /// ウィンドウのイベントを受ける側（ui／app が実装）。
 pub trait WindowHandler {
+    /// 設定画面の［適用］［OK］。
+    fn settings_apply(&mut self, _win: &dyn Window, _form: SettingsForm) -> SettingsReply {
+        SettingsReply::Applied
+    }
+    /// 設定画面の［既定に戻す］。
+    fn settings_reset(&mut self, _win: &dyn Window) -> SettingsReply {
+        SettingsReply::Applied
+    }
+    /// 設定の観測値（測定モードのみ）。
+    fn probe_settings(&self) -> Option<SettingsProbe> {
+        None
+    }
     fn paint(&mut self, win: &dyn Window, r: &mut dyn Renderer, dirty: RectDip);
     fn resized(&mut self, win: &dyn Window, size: SizeDip);
     /// true＝処理済み（DefWindowProc に渡さない）。

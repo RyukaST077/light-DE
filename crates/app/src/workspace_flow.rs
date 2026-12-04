@@ -179,7 +179,7 @@ pub(crate) fn on_picked(h: &mut AppHandler, win: &dyn Window, path: PathBuf) {
         node: ROOT,
         path,
         rel_dir: String::new(),
-        rules: Arc::new(ExcludeRules::default()), // 設定からの読み込みは単位 #13（A-001）
+        rules: Arc::new(build_rules(&h.state)),
     };
     submit_scan(h, win, job);
 }
@@ -218,12 +218,50 @@ fn cancel_all(h: &mut AppHandler) {
     }
 }
 
+/// 設定の除外対象と測定用の除外から規則を作る（`.git` は常に除外）。
+fn build_rules(st: &crate::controller::AppState) -> ExcludeRules {
+    let mut items = st.settings.exclude.clone();
+    items.extend(st.ws.perf_excludes.iter().cloned());
+    ExcludeRules::from_list(&items)
+}
+
+/// 設定の除外対象が変わった：開いているワークスペースの規則を置き換え、名前一覧を捨て、読み込み済みの
+/// フォルダを親から順に読み込み直す（FR-014、SF15）。ワークスペースが無ければ何もしない。
+pub(crate) fn set_excludes(h: &mut AppHandler, win: &dyn Window) {
+    if h.state.ws.workspace.is_none() {
+        return;
+    }
+    let rules = Arc::new(build_rules(&h.state));
+    if let Some(w) = h.state.ws.workspace.as_mut() {
+        w.rules = rules;
+    }
+    discard_index(h, win);
+    let Some(w) = h.state.ws.workspace.as_ref() else {
+        return;
+    };
+    // 幅優先（親が先）。読み込み済みで展開されているものだけ辿る
+    let mut order = vec![ROOT];
+    let mut i = 0;
+    while i < order.len() {
+        let n = order[i];
+        i += 1;
+        order.extend(
+            w.tree.children(n).iter().copied().filter(|&c| {
+                w.tree.kind(c) == NodeKind::Dir && w.tree.state(c) == DirState::Loaded
+            }),
+        );
+    }
+    for n in order {
+        reload_dir(h, win, n);
+    }
+}
+
 /// 最初の `Ok` の塊：ワークスペースを置き換える（ツリーを作り直し、名前一覧を捨てる：FR-002・FR-004）。
 /// ツリーを表示してフォーカスを移し、ルートを選択する（A-011）。タブは触らない（FR-002）。
 fn replace_workspace(h: &mut AppHandler, win: &dyn Window, req: u64, rev: u64, path: PathBuf) {
     cancel_all(h);
     close_quick_open(h, win, false);
-    let rules = Arc::new(ExcludeRules::from_list(&h.state.ws.perf_excludes));
+    let rules = Arc::new(build_rules(&h.state));
     let mut w = Workspace::new(path, rules, rev);
     w.pending.insert(req, ROOT);
     let st = &mut h.state;

@@ -62,6 +62,7 @@ SCR-004 の設定ダイアログをモーダルで表示する。検証・反映
    - `Ok(Applied)`：［OK］なら `EndDialog(IDOK)`、［適用］なら［適用］を無効に戻す。
 7. ［既定に戻す］：`handler.reset()` の戻り値（既定値）を各コントロールへ入れる（反映・保存は `handler` が行う：S-39）。
 8. ［キャンセル］・Esc・×：`EndDialog(IDCANCEL)`。
+- 単位 #13 の注記（specs/014-settings-theme-font、R-04、R-11）：設定ダイアログと呼び出し側のやり取りは `SettingsHandler` トレイトではなく、`DialogRequest::Settings` ＋ `WindowHandler::settings_apply`／`settings_reset`（戻り値 `SettingsReply`）で行い、既存の後回しのダイアログの仕組みに乗せる。ダイアログの tag は 18、コントロール ID は 1001〜1013、テンプレートはメモリ上の `DLGTEMPLATEEX`（`crates/platform-win32/src/settings_dialog.rs`）。
 
 ## 5. 内部構造 (Struct/Member)
 ```rust

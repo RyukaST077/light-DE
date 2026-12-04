@@ -4,7 +4,7 @@
 //! （[`TermSnapshot`]）だけを作ってすぐ放す。(2) ロックの外で [`TerminalView::paint`] が写しだけを見て描く
 //! （TV20：ロックの保持は行の写しの間だけ。FR-022）。
 //!
-//! 1 行 1 レイアウト（`FontRole::Editor`、`layout_owner::terminal_owner(0)`、`line` は表示の行の位置）。
+//! 1 行 1 レイアウト（`FontRole::Terminal`、`layout_owner::terminal_owner(0)`、`line` は表示の行の位置）。
 //! カーソルの点滅のタイマーは張らない（A-004）。マウス・キーは後のタスク（T0xx）。
 
 use std::ops::Range;
@@ -174,7 +174,7 @@ impl TerminalView {
         (self.cols, self.rows)
     }
 
-    /// 測定値を取得していなければ取得する（`FontRole::Editor`：A-003）。
+    /// 測定値を取得していなければ取得する（`FontRole::Terminal`：単位 #13 でターミナル専用のフォントに分けた）。
     pub fn ensure_metrics(&mut self, shaper: &dyn TextShaper) {
         if !self.measured {
             self.measure(shaper);
@@ -194,7 +194,7 @@ impl TerminalView {
     }
 
     fn measure(&mut self, shaper: &dyn TextShaper) {
-        let m = shaper.font_metrics(FontRole::Editor);
+        let m = shaper.font_metrics(FontRole::Terminal);
         // 半角の送り幅＝セル幅（等幅フォント）。0 以下は仮の値のまま
         if m.space_w > 0.0 {
             self.cell_w = m.space_w;
@@ -575,7 +575,8 @@ impl TerminalView {
                 line: u64::from(row),
                 revision: 0,
             };
-            let sh = shaper.shape_grid_line(key, &rv.text, FontRole::Editor, cw, &rv.cells, &bold);
+            let sh =
+                shaper.shape_grid_line(key, &rv.text, FontRole::Terminal, cw, &rv.cells, &bold);
             r.draw_shaped(&sh, PointDip { x: x0, y }, theme.fg, &runs);
         }
         for &(a, z, c) in &unders {
@@ -604,7 +605,7 @@ impl TerminalView {
                 line: rv.id,
                 revision: c.text.len() as u64,
             };
-            let sh = shaper.shape_line(key, &c.text, FontRole::Editor);
+            let sh = shaper.shape_line(key, &c.text, FontRole::Terminal);
             r.fill_rect(
                 RectDip {
                     x: ox,

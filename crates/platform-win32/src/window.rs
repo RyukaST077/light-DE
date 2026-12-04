@@ -44,6 +44,7 @@ use crate::input;
 use crate::menu;
 use crate::perf;
 use crate::render::{GdiRenderer, internal, scale_of};
+use crate::settings_dialog;
 use crate::text::{Shaper, TextEngine};
 
 /// 初期ウィンドウの大きさの上限（DIP）と、作業領域に対する割合。
@@ -302,6 +303,11 @@ impl Window for Inner {
 
     fn set_dark_titlebar(&self, dark: bool) {
         crate::theme::set_dark_titlebar(self.hwnd(), dark);
+        if let Ok(mut r) = self.renderer.try_borrow_mut()
+            && let Some(r) = r.as_mut()
+        {
+            r.set_bg(Color(if dark { BG_DARK } else { BG_LIGHT }));
+        }
     }
 
     fn popup_menu(&self, m: PopupMenu, style: MenuStyle) {
@@ -314,6 +320,13 @@ impl Window for Inner {
 
     fn shaper(&self) -> &dyn TextShaper {
         &self.shaper
+    }
+
+    fn set_fonts(&self, f: &FontConfig) {
+        // 再描画の指示は呼び出し側の仕事
+        if let Ok(mut e) = self.shaper.0.try_borrow_mut() {
+            e.set_fonts(f);
+        }
     }
 
     fn set_timer(&self, id: TimerId, ms: u32) {
@@ -494,7 +507,18 @@ fn run_deferred(inner: &Inner) {
             let tag = req.tag();
             // 表示中は WM_PAINT・WM_APP_NOTIFY・probe が（借用なしで）配送される
             inner.dialog_active.set(true);
-            let result = guard(|| dialogs::run(inner.hwnd(), &req));
+            let result = guard(|| match &req {
+                // 設定画面：ダイアログ手続きから（借用を外した）ハンドラーを呼ぶ
+                DialogRequest::Settings { form, texts, .. } => {
+                    settings_dialog::run(inner.hwnd(), form, texts, &|c| {
+                        with_handler(inner, |h, w| match c {
+                            settings_dialog::Call::Apply(f) => h.settings_apply(w, f),
+                            settings_dialog::Call::Reset => h.settings_reset(w),
+                        })
+                    })
+                }
+                _ => dialogs::run(inner.hwnd(), &req),
+            });
             inner.dialog_active.set(false);
             with_handler(inner, |h, w| h.dialog_done(w, tag, result));
             continue;
@@ -1055,7 +1079,12 @@ fn on_probe(inner: &Inner, hwnd: HWND, wp: WPARAM, lp: LPARAM) -> bool {
                         h.probe_popup(),
                         h.probe_watch(),
                         h.probe_conflict_bar(),
-                        (h.probe_recovery(), h.probe_errlog(), h.probe_terminal()),
+                        (
+                            h.probe_recovery(),
+                            h.probe_errlog(),
+                            h.probe_terminal(),
+                            h.probe_settings(),
+                        ),
                     )
                 })
         })
@@ -1070,7 +1099,7 @@ fn on_probe(inner: &Inner, hwnd: HWND, wp: WPARAM, lp: LPARAM) -> bool {
         popup,
         watch,
         conflict_bar,
-        (recovery, errlog, terminal),
+        (recovery, errlog, terminal, settings),
     )) = probe
     else {
         return false;
@@ -1098,6 +1127,7 @@ fn on_probe(inner: &Inner, hwnd: HWND, wp: WPARAM, lp: LPARAM) -> bool {
             recovery,
             errlog,
             terminal: terminal.as_ref(),
+            settings: settings.as_ref(),
             marks: inner.perf_marks.values(),
         },
     );
@@ -1117,9 +1147,12 @@ impl Win32Window {
     pub fn create(
         handler: Box<dyn WindowHandler>,
         dark: bool,
+        fonts: &FontConfig,
     ) -> Result<Win32Window, PlatformError> {
         // DPI はウィンドウを作ってから確定する（作成直後に `set_dpi` する）
-        let text = Rc::new(RefCell::new(TextEngine::new(96).map_err(internal)?));
+        let text = Rc::new(RefCell::new(
+            TextEngine::with_fonts(96, fonts).map_err(internal)?,
+        ));
         let inner = Rc::new(Inner {
             hwnd: Cell::new(HWND::default()),
             handler: RefCell::new(handler),

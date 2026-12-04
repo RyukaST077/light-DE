@@ -94,14 +94,9 @@ impl Default for ExcludeRules {
     }
 }
 
-/// 設定の 1 要素が文法に合うか（空・先頭/末尾の `/`・空の階層・`..`・`\`・制御文字は不可）。
+/// 設定の 1 要素が文法に合うか（規則は `settings::valid_exclude_item` に 1 か所だけ置く）。
 fn valid_item(s: &str) -> bool {
-    !s.is_empty()
-        && !s.starts_with('/')
-        && !s.ends_with('/')
-        && !s.contains('\\')
-        && !s.chars().any(char::is_control)
-        && s.split('/').all(|c| !c.is_empty() && c != "..")
+    crate::settings::valid_exclude_item(s)
 }
 
 impl ExcludeRules {

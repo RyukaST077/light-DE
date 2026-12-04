@@ -770,3 +770,66 @@ fn tv19_dpi_change_remeasures_and_resizes_only_on_a_new_grid() {
     app.h.resized(&app.w, SizeDip { w: 700.0, h: 600.0 });
     assert_eq!(app.pty.resizes().len(), before + 1);
 }
+
+#[test]
+fn sf09_terminal_font_change_resizes_the_pty_only_while_the_panel_is_shown() {
+    use ulide_platform::ui::SettingsForm;
+    let form = |h: &AppHandler, size: &str| {
+        let mut f: SettingsForm = crate::settings_flow::current_form(h);
+        f.terminal_size = size.to_string();
+        f
+    };
+    let mut app = App::new();
+    app.open_running();
+    let before = app.pty.resizes().len();
+    let f = form(&app.h, "22");
+    app.h.settings_apply(&app.w, f);
+    let after = app.pty.resizes();
+    assert_eq!(
+        after.len(),
+        before + 1,
+        "shown: resize once with the new grid"
+    );
+    let t = app.h.state.terminal.as_ref().unwrap();
+    assert_eq!(*after.last().unwrap(), t.view.size());
+    // 隠している間は resize しない。表示したとき合わせる（A-012）
+    app.toggle();
+    let hidden_before = app.pty.resizes().len();
+    let f = form(&app.h, "8");
+    app.h.settings_apply(&app.w, f);
+    assert_eq!(app.pty.resizes().len(), hidden_before, "hidden: no resize");
+    app.toggle();
+    assert_eq!(
+        app.pty.resizes().len(),
+        hidden_before + 1,
+        "shown again: resize"
+    );
+    let t = app.h.state.terminal.as_ref().unwrap();
+    assert_eq!(*app.pty.resizes().last().unwrap(), t.view.size());
+}
+
+#[test]
+fn sf14_shell_setting_applies_to_the_next_open_only() {
+    let mut app = App::new();
+    app.open_running();
+    let old = app.h.state.settings.clone();
+    let mut new = old.clone();
+    new.shell = r"C:\Windows\System32\powershell.exe".to_owned();
+    crate::settings_flow::apply_changes(&mut app.h, &app.w, &old, new);
+    // 実行中のシェルは変わらない
+    assert_eq!(app.pty.starts(), 1);
+    assert_eq!(app.pty.last_spec().unwrap().shell, "cmd.exe");
+    assert_eq!(app.state(), Some(State::Running));
+    // 終了後に開き直すと新しい値
+    app.pty.end(EndReason::Exited, Some(0));
+    app.h.notified(&app.w);
+    app.h.dispatch(Command::TerminalOpen, &app.w);
+    assert_eq!(app.pty.starts(), 2);
+    assert_eq!(
+        app.pty.last_spec().unwrap().shell,
+        r"C:\Windows\System32\powershell.exe"
+    );
+    app.pty.spawn_ok(43, "powershell.exe");
+    app.h.notified(&app.w);
+    assert_eq!(app.state(), Some(State::Running));
+}

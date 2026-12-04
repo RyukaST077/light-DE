@@ -60,6 +60,10 @@ pub(crate) fn run(owner: HWND, req: &DialogRequest) -> DialogResult {
             Ok(PickResult::Cancelled) => DialogResult::Cancelled,
             Err(e) => DialogResult::Failed(e),
         },
+        // 設定画面はハンドラーを呼ぶので `window.rs` の `run_deferred` が `settings_dialog::run` へ振り分ける。
+        DialogRequest::Settings { .. } => {
+            DialogResult::Failed(PlatformError::new(ErrorKind::Internal, 0, None))
+        }
     }
 }
 

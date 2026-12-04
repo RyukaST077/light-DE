@@ -792,3 +792,28 @@ fn paint_with_a_workspace_and_quick_open_does_not_panic_and_probes() {
         "入力欄で IME を使う"
     );
 }
+
+// ---- 設定：除外対象の変更（SF15、T020） ---------------------------------------------------------
+
+#[test]
+fn sf15_changing_exclude_replaces_rules_discards_index_and_reloads_loaded_folders() {
+    let (mut h, w, fs) = setup();
+    fs.put(r"C:\w\target\out.bin", "");
+    open_ws(&mut h, &w, r"C:\w");
+    expand_wait(&mut h, &w, r"C:\w\src");
+    ctrl_p(&mut h, &w);
+    wait(&mut h, &w, |h| index_state(h) == Some(IndexState::Complete));
+    assert!(names(&h).iter().any(|n| n == "target"));
+    let before = h.state.ws.listings;
+    let old = h.state.settings.clone();
+    let mut new = old.clone();
+    new.exclude = vec!["target".to_owned()];
+    crate::settings_flow::apply_changes(&mut h, &w, &old, new);
+    assert!(ws(&h).rules.is_excluded("", "target"));
+    assert!(ws(&h).rules.is_excluded("", ".git"));
+    assert!(ws(&h).index.is_none(), "名前一覧は捨てる");
+    assert_eq!(h.state.ws.listings, before + 2, "ルートと src を読み直す");
+    wait(&mut h, &w, |h| ws(h).pending.is_empty());
+    assert!(!names(&h).iter().any(|n| n == "target"));
+    assert!(names(&h).iter().any(|n| n == "main.rs"), "src は開いたまま");
+}

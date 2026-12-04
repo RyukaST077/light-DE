@@ -168,6 +168,7 @@ fn main() {
             base: 0.0,
         }),
         true,
+        &ulide_platform::ui::FontConfig::default(),
     )
     .expect("window");
     win.show_and_first_paint();

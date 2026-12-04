@@ -14,6 +14,7 @@ pub mod external_change;
 pub mod fileio;
 pub mod recovery;
 pub mod search;
+pub mod settings;
 pub mod syntax;
 pub mod tabs;
 pub mod undo;

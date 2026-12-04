@@ -107,6 +107,7 @@ DirectWrite と GDI による描画を実装する（`Renderer`、フォント�
 
 ### 4.4 キャッシュ
 - テキストレイアウトの LRU キャッシュの上限は推定 4 MB（仮置き M-11）。
+- 単位 #13 の注記（specs/014-settings-theme-font、R-08）：レイアウトのキャッシュは `FontRole` ごとに Ui 1 MB／Editor 384 KB／Terminal 128 KB に分ける（合計は従来の予算内）。`FontRole::Terminal` を足し、フォント変更時は `set_fonts` で該当の枠を作り直す。
   - 推定量は `256 + 64 × 文字数` バイト／レイアウト。上限を超えたら古いものから解放する。
 - 実装の注記（単位 #4：specs/004-tab-management A-019）：閉じたタブの本文の行のレイアウトは、`TextShaper::forget_owner(owner)` で閉じた直後に FIFO キャッシュから捨てる（10 MB のファイルを 10 回開閉したときの PWS の増加：捨てない場合 6.26 MB、捨てる場合 2.98 MB）。
 - **PO 判断 2026-11-30**（M-11 の変更。specs/005-clipboard-ime A-023）：キーで引くレイアウトのキャッシュ（`shape_line`／`draw_shaped`）は `LayoutKey` の `(owner, line)` を 1 つの枠とし、1 枠に 1 個だけ持つ。同じ枠に新しいレイアウトを入れると古いものを置き換えてその場で解放する（以前は `(owner, line, revision)` がキーで、行を編集するたびに revision が変わるため、同じ行の古いレイアウトが上限の推定 2.5 MB まで溜まっていた：単位 #5 の `ime --cycles 30` で PWS +1.04〜1.07 MB）。
@@ -182,3 +183,4 @@ struct TextRenderer {
 | 1.4 | 2026-11-30 | §4.4：キーで引くレイアウトのキャッシュを `(owner, line)` の枠ごとに 1 個にし、同じ行の新しいレイアウトが古いものを置き換える（M-11 の変更。specs/005-clipboard-ime A-023） | PO（PO 判断 2026-11-30） |
 | 1.5 | 2026-11-30 | 単位 #16（specs/012-fast-full-repaint）の実装に合わせて注記（§4.2）：帯の原点をクライアントの上端からの 128 px の格子に揃える（E238 の 1 px のずれの修正）、測定モードだけの段階別の計測点。F2（帯の境目を行に合わせる）・F3 は効果・条件が無く入れていない（research.md R-21） | — |
 | 1.6 | 2026-12-03 | 単位 #12：`shape_grid_line`（`SetCharacterSpacing` で格子にそろえる。A-023） | — |
+| 1.7 | 2026-12-03 | 単位 #13（specs/014-settings-theme-font）の実装に合わせて注記（§4.4 `FontRole::Terminal` とキャッシュの分割） | — |

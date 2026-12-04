@@ -9,6 +9,7 @@ mod file_flow;
 #[allow(dead_code)]
 mod find_flow;
 mod recovery_flow;
+mod settings_flow;
 mod terminal_flow;
 mod tree_ops;
 mod watch_flow;
@@ -30,16 +31,21 @@ use ulide_ui::{ThemeSetting, messages, resolve_theme};
 fn main() {
     init_process();
     diag::install_panic_hook();
+    // 設定（settings.toml）を読む。無ければ既定値（書き込みはしない）
+    let (loaded, load_us) = settings_flow::load_startup(&Win32Fs, &Win32Paths, &Win32Display);
     // 測定用：`ULIDE_PERF_READY` があるときだけ `ULIDE_PERF_THEME=light|dark` で起動時のテーマを決める（A-014）。
-    // 通常の起動では従来どおり OS の設定（System）に従う。
-    let setting = perf_theme_override().map(|dark| {
-        if dark {
-            ThemeSetting::Dark
-        } else {
-            ThemeSetting::Light
-        }
-    });
+    // 無ければ設定のテーマ（既定は System＝OS に従う）。
+    let setting = perf_theme_override()
+        .map(|dark| {
+            if dark {
+                ThemeSetting::Dark
+            } else {
+                ThemeSetting::Light
+            }
+        })
+        .or_else(|| Some(settings_flow::theme_setting(loaded.settings.theme)));
     let theme = resolve_theme(setting, || Win32Display.apps_use_light_theme());
+    let fonts = settings_flow::font_config(&loaded.settings);
     // 測定用：`ULIDE_PERF_READY` があるときだけ `ULIDE_PERF_OPEN` を読む（M-54）。開くのは最初の描画の後で、
     // controller が行う。通常の起動では環境変数を 1 つ引くだけ（新しい処理を足さない）。
     let perf_open = std::env::var_os("ULIDE_PERF_READY")
@@ -68,6 +74,8 @@ fn main() {
         Arc::new(Win32Paths),
         Arc::new(Win32Recycle::new()),
     )
+    .with_settings(loaded, load_us)
+    .with_display(Arc::new(Win32Display))
     .with_clock(Arc::new(Win32Clock))
     .with_pty(pty.clone())
     .with_perf_open(perf_open)
@@ -84,7 +92,7 @@ fn main() {
             Box::new(Win32FsWatch::new(sink, filter))
         }))
     };
-    let mut win = match Win32Window::create(Box::new(handler), theme.is_dark) {
+    let mut win = match Win32Window::create(Box::new(handler), theme.is_dark, &fonts) {
         Ok(w) => w,
         Err(e) => {
             fatal_message_box(&messages::e901(&e.to_string()));

@@ -14,7 +14,8 @@ use std::hash::Hash;
 use std::rc::Rc;
 
 use ulide_platform::ui::{
-    ColorRun, FontMetrics, FontRole, LayoutHandle, LayoutKey, ShapedLine, SizeDip, TextShaper,
+    ColorRun, FontConfig, FontMetrics, FontRole, FontSpec, LayoutHandle, LayoutKey, ShapedLine,
+    SizeDip, TextShaper,
 };
 use windows::Win32::Foundation::{COLORREF, DWRITE_E_NOCOLOR, E_FAIL};
 use windows::Win32::Graphics::DirectWrite::*;
@@ -27,17 +28,19 @@ use crate::render::scale_of;
 /// `FontRole::Ui`＝Segoe UI 9 pt（12 DIP）。
 const UI_FONT_DIP: f32 = 12.0;
 /// `FontRole::Editor`＝11 pt（14.6667 DIP）。
+#[cfg(test)]
 const EDITOR_FONT_DIP: f32 = 11.0 * 96.0 / 72.0;
 /// レイアウトの最大幅・高さ（折り返さないので位置合わせにも効かない大きめの値）。
 const LAYOUT_MAX_W: f32 = 100_000.0;
 const LAYOUT_MAX_H: f32 = 1_000.0;
 /// レイアウトのキャッシュ上限の合計（推定バイト数。M-11）。
 pub(crate) const CACHE_CAP_BYTES: usize = 4 * 1024 * 1024;
-/// 内訳：Ui の文字列キー 1 MB・Editor の文字列キー（`draw_text`）512 KB・行のキー（`shape_line`）残り。
+/// 内訳：文字列キー（`draw_text`）は Ui 1 MB・Editor 384 KB・Terminal 128 KB、行のキー（`shape_line`）は残り。
 const UI_STR_CAP: usize = 1024 * 1024;
-const EDITOR_STR_CAP: usize = 512 * 1024;
-const KEYED_CAP: usize = CACHE_CAP_BYTES - UI_STR_CAP - EDITOR_STR_CAP;
-const ROLES: usize = 2;
+const EDITOR_STR_CAP: usize = 384 * 1024;
+const TERMINAL_STR_CAP: usize = 128 * 1024;
+const KEYED_CAP: usize = CACHE_CAP_BYTES - UI_STR_CAP - EDITOR_STR_CAP - TERMINAL_STR_CAP;
+const ROLES: usize = 3;
 /// スタックに置くクラスタ情報の個数（超える行だけヒープ）。
 const STACK_CLUSTERS: usize = 256;
 /// メトリクスが取れなかったときの設計値（Consolas に近い）。
@@ -72,6 +75,7 @@ fn role_slot(font: FontRole) -> usize {
     match font {
         FontRole::Ui => 0,
         FontRole::Editor => 1,
+        FontRole::Terminal => 2,
     }
 }
 
@@ -225,13 +229,18 @@ impl<K: Eq + Hash + Clone, V> FifoCache<K, V> {
 
     /// `keep` が false のものを捨てる（順序は保つ）。古い印もここで消える。
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        self.retain_kv(|k, _| keep(k));
+    }
+
+    /// `retain` の値も見る版。
+    pub(crate) fn retain_kv(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
         let map = &mut self.map;
         let total = &mut self.total;
         self.order.retain(|(k, s)| {
-            if !map.get(k).is_some_and(|e| e.2 == *s) {
+            let Some(e) = map.get(k).filter(|e| e.2 == *s) else {
                 return false;
-            }
-            if keep(k) {
+            };
+            if keep(k, &e.0) {
                 return true;
             }
             if let Some((_, c, _)) = map.remove(k) {
@@ -407,11 +416,47 @@ fn make_slot(
     }
 }
 
+/// 設定のファミリーを解決する：システムにあればそれ、無ければ Cascadia Mono、それも無ければ Consolas。
+fn resolve_family(collection: &IDWriteFontCollection, spec: &FontSpec) -> (String, u8) {
+    let wide: Vec<u16> = spec.family.encode_utf16().chain(Some(0)).collect();
+    let name =
+        if !spec.family.is_empty() && find_family(collection, PCWSTR(wide.as_ptr())).is_some() {
+            spec.family.clone()
+        } else if find_family(collection, w!("Cascadia Mono")).is_some() {
+            "Cascadia Mono".to_owned()
+        } else {
+            "Consolas".to_owned()
+        };
+    (name, spec.size_pt)
+}
+
+/// Editor／Terminal 用の等幅スロット（行の高さ一様・タブ 4 桁）。
+fn make_mono_slot(
+    factory: &IDWriteFactory2,
+    collection: &IDWriteFontCollection,
+    family: &str,
+    size_pt: u8,
+    dpi: u32,
+) -> Result<FontSlot> {
+    let wide: Vec<u16> = family.encode_utf16().chain(Some(0)).collect();
+    let size_dip = f32::from(size_pt) * 96.0 / 72.0;
+    make_slot(
+        factory,
+        collection,
+        PCWSTR(wide.as_ptr()),
+        size_dip,
+        true,
+        dpi,
+    )
+}
+
 /// DirectWrite のファクトリ・書式・レイアウトのキャッシュ。
 pub(crate) struct TextEngine {
     factory: IDWriteFactory2,
     slots: [FontSlot; ROLES],
     dpi: u32,
+    /// Editor／Terminal の解決済みの（ファミリー名, サイズ pt）。`set_fonts` の変更判定に使う
+    resolved: [(String, u8); 2],
     /// `draw_text`／`measure_text` 用（文字列がキー）
     strs: [FifoCache<String, IDWriteTextLayout>; ROLES],
     /// `shape_line`／`draw_shaped` 用（`LayoutKey` の `(owner, line)` の枠がキー。1 枠に 1 個）
@@ -588,7 +633,12 @@ fn apply_grid(layout: &IDWriteTextLayout, text: &str, g: &Grid) -> Result<()> {
 }
 
 impl TextEngine {
+    #[cfg(test)]
     pub(crate) fn new(dpi: u32) -> Result<Self> {
+        Self::with_fonts(dpi, &FontConfig::default())
+    }
+
+    pub(crate) fn with_fonts(dpi: u32, fonts: &FontConfig) -> Result<Self> {
         let dpi = if dpi == 0 { 96 } else { dpi };
         unsafe {
             let factory: IDWriteFactory2 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
@@ -604,26 +654,55 @@ impl TextEngine {
                 false,
                 dpi,
             )?;
-            let editor_name = if find_family(&collection, w!("Cascadia Mono")).is_some() {
-                w!("Cascadia Mono")
-            } else {
-                w!("Consolas")
-            };
-            let editor = make_slot(
-                &factory,
-                &collection,
-                editor_name,
-                EDITOR_FONT_DIP,
-                true,
-                dpi,
-            )?;
+            let (en, es) = resolve_family(&collection, &fonts.editor);
+            let (tn, ts) = resolve_family(&collection, &fonts.terminal);
+            let editor = make_mono_slot(&factory, &collection, &en, es, dpi)?;
+            let terminal = make_mono_slot(&factory, &collection, &tn, ts, dpi)?;
             Ok(Self {
                 factory,
-                slots: [ui, editor],
+                slots: [ui, editor, terminal],
                 dpi,
-                strs: [FifoCache::new(UI_STR_CAP), FifoCache::new(EDITOR_STR_CAP)],
+                resolved: [(en, es), (tn, ts)],
+                strs: [
+                    FifoCache::new(UI_STR_CAP),
+                    FifoCache::new(EDITOR_STR_CAP),
+                    FifoCache::new(TERMINAL_STR_CAP),
+                ],
                 keyed: FifoCache::new(KEYED_CAP),
             })
+        }
+    }
+
+    /// Editor／Terminal のフォントの変更。（解決後のファミリー, サイズ）が変わった役割だけ書式を作り直し、
+    /// その役割のレイアウトのキャッシュを捨てる。作り直しに失敗したら前の書式のまま続ける。
+    /// 何も変わらなければ何もしない。再描画の指示は呼び出し側の仕事。
+    pub(crate) fn set_fonts(&mut self, fonts: &FontConfig) {
+        let collection = unsafe {
+            let mut c: Option<IDWriteFontCollection> = None;
+            if self.factory.GetSystemFontCollection(&mut c, false).is_err() {
+                return;
+            }
+            let Some(c) = c else { return };
+            c
+        };
+        for (idx, role, spec) in [
+            (0usize, FontRole::Editor, &fonts.editor),
+            (1, FontRole::Terminal, &fonts.terminal),
+        ] {
+            let (name, pt) = resolve_family(&collection, spec);
+            if self.resolved[idx] == (name.clone(), pt) {
+                continue;
+            }
+            match make_mono_slot(&self.factory, &collection, &name, pt, self.dpi) {
+                Ok(slot) => {
+                    let s = role_slot(role);
+                    self.slots[s] = slot;
+                    self.resolved[idx] = (name, pt);
+                    self.strs[s].clear();
+                    self.keyed.retain_kv(|_, c| c.line.handle.font != role);
+                }
+                Err(e) => crate::debug_out(&format!("ULIDE: set_fonts failed: {e}")),
+            }
         }
     }
 
@@ -1998,5 +2077,78 @@ mod tests {
                 .get_ref(&LayoutSlot::from(&k(0x101, 1, 0)))
                 .is_none()
         );
+    }
+
+    // ---- フォント設定（PW01〜PW03） ----
+
+    fn cfg(editor: (&str, u8), terminal: (&str, u8)) -> FontConfig {
+        let spec = |(f, s): (&str, u8)| FontSpec {
+            family: f.to_owned(),
+            size_pt: s,
+        };
+        FontConfig {
+            editor: spec(editor),
+            terminal: spec(terminal),
+        }
+    }
+
+    #[test]
+    fn pw01_missing_family_falls_back() {
+        let e =
+            TextEngine::with_fonts(96, &cfg(("NoSuchFont_ulide", 11), ("NoSuchFont_ulide", 11)))
+                .unwrap();
+        let base = TextEngine::new(96).unwrap();
+        let b = base.font_metrics(FontRole::Editor);
+        assert_eq!(e.font_metrics(FontRole::Editor), b);
+        assert_eq!(e.font_metrics(FontRole::Terminal), b);
+    }
+
+    #[test]
+    fn pw02_set_fonts_scales_editor_only() {
+        let mut e = TextEngine::new(96).unwrap();
+        let (ui, term) = (
+            e.font_metrics(FontRole::Ui),
+            e.font_metrics(FontRole::Terminal),
+        );
+        let m11 = e.font_metrics(FontRole::Editor);
+        e.set_fonts(&cfg(("Cascadia Mono", 6), ("Cascadia Mono", 11)));
+        let m6 = e.font_metrics(FontRole::Editor);
+        e.set_fonts(&cfg(("Cascadia Mono", 72), ("Cascadia Mono", 11)));
+        let m72 = e.font_metrics(FontRole::Editor);
+        assert!((m6.digit_w / m11.digit_w - 6.0 / 11.0).abs() < 0.05);
+        assert!((m72.digit_w / m11.digit_w - 72.0 / 11.0).abs() < 0.3);
+        assert!((m6.line_h - m11.line_h * 6.0 / 11.0).abs() <= 1.5);
+        assert!((m72.line_h - m11.line_h * 72.0 / 11.0).abs() <= 2.0);
+        assert_eq!(e.font_metrics(FontRole::Ui), ui);
+        assert_eq!(e.font_metrics(FontRole::Terminal), term);
+    }
+
+    #[test]
+    fn pw03_set_fonts_invalidates_only_changed_role() {
+        let mut e = TextEngine::new(96).unwrap();
+        let ek = LayoutKey {
+            owner: 1,
+            line: 0,
+            revision: 1,
+        };
+        let tk = LayoutKey {
+            owner: 2,
+            line: 0,
+            revision: 1,
+        };
+        e.shape_line(ek, "abc", FontRole::Editor);
+        e.shape_line(tk, "abc", FontRole::Terminal);
+        e.layout("xyz", FontRole::Editor).unwrap();
+        e.layout("xyz", FontRole::Terminal).unwrap();
+        assert_eq!(e.keyed.len(), 2);
+        e.set_fonts(&cfg(("Cascadia Mono", 11), ("Cascadia Mono", 14)));
+        assert_eq!(e.keyed.len(), 1);
+        assert!(e.keyed.get_ref(&LayoutSlot::from(&ek)).is_some());
+        assert!(e.keyed.get_ref(&LayoutSlot::from(&tk)).is_none());
+        assert_eq!(e.strs[1].len(), 1);
+        assert_eq!(e.strs[2].len(), 0);
+        // 変更が無ければ何も捨てない
+        e.set_fonts(&cfg(("Cascadia Mono", 11), ("Cascadia Mono", 14)));
+        assert_eq!(e.keyed.len(), 1);
     }
 }

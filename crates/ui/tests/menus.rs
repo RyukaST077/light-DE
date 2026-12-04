@@ -221,6 +221,7 @@ fn only_twenty_items_enabled_in_this_unit() {
             Command::FileSaveAs,
             // 単位 #4：［タブを閉じる］（タブ 1 個以上）。［次のタブ］［前のタブ］はタブ 2 個以上なのでここでは無効
             Command::TabClose,
+            Command::AppSettings,
             Command::AppExit,
             // 単位 #2（FR-018）：［編集］の元に戻す・やり直し・すべて選択
             Command::EditUndo,
@@ -357,6 +358,7 @@ fn popup_enabled_set_for_this_unit() {
             "保存(S)",
             "名前を付けて保存(A)…",
             "タブを閉じる(C)",
+            "設定(T)…",
             "終了(X)",
             "元に戻す(U)",
             "やり直し(R)",

@@ -379,6 +379,12 @@ impl Shell {
         true
     }
 
+    /// テーマを差し替える（設定の適用：SCR-004）。色に依存するキャッシュは持たない。
+    /// 再描画は呼び出し側が全体を無効化して行う。
+    pub fn set_theme(&mut self, theme: &'static Theme) {
+        self.theme = theme;
+    }
+
     pub fn theme(&self) -> &'static Theme {
         self.theme
     }
@@ -1842,6 +1848,22 @@ mod tests {
         assert!(near(o.x, st.right() - 8.0 - w), "{o:?}");
         assert!(near(o.y, st.y + (st.h - 16.0) / 2.0), "{o:?}");
         assert_eq!(c, LIGHT.chrome_fg);
+    }
+
+    #[test]
+    fn ui06_set_theme_switches_paint_colors() {
+        use crate::theme::DARK;
+        use ulide_platform::fake::DrawOp;
+        let mut s = shell();
+        let st = s.current_layout().status;
+        let fills = |ops: &[DrawOp]| {
+            ops.iter()
+                .any(|o| matches!(o, DrawOp::FillRect { r, c } if *r == st && *c == DARK.chrome_bg))
+        };
+        assert!(!fills(&paint_ops_full(&mut s)));
+        s.set_theme(&DARK);
+        assert!(std::ptr::eq(s.theme(), &DARK));
+        assert!(fills(&paint_ops_full(&mut s)));
     }
 
     #[test]

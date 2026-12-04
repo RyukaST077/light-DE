@@ -918,9 +918,9 @@ mod tests {
     fn selected_disabled_or_unknown_runs_nothing() {
         let mut s = shell();
         down(&mut s, 0x46, "A");
-        // 8＝設定（単位 #13 まで無効。3＝フォルダを開く・4＝ファイル名で開くは単位 #8 から有効）。
+        // 8＝設定（機能 014 から常に有効）。
         let r = s.on_menu_result(MenuOutcome::Selected(8), &CX);
-        assert!(r.commands.is_empty());
+        assert_eq!(r.commands, vec![Command::AppSettings]);
         assert_eq!(s.menu_bar_state(), MenuBarState::Inactive);
         // Open でないときの結果は無視。
         let r = s.on_menu_result(MenuOutcome::MoveRight, &CX);

@@ -35,9 +35,6 @@ use ulide_ui::{Area, Command, MenuBarState, TERMINAL_FRAME_TIMER, TerminalView, 
 
 use crate::controller::AppState;
 
-/// 起動するシェル（A-002。設定でシェルを変える機能は後の単位）。
-pub(crate) const SHELL: &str = "cmd.exe";
-
 /// ターミナルの描き直しの最小の間隔（マイクロ秒：03 §6.2、R-03）。
 pub(crate) const FRAME_MIN_US: u64 = 16_000;
 
@@ -208,19 +205,21 @@ fn open_session(st: &mut AppState, win: &dyn Window) {
     let grid = t.view.set_body(body);
     t.grid = grid;
     let outs = t.session.open(OpenRequest {
-        shell: SHELL.to_owned(),
+        shell: st.settings.shell.clone(),
         cwd,
         cols: grid.0,
         rows: grid.1,
     });
     st.shell.set_terminal_attached(true);
-    st.shell.set_terminal_header(Some(SHELL.to_owned()), false);
+    let name = file_part(&st.settings.shell);
+    st.shell.set_terminal_header(Some(name), false);
     apply_out(st, win, outs);
 }
 
 /// 起動の失敗（`Pty::start` が `Err`、または `Spawned(Err)`）：E-301（tag 17）、パネルを閉じてフォーカスを
 /// エディタへ、ログ ERROR（種類・コード・シェルのファイル名だけ：A-018）（TF20、FR-004）。
 fn on_spawn_failed(st: &mut AppState, win: &dyn Window, e: PlatformError) {
+    let name = file_part(&st.settings.shell);
     st.shell.set_terminal_attached(false);
     st.shell.set_terminal_header(None, false);
     hide_panel(st, win);
@@ -230,12 +229,12 @@ fn on_spawn_failed(st: &mut AppState, win: &dyn Window, e: PlatformError) {
         "spawn_failed",
         Some(e.kind),
         Some(e.code),
-        Some(PathBuf::from(SHELL)),
+        Some(PathBuf::from(&name)),
     );
     st.push_dialog(
         win,
         DialogRequest::Task {
-            spec: messages::e301_task(SHELL, e.kind, e.code),
+            spec: messages::e301_task(&name, e.kind, e.code),
             tag: messages::TERM_ERROR_TAG,
         },
         Some("E-301"),
@@ -476,6 +475,10 @@ pub(crate) fn dpi_changed(st: &mut AppState, win: &dyn Window) {
         return;
     };
     t.view.refresh_metrics(win.shaper(), win.dpi());
+    // パネルを隠している間は resize しない（表示したとき `sync_body` が合わせる：設定 A-012）
+    if st.shell.current_layout().terminal.is_none() {
+        return;
+    }
     let grid = t.view.set_body(t.view.body());
     if grid != t.grid {
         t.grid = grid;
@@ -509,8 +512,8 @@ fn apply_out(st: &mut AppState, win: &dyn Window, outs: Vec<SessionOut>) {
                     .as_ref()
                     .is_some_and(|t| t.session.state() != State::NotStarted);
                 st.shell.set_terminal_attached(live);
-                st.shell
-                    .set_terminal_header(live.then(|| SHELL.to_owned()), false);
+                let name = live.then(|| shell_name(st));
+                st.shell.set_terminal_header(name, false);
                 invalidate_panel(st, win, true, true);
             }
             SessionOut::ForgetLayouts => win.shaper().forget_owner(layout_owner::terminal_owner(0)),
@@ -531,8 +534,13 @@ fn shell_name(st: &AppState) -> String {
         .as_ref()
         .map(|t| t.session.shell_name())
         .filter(|n| !n.is_empty())
-        .unwrap_or(SHELL)
-        .to_owned()
+        .map(str::to_owned)
+        .unwrap_or_else(|| file_part(&st.settings.shell))
+}
+
+/// シェル設定のファイル名の部分だけ（ディレクトリは見出し・ログに出さない）。
+fn file_part(shell: &str) -> String {
+    shell.rsplit(['\\', '/']).next().unwrap_or(shell).to_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -673,7 +681,7 @@ pub(crate) fn sync_body(st: &mut AppState) {
     let Some(body) = st.shell.current_layout().terminal else {
         return;
     };
-    if t.view.body() == body {
+    if t.view.body() == body && t.view.grid_size(body) == t.grid {
         return;
     }
     let grid = t.view.set_body(body);

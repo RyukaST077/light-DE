@@ -4,6 +4,7 @@
 
 ## 1. 概要
 設定ファイル（TBL-001）の読み込み・項目ごとの検証（BRL-016 の決定表）・保存・初期化と、IDE 上での変更（SCR-004）の検証を行う。`toml` crate を `serde` なしで使い、`toml::Table` を手で検証する（仮置き M-02）。
+- 単位 #13 の注記（specs/014-settings-theme-font、R-01、A-014）：`toml` crate は使わず、`ulide-core::settings::toml`（`crates/core/src/settings/toml.rs`）の自前の TOML 1.0 読み取り器で構文解析する（`toml` 0.9 は `serde` を要し +216 KB）。
 
 ## 2. パッケージ/配置
 - **Package**: `ulide-core`
@@ -11,6 +12,7 @@
 
 ## 3. 依存関係
 - `toml`：構文解析（`str::parse::<toml::Table>()`）と出力
+- 単位 #13 の注記（specs/014-settings-theme-font、R-01、A-014）：`toml` crate には依存しない（上記 §1）。依存は `ulide-core` 内の自前モジュールだけ。
 - `fileio`（M-009）：原子的な書き込み（`write_atomic`）
 - `platform::FsOps`：読み込み（64 KiB 上限）
 - `platform::Display::font_exists`（M-020、実装 M-022）：フォント名の存在確認（IF-008）
@@ -43,9 +45,11 @@ SCR-004 の［適用］［OK］（BRL-016 C4）。
 1. 全項目を TBL-001 §2.1 の順序で直列化する（先頭コメント 1 行。未知の項目・利用者のコメントは残らない：仮置き D-07）。`theme == None` のときは `appearance.theme` を書かない。
 2. ワーカーで `fileio::write_atomic`（データ領域が無ければ作る）。結果は `Notify::SettingsSaved`。
 3. 失敗：`CoreError` → E-402。メモリ上の値は反映済みのまま `unsaved = true` とし、次の設定変更時に再度保存する（TBL-001 §4）。
+- 単位 #13 の注記（specs/014-settings-theme-font、R-05、A-015）：保存はワーカーに出さず、設定画面の操作（［適用］・［OK］・［既定に戻す］）の中で同期に行い、`Notify::SettingsSaved` は使わない。書くのは数百バイトで、利用者の操作のときだけなので、E-402 をその場で表示できる。
 
 ### 4.4 `apply(old, new) -> Changes`
 変更された項目の集合を返し、M-002 が影響先へ配る：テーマ → M-035・ウィンドウ全体の再描画（AC-074）、フォント・文字サイズ → M-035（レイアウトの作り直し、ターミナルの桁数変更 → `terminal.resize`）、除外対象 → M-011（ツリーと名前一覧の再計算）、シェル → 次回のターミナル起動から、改行コード → 次の新規ファイルから。
+- 単位 #13 の注記（specs/014-settings-theme-font、R-03、R-08、A-012）：フォントは 2 つとも変わっても `Window::set_fonts` を 1 回だけ呼び、エディタの寸法は `dpi_changed` ではなく `view.refresh_metrics` で読み直す（全体の無効化を 1 回に保つため）。テーマ・フォントのどちらかが変わったときだけ全体を 1 回無効化する。除外対象の変更は規則を置き換え、名前の一覧を破棄し、展開済みフォルダを再読み込みする（`workspace_flow::set_excludes`）。シェル・改行は次のターミナル起動・次の新規ファイルから有効。W-002 の WARN には既知の項目名だけを記録し、未知の項目名は `unknown` と記録する。
 
 ### 4.5 `reset() -> Settings`
 全項目を既定値（`theme = None`）にする。呼び出し元は `apply` → `save`（FNC-035、FR-066。確認なし：仮置き S-39）。

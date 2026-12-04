@@ -116,7 +116,186 @@ pub fn file_dialog(ide: &Ide) -> Option<HWND> {
 
 /// IDE のプロセスが持つ表示中の TaskDialog
 pub fn task_dialog(ide: &Ide) -> Option<HWND> {
-    dialogs(ide).into_iter().find(|&h| !is_file_dialog(h))
+    dialogs(ide)
+        .into_iter()
+        .find(|&h| !is_file_dialog(h) && !is_settings_dialog(h))
+}
+
+// ---------------------------------------------------------------------------------------------
+// 設定画面（contracts/perf-cli.md §1、platform-settings.md §4）
+
+/// 設定画面のコントロール ID
+pub const ID_THEME: i32 = 1001;
+pub const ID_EDITOR_FONT: i32 = 1002;
+pub const ID_EDITOR_SIZE: i32 = 1003;
+pub const ID_EOL: i32 = 1005;
+#[allow(dead_code)]
+pub const ID_TERM_FONT: i32 = 1006;
+pub const ID_TERM_SIZE: i32 = 1007;
+pub const ID_SHELL: i32 = 1009;
+pub const ID_EXCLUDE: i32 = 1011;
+pub const ID_RESET: i32 = 1012;
+pub const ID_APPLY: i32 = 1013;
+pub const ID_OK: i32 = 1; // IDOK
+pub const ID_CANCEL: i32 = 2; // IDCANCEL
+
+/// `CBN_SELCHANGE`（`Win32_UI_Controls` を足さずに済ませる）
+const CBN_SELCHANGE: usize = 1;
+
+/// 子に ID 1001（テーマの欄）を持つ `#32770`
+fn is_settings_dialog(dlg: HWND) -> bool {
+    unsafe { GetDlgItem(Some(dlg), ID_THEME) }.is_ok()
+}
+
+/// IDE が所有する表示中の設定画面
+pub fn settings_dialog(ide: &Ide) -> Option<HWND> {
+    dialogs(ide).into_iter().find(|&h| {
+        is_settings_dialog(h) && unsafe { GetWindow(h, GW_OWNER) }.is_ok_and(|o| o == ide.hwnd)
+    })
+}
+
+/// 設定画面が出るのを最大 `within` 待つ
+pub fn wait_settings_dialog(ide: &Ide, within: Duration) -> Option<HWND> {
+    let end = Instant::now() + within;
+    loop {
+        if let Some(h) = settings_dialog(ide) {
+            return Some(h);
+        }
+        if Instant::now() >= end {
+            return None;
+        }
+        sleep(Duration::from_millis(10));
+    }
+}
+
+/// 設定画面を所有者とする表示中の TaskDialog（E-401・E-402）
+pub fn task_dialog_of(ide: &Ide, owner: HWND) -> Option<HWND> {
+    dialogs(ide).into_iter().find(|&h| {
+        h != owner
+            && !is_file_dialog(h)
+            && !is_settings_dialog(h)
+            && unsafe { GetWindow(h, GW_OWNER) }.is_ok_and(|o| o == owner)
+    })
+}
+
+/// TaskDialog が出るのを最大 `within` 待つ
+pub fn wait_task_dialog_of(ide: &Ide, owner: HWND, within: Duration) -> Option<HWND> {
+    let end = Instant::now() + within;
+    loop {
+        if let Some(h) = task_dialog_of(ide, owner) {
+            return Some(h);
+        }
+        if Instant::now() >= end {
+            return None;
+        }
+        sleep(POLL);
+    }
+}
+
+/// TaskDialog の文字（主文・補足）。DirectUI の中身はウィンドウの文字として読めないことが多いので、
+/// タイトルと子孫の `WM_GETTEXT` を空白で繋いだものを返す（読めなければタイトルだけ。判定の主役にしない）
+pub fn task_dialog_text(td: HWND) -> String {
+    let mut parts = vec![get_text(td)];
+    for c in descendants(td) {
+        parts.push(get_text(c.hwnd));
+    }
+    parts.retain(|p| !p.is_empty());
+    parts.join(" | ")
+}
+
+fn dlg_item(dlg: HWND, id: i32) -> Option<HWND> {
+    unsafe { GetDlgItem(Some(dlg), id) }.ok()
+}
+
+fn send_timeout(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> Option<isize> {
+    let mut res = 0usize;
+    let r = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            msg,
+            WPARAM(wp),
+            LPARAM(lp),
+            SMTO_ABORTIFHUNG,
+            2000,
+            Some(&mut res),
+        )
+    };
+    (r.0 != 0).then_some(res as isize)
+}
+
+/// コンボボックスの項目を文字（前方一致）で選び、親へ `CBN_SELCHANGE` を送る。選べたら true
+pub fn set_combo(dlg: HWND, id: i32, text: &str) -> bool {
+    let Some(combo) = dlg_item(dlg, id) else {
+        return false;
+    };
+    let w: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    // CB_SELECTSTRING の wParam -1：先頭から探す。戻り値 CB_ERR(-1)：見つからない
+    let r = send_timeout(combo, CB_SELECTSTRING, usize::MAX, w.as_ptr() as isize);
+    if r.is_none_or(|i| i < 0) {
+        return false;
+    }
+    let wp = (CBN_SELCHANGE << 16) | (id as usize & 0xFFFF);
+    send_timeout(dlg, WM_COMMAND, wp, combo.0 as isize).is_some()
+}
+
+/// 入力欄の文字を置き換える（`EN_CHANGE` が出る）
+pub fn set_edit(dlg: HWND, id: i32, text: &str) -> bool {
+    match dlg_item(dlg, id) {
+        Some(e) => {
+            set_text(e, text);
+            true
+        }
+        None => false,
+    }
+}
+
+/// ボタンを押す（`BM_CLICK` をポスト：［OK］の後の TaskDialog や EndDialog の間、送信側が待たされないように）。
+/// 無効なボタンは押さない。押したら true
+pub fn click(dlg: HWND, id: i32) -> bool {
+    match dlg_item(dlg, id) {
+        Some(b) if unsafe { IsWindowEnabled(b) }.as_bool() => unsafe {
+            PostMessageW(Some(b), BM_CLICK, WPARAM(0), LPARAM(0)).is_ok()
+        },
+        _ => false,
+    }
+}
+
+/// コンボ・入力欄の今の文字
+pub fn get_control_text(dlg: HWND, id: i32) -> Option<String> {
+    dlg_item(dlg, id).map(get_text)
+}
+
+/// コントロールが有効か
+pub fn control_enabled(dlg: HWND, id: i32) -> Option<bool> {
+    dlg_item(dlg, id).map(|c| unsafe { IsWindowEnabled(c) }.as_bool())
+}
+
+/// 設定画面が閉じる（または無くなる）のを待つ
+pub fn wait_dialog_gone(dlg: HWND, within: Duration) -> bool {
+    wait_gone(dlg, within)
+}
+
+/// 設定画面と、その上の TaskDialog をすべて閉じる（失敗したステップの後始末）
+pub fn close_settings(ide: &Ide) {
+    for _ in 0..4 {
+        let Some(dlg) = settings_dialog(ide) else {
+            return;
+        };
+        if let Some(td) = task_dialog_of(ide, dlg) {
+            unsafe {
+                let _ = PostMessageW(Some(td), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            wait_gone(td, Duration::from_secs(2));
+            continue;
+        }
+        click(dlg, ID_CANCEL);
+        if !wait_gone(dlg, Duration::from_secs(2)) {
+            unsafe {
+                let _ = PostMessageW(Some(dlg), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            wait_gone(dlg, Duration::from_secs(2));
+        }
+    }
 }
 
 /// ファイルダイアログが出るのを最大 `within` 待つ

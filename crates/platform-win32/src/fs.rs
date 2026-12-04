@@ -361,10 +361,15 @@ mod tests {
         user: String,
     }
 
+    /// 明示の ACE を足す相手：BUILTIN の Users グループ（既知の SID で指定。表示名は言語で変わる）。
+    /// 実行ユーザーにすると、そのユーザーの明示の ACE（GitHub の Windows ランナーの一時フォルダ下では
+    /// `runneradmin:(F)`）に権限がまとめられて、新しい ACE が現れない
+    const GRANT_TO: &str = "*S-1-5-32-545";
+
     impl GrantGuard {
         /// 成功しなければ `None`（この環境では ACL を変えられない）。
         fn new(path: &Path, rights: &str) -> Option<Self> {
-            let user = std::env::var("USERNAME").ok()?;
+            let user = GRANT_TO.to_owned();
             let ok = Command::new("icacls")
                 .arg(path)
                 .arg("/grant")
@@ -465,13 +470,15 @@ mod tests {
     fn write_atomic_keeps_explicit_ace() {
         let d = TestDir::new();
         let p = d.file("acl.txt", b"v1");
-        let Some(g) = GrantGuard::new(&p, "(R)") else {
+        let before = explicit_aces(&p);
+        let Some(_g) = GrantGuard::new(&p, "(R)") else {
             eprintln!("icacls unavailable: skipped");
             return;
         };
-        let marker = format!("{}:(R)", g.user);
-        let has = |p: &Path| explicit_aces(p).iter().any(|l| l.contains(&marker));
-        assert!(has(&p), "precondition: {:?}", explicit_aces(&p));
+        // 表示名で探さず（言語・環境で変わる）、付けた前後の明示の ACE の一覧で判定する
+        let granted = explicit_aces(&p);
+        assert_ne!(granted, before, "precondition: an explicit ACE was added");
+        let has = |p: &Path| explicit_aces(p) == granted;
 
         let base = read(&p).unwrap().baseline;
         Win32Fs.write_atomic(&p, b"version 2", Some(base)).unwrap();

@@ -20,7 +20,7 @@ cargo xtask perf <ulide-perf の引数…>   # ulide-perf を Release でビル�
 | -- | -- | -- |
 | 1 | fmt | `cargo fmt --all -- --check` |
 | 2 | clippy | `cargo clippy --workspace --all-targets -- -D warnings` |
-| 3 | test | `cargo test --workspace` |
+| 3 | test | `cargo test --workspace --no-fail-fast` |
 | 4 | scan | §2 |
 | 5 | deps-direction | §3 |
 | 6 | decisions | §4 |

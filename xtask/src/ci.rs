@@ -49,7 +49,7 @@ const STEPS: [Step; 9] = [
     },
     Step {
         name: "test",
-        run: |r| cargo(r, &["test", "--workspace"]),
+        run: |r| cargo(r, &["test", "--workspace", "--no-fail-fast"]),
     },
     Step {
         name: "scan",

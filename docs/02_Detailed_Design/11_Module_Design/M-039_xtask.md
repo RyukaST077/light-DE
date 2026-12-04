@@ -20,7 +20,7 @@
 #### 処理フロー
 1. `cargo fmt --all -- --check`
 2. `cargo clippy --workspace --all-targets -- -D warnings`
-3. `cargo test --workspace`（決定表のテスト：NFR-019）
+3. `cargo test --workspace --no-fail-fast`（決定表のテスト：NFR-019。1 つの crate が失敗しても残りの crate も実行し、失敗をまとめて出す）
 4. `scan`（§4.2）、`deps-direction`（§4.3）、`decisions`（§4.6）
 5. `audit`（§4.4）
 6. `cargo build --release -p ulide-app` → `package --check`（§4.5）

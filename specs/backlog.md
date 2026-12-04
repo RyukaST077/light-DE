@@ -71,7 +71,14 @@ PO の未決事項（TBD-004〜007、RSK-101、DEP-005 の名称・OSS 公開、
       → H1 の `heavy_input_latency_ms` を「p95 ＞ 中央値 × 2」の対象から外した。失敗や値の欠けは判定不能のまま、H2 は対象のまま。
       ASM-052（01 v1.6）・02・TBL-005・M-038・contracts V03 と `verdict.rs` の `SPREAD_EXEMPT` に反映した
     - 主モニターが外部の 1920×1080（記録も 1920x1080@60 Hz）。DEP-001 の内蔵画面 1920×1200 とは違うが、この条件で測ってよい
-  - 残り：コールド起動を含めて全体 pass の記録を 1 回で取る（管理者の PowerShell で `run --kind formal` を実行する）
+  - [X] 正式測定 全体 pass（2026-12-04）：自前ランナー（管理者で起動）で `workflow_dispatch kind=formal`（run 47351697675、11 分 52 秒）。
+    記録 MR-20261204T142522Z-8553ec9e（commit c2e85ae、`perf-records` に追記済み）。コールド起動 中央値 54.1・p95 65.0 ms、
+    ウォーム 43.2 ms、PWS S1 1.64・S2 3.03 MB、CPU 0、入力 p95 2.76 ms、10 MB を開く 14.8 ms、ターミナル +0.32 MB、
+    H1 p95 4.75・H2 p95 0.99 ms、応答なし 0、exe 2,440,704 B・配布物 2,457,422 B。
+    その前の push の自動測定（run 47346223022）はランナーを `run.cmd` から直接起動したため管理者でなく、コールド起動だけ indeterminate
+  - [ ] 8 時間の長時間試験（`soak`）
+  - [X] この記録を基準値にした（2026-12-04、PO の指示）：`append baseline --source MR-20261204T142522Z-8553ec9e --machine inspiron14-5440`
+    → BL-20261204T142730Z-6e299b13（`perf-records` 20532f0、差分は +1 行）。以後の自動測定はこの値から +10% 超で regression
   - 測定の準備で見つけた問題：VT の録画（`crates/term/tests/data/dir.bin`・`git_diff.bin`）の CR が、コミットのときに改行の変換で消えていた。
     `core.autocrlf=input` の作業コピーでは vt30 が失敗し、GitHub のランナー（autocrlf=true）では合格していた。
     `.gitattributes` で `*.bin -text` にし、CRLF に戻した

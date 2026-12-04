@@ -1166,6 +1166,15 @@ pub fn page_scenario(
     sample_edit(ide, samples, 1000, true, None, opts)
 }
 
+/// `latency`（文字入力）と同じ準備・標本（`paintprof --scenario type`）。1,000 行を打ち、500 行目の行末へ置く
+pub fn type_scenario(
+    ide: &mut Ide,
+    samples: usize,
+    opts: &mut SampleOpts,
+) -> std::result::Result<Sampled, String> {
+    sample_edit(ide, samples, 1000, false, None, opts)
+}
+
 /// `latency --tab-switch` と同じ準備・標本（`paintprof --scenario tab`）
 pub fn tab_scenario(
     ide: &mut Ide,

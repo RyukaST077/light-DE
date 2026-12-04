@@ -149,7 +149,7 @@ fn app_dir(area: &DataArea) -> PathBuf {
     area.path().join(APP_DIR)
 }
 
-fn rec_root(area: &DataArea) -> PathBuf {
+pub(crate) fn rec_root(area: &DataArea) -> PathBuf {
     app_dir(area).join("recovery")
 }
 
@@ -158,7 +158,7 @@ fn logs_dir(area: &DataArea) -> PathBuf {
 }
 
 /// `recovery\` の下のインスタンスのフォルダ（名前順）
-fn instances(area: &DataArea) -> Vec<PathBuf> {
+pub(crate) fn instances(area: &DataArea) -> Vec<PathBuf> {
     let Ok(rd) = fs::read_dir(rec_root(area)) else {
         return Vec::new();
     };
@@ -301,7 +301,7 @@ fn logs_free_of(area: &DataArea, needle: &str) -> Result<usize, String> {
 // ---------------------------------------------------------------------------------------------
 // probe の読み取り・待ち
 
-fn rcv(f: &Full) -> Result<RecoveryProbe, String> {
+pub(crate) fn rcv(f: &Full) -> Result<RecoveryProbe, String> {
     f.recovery
         .ok_or_else(|| "the probe has no `recovery`".to_string())
 }
@@ -311,11 +311,11 @@ fn errl(f: &Full) -> Result<ErrlogProbe, String> {
         .ok_or_else(|| "the probe has no `errlog`".to_string())
 }
 
-fn thash(f: &Full, name: &str) -> Option<u64> {
+pub(crate) fn thash(f: &Full, name: &str) -> Option<u64> {
     f.tab_ops(name).and_then(|t| t.hash)
 }
 
-fn tdirty(f: &Full, name: &str) -> bool {
+pub(crate) fn tdirty(f: &Full, name: &str) -> bool {
     f.tab(name).is_some_and(|t| t.dirty)
 }
 
@@ -332,7 +332,7 @@ fn tab_hashes(f: &Full) -> Vec<(String, u64)> {
 }
 
 /// 失敗の detail 用の要約（数・真偽・ID だけ。内容は含めない）
-fn wb(f: &Full) -> String {
+pub(crate) fn wb(f: &Full) -> String {
     let r = f.recovery.map_or("none".to_string(), |r| {
         format!(
             "enabled={} dir={} entries={} armed={} fires={} writes={} removes={} failures={} pending={} in_flight={} candidates={} scan_done={}",
@@ -352,7 +352,7 @@ fn qms(t0: i64) -> f64 {
     proc::qpc_ms(t0, proc::qpc())
 }
 
-fn pause(ms: u64) {
+pub(crate) fn pause(ms: u64) {
     sleep(Duration::from_millis(ms));
 }
 
@@ -388,7 +388,12 @@ fn settle(
 }
 
 /// 今から `ms` 以内に `pred` が成り立つまで待つ
-fn wait_f(ed: &Ed, ms: u64, what: &str, pred: impl FnMut(&Full) -> bool) -> Result<Full, String> {
+pub(crate) fn wait_f(
+    ed: &Ed,
+    ms: u64,
+    what: &str,
+    pred: impl FnMut(&Full) -> bool,
+) -> Result<Full, String> {
     settle(ed, proc::qpc(), ms, what, pred).map(|r| r.0)
 }
 
@@ -419,7 +424,7 @@ fn hold(
 }
 
 /// 退避が済むまで（`writes` が `from` より増え、書く物が残っていない）
-fn wait_written(ed: &Ed, from: u64, ms: u64) -> Result<Full, String> {
+pub(crate) fn wait_written(ed: &Ed, from: u64, ms: u64) -> Result<Full, String> {
     wait_f(ed, ms, "the snapshot is written", |f| {
         f.recovery
             .is_some_and(|r| r.writes > from && r.pending == 0 && r.in_flight == 0)
@@ -431,7 +436,7 @@ fn wait_written(ed: &Ed, from: u64, ms: u64) -> Result<Full, String> {
 
 /// 同じデータ領域でもう 1 つ IDE を起動する（`LOCALAPPDATA` を渡す）。最前面にできなくても続ける
 /// （復元の確認が出ているときは、メインのウィンドウは前面に来られない）
-fn launch<'a>(
+pub(crate) fn launch<'a>(
     exe: &Path,
     shots: Option<&'a Path>,
     area: &DataArea,
@@ -470,12 +475,12 @@ fn launch<'a>(
 }
 
 /// 強制終了（`TerminateProcess`）して片付ける
-fn kill(ed: Ed) {
+pub(crate) fn kill(ed: Ed) {
     ed.ide.terminate();
     drop(ed);
 }
 
-fn quiet_menu(ed: &Ed) -> Result<(), String> {
+pub(crate) fn quiet_menu(ed: &Ed) -> Result<(), String> {
     // TaskDialog への Alt+キーの後の Alt の離しで、メインのウィンドウのメニューバーが選択状態になりうる（Esc で解ける）
     ed.fg()?;
     input::tap(VK_ESCAPE);
@@ -483,14 +488,14 @@ fn quiet_menu(ed: &Ed) -> Result<(), String> {
     Ok(())
 }
 
-fn typ(ed: &Ed, text: &str) -> Result<(), String> {
+pub(crate) fn typ(ed: &Ed, text: &str) -> Result<(), String> {
     ed.fg()?;
     focus_editor(ed)?;
     input::type_text(text);
     Ok(())
 }
 
-fn activate(ed: &Ed, name: &str) -> Result<Full, String> {
+pub(crate) fn activate(ed: &Ed, name: &str) -> Result<Full, String> {
     let f = ed.full()?;
     if f.is_active(name) && !f.busy() {
         return Ok(f);
@@ -503,7 +508,7 @@ fn activate(ed: &Ed, name: &str) -> Result<Full, String> {
 }
 
 /// タブ `name` をアクティブにして `text` を入力し、内容が変わって未保存になるまで待つ（その時の probe）
-fn edit_tab(ed: &Ed, name: &str, text: &str) -> Result<Full, String> {
+pub(crate) fn edit_tab(ed: &Ed, name: &str, text: &str) -> Result<Full, String> {
     let before = activate(ed, name)?.p.hash;
     typ(ed, text)?;
     wait_f(ed, WAIT_MS, "typing changes the document", |f| {
@@ -512,7 +517,7 @@ fn edit_tab(ed: &Ed, name: &str, text: &str) -> Result<Full, String> {
 }
 
 /// Ctrl+O でファイルを開き、そのタブがアクティブで読み込みが済むまで待つ
-fn open_file(ed: &Ed, path: &Path, name: &str) -> Result<Full, String> {
+pub(crate) fn open_file(ed: &Ed, path: &Path, name: &str) -> Result<Full, String> {
     ed.fg()?;
     input::chord(Mods::CTRL, VK_O);
     dialog::pick(&ed.ide, path)?;
@@ -534,7 +539,7 @@ fn alt_is_free(vk: VIRTUAL_KEY) -> bool {
 }
 
 /// C-003 の［復元する］：Alt+R（他のアプリが Alt+R を横取りしているなら、既定のボタンの Enter）
-fn press_restore(ed: &Ed) {
+pub(crate) fn press_restore(ed: &Ed) {
     pause(150); // 表示とアクセラレーターの有効化が落ち着くのを待つ
     if alt_is_free(VK_R) {
         Answer::Alt(VK_R).send(&ed.ide);
@@ -561,14 +566,14 @@ fn press_later(ed: &Ed) {
 }
 
 /// 起動して、C-003 が（残り `n` 件で）出るまで
-fn wait_c003(ed: &Ed, n: u64, ms: u64) -> Result<Full, String> {
+pub(crate) fn wait_c003(ed: &Ed, n: u64, ms: u64) -> Result<Full, String> {
     wait_f(ed, ms, &format!("C-003 with {n} candidate(s) left"), |f| {
         f.dialog_is("C-003") && f.recovery.is_some_and(|r| r.candidates == n)
     })
 }
 
 /// 確認が終わり（ダイアログなし・走査の完了）、タブが `tabs` 個になるまで
-fn wait_restored(ed: &Ed, tabs: usize) -> Result<Full, String> {
+pub(crate) fn wait_restored(ed: &Ed, tabs: usize) -> Result<Full, String> {
     wait_f(ed, LONG_MS, "the restore finishes", |f| {
         f.dialog.is_none() && f.tabs.len() == tabs && f.recovery.is_some_and(|r| r.scan_done)
     })
@@ -582,7 +587,7 @@ fn wait_scan_done(ed: &Ed) -> Result<Full, String> {
 }
 
 /// 「`ms` の間 C-003 が出ない」ことを確かめ、最後の probe を返す。走査が終わっていること
-fn expect_no_dialog(ed: &Ed, ms: u64, what: &str) -> Result<Full, String> {
+pub(crate) fn expect_no_dialog(ed: &Ed, ms: u64, what: &str) -> Result<Full, String> {
     let f = wait_f(ed, LONG_MS, what, |f| {
         f.recovery.is_some_and(|r| r.scan_done)
     })?;
@@ -593,7 +598,7 @@ fn expect_no_dialog(ed: &Ed, ms: u64, what: &str) -> Result<Full, String> {
 }
 
 /// 編集して退避が済むまで待つ（`name` のタブに `text` を入力）。（退避の後の probe）
-fn edit_and_snapshot(ed: &Ed, name: &str, text: &str) -> Result<Full, String> {
+pub(crate) fn edit_and_snapshot(ed: &Ed, name: &str, text: &str) -> Result<Full, String> {
     let w0 = rcv(&ed.full()?)?.writes;
     edit_tab(ed, name, text)?;
     wait_written(ed, w0, SNAP_MS + 2000)
@@ -1472,7 +1477,7 @@ fn group_j(exe: &Path, shots: Option<&Path>, out: &mut Vec<Step>) -> Result<(), 
 fn e225(exe: &Path, shots: Option<&Path>) -> R {
     let rc = RcDir::create()?;
     let area = DataArea::new()?;
-    let mut ed = launch(exe, shots, &area, &[])?;
+    let ed = launch(exe, shots, &area, &[])?;
     open_file(&ed, &rc.path("a.rs"), "a.rs")?;
     // 退避済みのタブ（さらに入力して、退避は古い状態）＋入力の直後の新規タブ
     edit_and_snapshot(&ed, "a.rs", "first")?;
@@ -1489,11 +1494,12 @@ fn e225(exe: &Path, shots: Option<&Path>) -> R {
     if f.recovery.is_some_and(|r| r.pending == 0) {
         return Err("the test needs unsaved changes that are not backed up yet (pending=0): typing was too slow".into());
     }
-    // × で閉じる（未保存の確認は無い：単位 #14 まで）
-    if !ed.ide.close() {
-        return Err("the IDE did not exit by itself".into());
+    // 未保存のまま閉じても内容を残すのは OS のセッションの終了だけ（単位 #14 から × は C-001 を出す）。
+    // ログオフを再現する：WM_QUERYENDSESSION（未退避のタブを書く）→ プロセスの終了
+    if !input::send_query_end_session(ed.ide.hwnd)? {
+        return Err("WM_QUERYENDSESSION returned FALSE".into());
     }
-    drop(ed);
+    kill(ed);
     let ed = launch(exe, shots, &area, &[])?;
     wait_c003(&ed, 2, LONG_MS)?;
     press_restore(&ed);
@@ -1510,7 +1516,7 @@ fn e225(exe: &Path, shots: Option<&Path>) -> R {
         ));
     }
     kill(ed);
-    Ok("a backed-up tab (edited again afterwards) and a never-backed-up new tab, then x: restart shows C-003 (2); after two Alt+R both tabs equal the state just before the close".into())
+    Ok("a backed-up tab (edited again afterwards) and a never-backed-up new tab, then session end (QUERYENDSESSION + kill): restart shows C-003 (2); after two Alt+R both tabs equal the state just before the close".into())
 }
 
 // ---------------------------------------------------------------------------------------------

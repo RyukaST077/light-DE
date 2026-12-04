@@ -30,5 +30,5 @@ Claude Code 向けのプロジェクトガイド。
 <!-- SPECKIT START -->
 ## Active Spec Kit Feature
 
-- Implementation plan: `specs/014-settings-theme-font/plan.md`
+- Implementation plan: `specs/015-exit-multi-instance/plan.md`
 <!-- SPECKIT END -->

@@ -43,6 +43,7 @@ use ulide_ui::{
     Notice, QuickOpen, Shell, StatusDoc, TabItem, Theme, TreeView,
 };
 
+use crate::exit_flow;
 use crate::file_flow::{
     AfterSave, CLOSE_CONFIRM_TAG, DialogTag, Effect, FileFlow, FlowIn, OpenFrom, SaveOutcomeKind,
 };
@@ -121,6 +122,8 @@ pub struct AppState {
     pub tabs: Tabs,
     /// タブを閉じる流れ。同時に 1 つ（M-32）。実行中の `TabClose*` は無視する。
     pub close_flow: Option<TabCloseFlow>,
+    /// アプリの終了の確認の流れ（単位 #14：C-001・C-002）。同時に 1 つ。
+    pub(crate) exit_flow: Option<ulide_core::close_flow::ExitFlow>,
     /// 表示中の C-004 の対象のタブ（probe の `dialog_target`）。
     pub dialog_target: Option<TabId>,
     /// ファイル操作の状態機械。
@@ -184,6 +187,11 @@ impl AppState {
     /// 現在の UTC（unix ミリ秒）。ログの記録に使う。
     pub(crate) fn now_ms(&self) -> u64 {
         self.clock.now_unix_ms()
+    }
+
+    /// ダイアログが要求中・表示中か（終了の要求を受けるかの判断：単位 #14）。
+    pub(crate) fn has_any_dialog(&self) -> bool {
+        !self.dialogs.is_empty()
     }
 
     /// ダイアログを要求し、probe 用の記録（`PendingDialog`）を積む（`AppHandler::request_dialog` と同じ。単位 #12）。
@@ -268,6 +276,7 @@ impl AppState {
             shell: Shell::new(theme),
             tabs: Tabs::with_startup(Eol::Lf),
             close_flow: None,
+            exit_flow: None,
             dialog_target: None,
             flow: FileFlow::new(paths.clone()),
             workers: None,
@@ -487,7 +496,7 @@ impl AppHandler {
     /// アクティブな文書の表示用の値（ステータスバー・タイトル）を合わせる。変わったものだけ無効化・設定する
     /// （R-12。`set_status_doc` は同じ値なら何もしない）。`invalidate` が false なら呼び出し側が全体を
     /// 無効化する。タブが無いときのタイトルは製品名だけ（A-006）。タブバーは触らない（`tabs_sync`）。
-    fn sync_doc(&mut self, win: &dyn Window, invalidate: bool) {
+    pub(crate) fn sync_doc(&mut self, win: &dyn Window, invalidate: bool) {
         let st = &mut self.state;
         let (doc, title) = match st.tabs.active() {
             Some(t) => {
@@ -758,7 +767,7 @@ impl AppHandler {
         }
         let active = self.state.tabs.active_id();
         match cmd {
-            Command::AppExit => self.close(win),
+            Command::AppExit => exit_flow::start(self, win),
             Command::AppSettings => settings_flow::open_dialog(self, win),
             Command::FileNew => self.flow_in(FlowIn::CmdNew, win),
             Command::FileOpen => self.flow_in(FlowIn::CmdOpen, win),
@@ -876,8 +885,9 @@ impl AppHandler {
         }
     }
 
-    /// ワーカーを止めてからウィンドウを閉じる（未保存の確認は単位 #14：この単位は出さない）。
-    fn close(&mut self, win: &dyn Window) {
+    /// ワーカーを止めてからウィンドウを閉じる（確認は `exit_flow` が済ませている）。
+    /// `discard`：「保存せずに終了」。退避を残さず自分のフォルダを消す（BRL-006）。
+    pub(crate) fn close(&mut self, win: &dyn Window, discard: bool) {
         self.state.watch.shutdown();
         // 実行中のターミナルへ終了を頼む（待つのは `main` のループの後：A-006、TF28）
         terminal_flow::shutdown(&mut self.state);
@@ -885,7 +895,7 @@ impl AppHandler {
         // ワーカーが無く未保存も無ければ何もしない。
         let st = &mut self.state;
         let (workers, now_ms) = (st.workers.is_some(), st.now_ms());
-        let jobs = st.recovery.before_close(&st.tabs, workers, now_ms);
+        let jobs = st.recovery.before_close(&st.tabs, workers, now_ms, discard);
         for job in jobs {
             self.submit(win, job);
         }
@@ -1175,6 +1185,9 @@ impl AppHandler {
 
     /// 「保存して閉じる」の保存が終わった：閉じる流れへ応答する（保存中の編集が残っていれば閉じない：C07）。
     fn on_save_finished(&mut self, tab: TabId, outcome: SaveOutcomeKind, win: &dyn Window) {
+        if exit_flow::on_save_finished(self, win, tab, outcome) {
+            return;
+        }
         if self.state.close_flow.is_none_or(|f| f.tab() != tab) {
             return;
         }
@@ -1302,7 +1315,7 @@ impl AppHandler {
     /// IME へ、入力の領域（有効・無効）とキャレットの位置を合わせる。各ハンドラーの呼び出しの終わりに呼ぶ。
     /// 値が変わったときだけ OS（`win.ime()`）を呼ぶ（R-10・R-11）。Shift+F10 のメニューの位置のために、
     /// `Shell` にはキャレットの矩形を毎回渡す（メモリへの代入だけ）。
-    fn sync_ime(&mut self, win: &dyn Window) {
+    pub(crate) fn sync_ime(&mut self, win: &dyn Window) {
         let st = &mut self.state;
         // ファイル名検索の表示中は入力欄（領域・タブの有無によらない：単位 #8）
         if let Some(qo) = st.quick_open.as_ref() {
@@ -1474,6 +1487,9 @@ impl WindowHandler for AppHandler {
     }
 
     fn key_down(&mut self, win: &dyn Window, e: KeyEvent) -> bool {
+        if exit_flow::blocks_input(&self.state) {
+            return true;
+        }
         self.dismiss_tooltip(win);
         // ファイル名検索の表示中はこの画面が受ける（検索バーより前。Alt+F4・F6 だけ従来へ：単位 #8 の R-09）
         if workspace_flow::qo_key(self, win, &e) {
@@ -1534,6 +1550,9 @@ impl WindowHandler for AppHandler {
     }
 
     fn key_up(&mut self, win: &dyn Window, e: KeyEvent) -> bool {
+        if exit_flow::blocks_input(&self.state) {
+            return true;
+        }
         let ctx = self.ctx();
         let res = self.state.shell.on_key_up(&e, &ctx);
         let handled = self.apply_input(res, win);
@@ -1542,6 +1561,9 @@ impl WindowHandler for AppHandler {
     }
 
     fn char_input(&mut self, win: &dyn Window, text: &str) {
+        if exit_flow::blocks_input(&self.state) {
+            return;
+        }
         self.dismiss_tooltip(win);
         if workspace_flow::qo_char(self, win, text) {
             self.sync_ime(win);
@@ -1574,6 +1596,9 @@ impl WindowHandler for AppHandler {
     }
 
     fn mouse(&mut self, win: &dyn Window, e: MouseEvent) {
+        if exit_flow::blocks_input(&self.state) {
+            return;
+        }
         // ファイル名検索の表示中：画面の上はこの画面。外の押下は閉じてから従来の経路へ（A-010：単位 #8）
         if workspace_flow::qo_mouse(self, win, &e) {
             self.sync_ime(win);
@@ -1754,6 +1779,9 @@ impl WindowHandler for AppHandler {
     }
 
     fn ime(&mut self, win: &dyn Window, ev: ImeEvent) {
+        if exit_flow::blocks_input(&self.state) {
+            return;
+        }
         let st = &mut self.state;
         // 持ち主が閉じた変換：確定は捨てる。`End` で終わり
         if st.ime_orphan {
@@ -2034,10 +2062,14 @@ impl WindowHandler for AppHandler {
             hover: bar.hover,
             tooltip: bar.tooltip,
             dialog_target: st.dialog_target.map(|t| t.0),
+            exiting: exit_flow::probe_code(st),
         })
     }
 
     fn menu_result(&mut self, win: &dyn Window, r: MenuOutcome) {
+        if exit_flow::blocks_input(&self.state) {
+            return;
+        }
         self.state.tree_popup = None;
         // 変換中なら確定を依頼する（後回し。確定文字列は持ち主のタブへ届く：FR-020）
         if self.state.view.is_composing() {
@@ -2050,7 +2082,7 @@ impl WindowHandler for AppHandler {
     }
 
     fn close_requested(&mut self, win: &dyn Window) {
-        self.close(win);
+        exit_flow::start(self, win);
     }
 
     /// `WM_QUERYENDSESSION`（S-29、M-021）：ダイアログなしで、まだ退避していない未保存のタブを UI スレッドで
@@ -2077,6 +2109,10 @@ impl WindowHandler for AppHandler {
     fn dialog_done(&mut self, win: &dyn Window, tag: u32, result: DialogResult) {
         if let Some(i) = self.state.dialogs.iter().position(|p| p.tag == tag) {
             self.state.dialogs.remove(i);
+        }
+        // 終了の確認（単位 #14：tag 19・20）
+        if exit_flow::dialog_done(self, win, tag, &result) {
+            return;
         }
         // 設定画面（単位 #14：tag 18）
         if tag == messages::SETTINGS_TAG {
@@ -3205,7 +3241,7 @@ mod tests {
         .with_errlog(log.clone())
         .with_clock(Arc::new(UtcClock));
         let w = FakeWindow::default();
-        h.close(&w);
+        h.close(&w, false);
         assert!(!log.stats().thread);
         assert_eq!(log.stats().records, 0);
         assert!(h.state.now_ms() > 0);
@@ -6949,6 +6985,11 @@ c", 1, 1, false,
         h.dispatch(Command::EditCopy, &w);
         assert!(log.stats().thread);
         h.close_requested(&w);
+        h.dialog_done(
+            &w,
+            messages::EXIT_UNSAVED_TAG,
+            DialogResult::Button(messages::BTN_DISCARD_EXIT),
+        );
         // `close` が待つので、ここでは待たずに追記されている
         assert!(
             fs.appended().join("").contains("alloc_failed"),

@@ -61,6 +61,13 @@
 ### 4.7 フローの排他
 - 同時に進むフローは 1 つ。フロー中に別の閉じる・終了の指示が来たら無視する（仮置き M-32: 確認ダイアログの多重表示と保存の二重実行を防ぐ）。保存中（`SaveTab` の完了待ち）はメインウィンドウの入力を受け付けない（SCR-005 §5）。
 
+### 4.8 単位 #14 の実装の注記（specs/015-exit-multi-instance）
+- §5 の `Step`・`Answer` は 1 つにまとめず、終了用に `ExitStep`（`AskUnsaved(Vec<TabId>)`・`SaveTab`・`AskRunning`・`Terminate { discard }`・`Abort`）と `ExitAnswer`（`SaveAnd`・`DiscardAnd`・`Proceed`・`Cancel`・`Saved { still_dirty }`・`SaveFailed`・`SaveCancelled`）を分けた。`AskUnsaved` はタブの ID だけ（C-001 の行は M-002 が作る）、`AskRunning` は引数なし（子プロセスの名前は M-002 が `running_children()` で取る）。実行中かどうかは `start(unsaved, running)`・`on_answer(answer, running)` の `running: bool` で毎回受け取る（core はターミナルを知らない：research R-01）。
+- §4.2 の「全タブに `discard_on_exit = true`」は、流れの中の `discard` 1 つで持ち、`Terminate { discard: true }` のときだけ M-014 の後始末で自分の退避フォルダを消す（`before_close(.., discard)`）。キャンセル（`Abort`）では何も消さない（R-08）。
+- §4.3 の「ウィンドウを非表示にする」は `win.close()`（ウィンドウの破棄）で満たし、ターミナルの終了待ちは `main` のループの後の `wait_active(3_500)`（単位 #12）のまま（R-03）。
+- §4.7：終了の指示は、終了の流れ・タブを閉じる流れの最中、またはダイアログ（設定画面を含む）が要求中・表示中なら無視する。保存の完了待ちの間はキー・マウス・メニュー・IME の入力を捨てる（R-05、R-06）。
+- 表駆動テスト X01〜X16（contracts/core-exit.md）。
+
 ## 5. 内部構造
 ```rust
 pub enum Step {

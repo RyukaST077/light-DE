@@ -560,13 +560,20 @@ pub fn close_ide(ide: &mut Ide, win: &ProbeWindow) -> bool {
             return true;
         }
         let again = answered.is_none_or(|t| t.elapsed() > Duration::from_secs(1));
-        if again
-            && win
-                .probe_full(ide.hwnd, 0)
-                .is_some_and(|p| p.dialog_is("C-004"))
-        {
-            Answer::ALT_N.send(ide);
-            answered = Some(Instant::now());
+        // C-004（タブ）・C-001（終了の未保存：単位 #14）は「保存せずに」、C-002（実行中のコマンド）は「終了する」
+        let p = if again {
+            win.probe_full(ide.hwnd, 0)
+        } else {
+            None
+        };
+        if let Some(p) = p {
+            if p.dialog_is("C-004") || p.dialog_is("C-001") {
+                Answer::ALT_N.send(ide);
+                answered = Some(Instant::now());
+            } else if p.dialog_is("C-002") {
+                Answer::Alt(VK_E).send(ide);
+                answered = Some(Instant::now());
+            }
         }
     }
     ide.terminate();

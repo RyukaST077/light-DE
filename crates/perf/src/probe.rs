@@ -142,6 +142,8 @@ pub struct Full {
     pub tooltip: Option<u64>,
     /// 表示中の C-004 などの対象のタブ
     pub dialog_target: Option<u64>,
+    /// 単位 #14：終了の流れ（0＝なし、1＝未保存の確認 C-001、2＝保存中、3＝実行中の確認 C-002）。無ければ 0
+    pub exiting: u8,
     /// 単位 #5：IME の状態。古い IDE・`ime` の無い応答では既定値
     pub ime: ImeProbe,
     /// 単位 #6：構文ハイライトの状態。古い IDE・`syntax` の無い応答では None
@@ -726,6 +728,7 @@ pub fn parse_full(json: &str) -> Option<Full> {
         hover: parse_hover(json),
         tooltip: json_u64(json, "tooltip"),
         dialog_target: json_u64(json, "dialog_target"),
+        exiting: json_u64(json, "exiting").map_or(0, |v| v as u8),
         ime: parse_ime(json),
         syntax: parse_syntax(json),
         find: parse_find(json),
@@ -1677,6 +1680,11 @@ mod tests {
         let f = parse_full(&j).expect("parse");
         assert!(f.tabs.is_empty() && f.active.is_none() && f.doc.is_none());
         assert!(f.hover.is_none() && f.tooltip.is_none() && f.dialog_target.is_none());
+        assert_eq!(f.exiting, 0); // 無ければ 0（単位 #14）
+        let with =
+            parse_full(&TABS.replace("\"dialog_target\":2}", "\"dialog_target\":2,\"exiting\":3}"))
+                .expect("parse");
+        assert_eq!(with.exiting, 3);
         assert!(!f.tabbar.arrows);
         assert_eq!(f.tabbar.view, (1, 2, 3, 4));
         // 単位 #3 までの応答でも読める

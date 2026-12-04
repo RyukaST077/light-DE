@@ -747,13 +747,23 @@ impl RecoveryFlow {
     /// 終了の前（`workers.shutdown()` の前に出す：R-10、A-005）。未保存が無ければ `Finish{keep:false}`
     /// （フォルダを消す）。あれば、まだ退避していないタブの `SnapshotBatch` → `Finish{keep:true}`（次の起動で
     /// 復元する）。ワーカーが無く未保存も無ければ何も作らない。
-    pub(crate) fn before_close(&mut self, tabs: &Tabs, workers: bool, now_ms: u64) -> Vec<Job> {
+    pub(crate) fn before_close(
+        &mut self,
+        tabs: &Tabs,
+        workers: bool,
+        now_ms: u64,
+        discard: bool,
+    ) -> Vec<Job> {
         if std::mem::replace(&mut self.closing, true) {
             return Vec::new();
         }
         let dirty = tabs.iter().any(Tab::is_dirty);
         if !dirty && !workers {
             return Vec::new();
+        }
+        // 「保存せずに終了」：退避は残さず自分のフォルダを消す（BRL-006）
+        if discard {
+            return vec![self.job(RecoveryJob::Finish { keep: false })];
         }
         let mut jobs = Vec::new();
         if dirty {
@@ -2063,6 +2073,28 @@ mod tests {
         assert!(!fs.exists(&recovery_root()), "空の recovery も消す");
     }
 
+    /// RF20（`before_close`）：「保存せずに終了」は退避せず `Finish{keep:false}` だけ（BRL-006）。
+    /// 2 回目は何も出さない。未保存もワーカーも無ければ discard でも何も作らない。
+    #[test]
+    fn rf20_before_close_discard_only_finishes_without_keeping() {
+        let (mut h, w, _fs) = setup();
+        h.char_input(&w, "unsaved");
+        let st = &mut h.state;
+        let jobs = st.recovery.before_close(&st.tabs, false, 1, true);
+        assert!(matches!(
+            jobs_of(&jobs)[..],
+            [RecoveryJob::Finish { keep: false }]
+        ));
+        assert!(st.recovery.before_close(&st.tabs, true, 1, true).is_empty());
+        let (mut h, _w, _fs) = setup();
+        let st = &mut h.state;
+        assert!(
+            st.recovery
+                .before_close(&st.tabs, false, 1, true)
+                .is_empty()
+        );
+    }
+
     /// RF17（`before_close` の戻り）：ワーカーがあるときだけ `Finish{keep:false}`、無ければ何も作らない、
     /// 2 回目は出さない。
     #[test]
@@ -2070,14 +2102,22 @@ mod tests {
         let (mut h, _w, _fs) = setup();
         let st = &mut h.state;
         // 未保存なし・ワーカーなし：何もしない（ストアも作らない）
-        assert!(st.recovery.before_close(&st.tabs, false, 1).is_empty());
+        assert!(
+            st.recovery
+                .before_close(&st.tabs, false, 1, false)
+                .is_empty()
+        );
         assert!(st.recovery.store.is_none());
         // 2 回目は何も出さない
-        assert!(st.recovery.before_close(&st.tabs, true, 1).is_empty());
+        assert!(
+            st.recovery
+                .before_close(&st.tabs, true, 1, false)
+                .is_empty()
+        );
 
         let (mut h, _w, _fs) = setup();
         let st = &mut h.state;
-        let jobs = st.recovery.before_close(&st.tabs, true, 1);
+        let jobs = st.recovery.before_close(&st.tabs, true, 1, false);
         assert!(matches!(
             jobs_of(&jobs)[..],
             [RecoveryJob::Finish { keep: false }]
@@ -2095,7 +2135,8 @@ mod tests {
         let b = h.state.tabs.active_id().unwrap();
         assert_eq!(probe(&h).pending, 1);
         let dir = own_dir(&h);
-        h.close_requested(&w);
+        // 確認（C-001）を経ずに閉じる経路（`close_requested` は確認を出す：単位 #14）
+        h.close(&w, false);
         assert_eq!(w.close_requests.get(), 1);
         assert!(fs.exists(&dir.join(format!("tab-{}.bin", a.0))));
         assert_eq!(
@@ -2116,7 +2157,7 @@ mod tests {
         h.char_input(&w, "second");
         let b = h.state.tabs.active_id().unwrap();
         let st = &mut h.state;
-        let jobs = st.recovery.before_close(&st.tabs, true, 7);
+        let jobs = st.recovery.before_close(&st.tabs, true, 7, false);
         let js = jobs_of(&jobs);
         assert_eq!(js.len(), 2);
         let RecoveryJob::SnapshotBatch { items, now_ms } = js[0] else {
@@ -2134,7 +2175,7 @@ mod tests {
         let (mut h, w, fs) = setup();
         h.char_input(&w, "only");
         assert!(h.state.workers.is_none());
-        h.close_requested(&w);
+        h.close(&w, false);
         let id = h.state.tabs.active_id().unwrap();
         let dir = kept_dir(&fs);
         assert_eq!(
@@ -2189,7 +2230,7 @@ mod tests {
         assert_eq!(probe(&h).writes, 1);
         assert!(w.dialogs.borrow().is_empty());
         let st = &mut h.state;
-        let jobs = st.recovery.before_close(&st.tabs, false, 1);
+        let jobs = st.recovery.before_close(&st.tabs, false, 1, false);
         assert!(matches!(
             jobs_of(&jobs)[..],
             [RecoveryJob::Finish { keep: true }]

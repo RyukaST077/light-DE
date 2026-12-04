@@ -1,4 +1,4 @@
-//! `ulide-perf paintprof --scenario find|page|tab [--samples 100] [--gap <ms>] [--warm none|pin|sibling|other]
+//! `ulide-perf paintprof --scenario find|page|tab|type [--samples 100] [--gap <ms>] [--warm none|pin|sibling|other]
 //! [--no-dup] [--exe <path>]`（specs/012-fast-full-repaint/contracts/perf-cli.md §2）。
 //!
 //! IDE を `ULIDE_PERF_INPUT_LOG` と `ULIDE_PERF_PAINT_LOG` 付きで起動し、`findperf` の sync・`latency --page`・
@@ -31,6 +31,8 @@ pub enum Scenario {
     Find,
     Page,
     Tab,
+    /// 文字入力（`latency` の既定と同じ準備・標本。単位 #14：画面の取り込みが使えないときの代わりの測り方）
+    Type,
 }
 
 impl Scenario {
@@ -39,6 +41,7 @@ impl Scenario {
             Scenario::Find => "find",
             Scenario::Page => "page",
             Scenario::Tab => "tab",
+            Scenario::Type => "type",
         }
     }
     /// 既定の入力の間隔（ms）。page・tab はこれに 0〜16 ms の揺らぎが付く
@@ -107,7 +110,8 @@ pub fn parse_args(a: &[String]) -> Result<Option<Args>, String> {
                     "find" => Scenario::Find,
                     "page" => Scenario::Page,
                     "tab" => Scenario::Tab,
-                    o => return Err(format!("--scenario: find, page or tab expected: {o}")),
+                    "type" => Scenario::Type,
+                    o => return Err(format!("--scenario: find, page, tab or type expected: {o}")),
                 })
             }
             "--samples" => {
@@ -134,7 +138,7 @@ pub fn parse_args(a: &[String]) -> Result<Option<Args>, String> {
             o => return Err(format!("unknown argument for 'paintprof': {o}")),
         }
     }
-    let scenario = scenario.ok_or("paintprof needs --scenario find|page|tab")?;
+    let scenario = scenario.ok_or("paintprof needs --scenario find|page|tab|type")?;
     Ok(Some(Args {
         scenario,
         samples,
@@ -775,7 +779,7 @@ fn run_inner(args: &Args, exe: &Path, in_log: &Path, paint_log: &Path) -> Result
             let (from, to) = r?;
             (from, to, gdi)
         }
-        Scenario::Page | Scenario::Tab => {
+        Scenario::Page | Scenario::Tab | Scenario::Type => {
             let mut ide = proc::launch_with_env(exe, &env)?;
             let r = {
                 let mut opts = SampleOpts {
@@ -786,6 +790,8 @@ fn run_inner(args: &Args, exe: &Path, in_log: &Path, paint_log: &Path) -> Result
                 };
                 if args.scenario == Scenario::Page {
                     latency::page_scenario(&mut ide, args.samples, &mut opts)
+                } else if args.scenario == Scenario::Type {
+                    latency::type_scenario(&mut ide, args.samples, &mut opts)
                 } else {
                     latency::tab_scenario(&mut ide, args.samples, &mut opts)
                 }

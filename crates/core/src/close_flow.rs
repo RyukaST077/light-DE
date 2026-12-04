@@ -2,6 +2,11 @@
 //!
 //! 1 つのタブを閉じるときの確認 → 保存 → 閉じる、の状態機械。OS・GUI に触れず、次にすることを `Step` で返す。
 //! 状態と合わない入力は `Abort`（防御）。
+//!
+//! 単位 #14（M-016 §4.1〜§4.4）：アプリ終了の流れ `ExitFlow`（未保存の確認 C-001 → 全タブ保存 →
+//! 実行中コマンドの確認 C-002 → 終了）。次にすることを `ExitStep` で返し、不正な入力は `Abort`。
+
+use std::collections::VecDeque;
 
 use crate::tabs::TabId;
 
@@ -141,6 +146,179 @@ pub fn terminal_close(state: TermCloseState, running: Option<bool>) -> TermClose
             Some(false) => TermCloseStep::CloseNow,
             Some(true) | None => TermCloseStep::Ask,
         },
+    }
+}
+
+/// アプリ終了の流れで、呼び出し側（controller）が次にすること（M-016 §4.1〜§4.4、単位 #14）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExitStep {
+    /// 「未保存の変更があります」（C-001）を出す。対象はタブバー順
+    AskUnsaved(Vec<TabId>),
+    /// 1 タブの保存を始める（結果は `Saved`／`SaveFailed`／`SaveCancelled` で返す）
+    SaveTab(TabId),
+    /// 「実行中のコマンドがあります」（C-002）を出す
+    AskRunning,
+    /// 終了する。`discard` は未保存の変更を破棄して終了するか
+    Terminate { discard: bool },
+    /// 終了をやめる
+    Abort,
+}
+
+/// 呼び出し側からの応答。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitAnswer {
+    /// C-001：すべて保存して終了
+    SaveAnd,
+    /// C-001：保存せずに終了
+    DiscardAnd,
+    /// C-002：終了する
+    Proceed,
+    /// C-001／C-002：キャンセル
+    Cancel,
+    /// 保存が完了した。`still_dirty` は保存中の編集が残っているか
+    Saved { still_dirty: bool },
+    /// 保存に失敗した
+    SaveFailed,
+    /// 保存をキャンセルした（保存先の選択・上書き・外部変更の確認など）
+    SaveCancelled,
+}
+
+/// 終了の流れの段階。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitPhase {
+    /// C-001 の応答待ち
+    AskingUnsaved,
+    /// 1 タブを保存中
+    Saving,
+    /// C-002 の応答待ち
+    AskingRunning,
+    /// 終わった
+    Done,
+}
+
+/// アプリ終了の流れ（BRL-006 C1〜C4）。同時に 1 つだけ。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExitFlow {
+    phase: ExitPhase,
+    /// まだ保存していないタブ（タブバー順）
+    pending: VecDeque<TabId>,
+    /// 保存中のタブ
+    current: Option<TabId>,
+    /// 保存せずに終了する指定を覚えておく（`AskingRunning` → `Proceed` で使う）
+    discard: bool,
+}
+
+impl ExitFlow {
+    /// 開始する。`unsaved` は確認が要るタブ（タブバー順）、`running` はターミナルでコマンド実行中か。
+    ///
+    /// - 未保存なし・実行なし → 即 `Terminate`（Done）
+    /// - 未保存なし・実行あり → `AskRunning`
+    /// - 未保存あり → `AskUnsaved`
+    pub fn start(unsaved: Vec<TabId>, running: bool) -> (ExitFlow, ExitStep) {
+        let mut f = ExitFlow {
+            phase: ExitPhase::Done,
+            pending: VecDeque::new(),
+            current: None,
+            discard: false,
+        };
+        let step = if !unsaved.is_empty() {
+            f.phase = ExitPhase::AskingUnsaved;
+            f.pending = unsaved.iter().copied().collect();
+            ExitStep::AskUnsaved(unsaved)
+        } else if running {
+            f.phase = ExitPhase::AskingRunning;
+            ExitStep::AskRunning
+        } else {
+            ExitStep::Terminate { discard: false }
+        };
+        (f, step)
+    }
+
+    /// 応答を受けて次の `ExitStep` を返す。`running` は「この応答の時点」の判定（再判定。使わない応答では無視）。
+    /// 状態と合わない入力は `Abort` にして終了する。
+    pub fn on_answer(&mut self, a: ExitAnswer, running: bool) -> ExitStep {
+        use ExitAnswer as A;
+        use ExitPhase as P;
+        match (self.phase, a) {
+            (P::AskingUnsaved, A::SaveAnd) => match self.pending.pop_front() {
+                Some(t) => self.begin_save(t),
+                None => self.finish_saving(running),
+            },
+            (P::AskingUnsaved, A::DiscardAnd) => {
+                self.discard = true;
+                self.ask_running_or_terminate(running)
+            }
+            (P::AskingUnsaved | P::AskingRunning, A::Cancel) => self.abort(),
+            (P::Saving, A::Saved { still_dirty: false }) => {
+                self.current = None;
+                match self.pending.pop_front() {
+                    Some(t) => self.begin_save(t),
+                    None => self.finish_saving(running),
+                }
+            }
+            // 保存中の編集を守る・失敗・キャンセルは終了しない
+            (P::Saving, A::Saved { still_dirty: true } | A::SaveFailed | A::SaveCancelled) => {
+                self.abort()
+            }
+            (P::AskingRunning, A::Proceed) => {
+                self.phase = P::Done;
+                ExitStep::Terminate {
+                    discard: self.discard,
+                }
+            }
+            _ => self.abort(),
+        }
+    }
+
+    /// 段階。
+    pub fn phase(&self) -> ExitPhase {
+        self.phase
+    }
+
+    /// 終わったか。
+    pub fn is_done(&self) -> bool {
+        self.phase == ExitPhase::Done
+    }
+
+    /// 保存中のタブ（`Saving` のときだけ `Some`）。
+    pub fn saving(&self) -> Option<TabId> {
+        if self.phase == ExitPhase::Saving {
+            self.current
+        } else {
+            None
+        }
+    }
+
+    fn begin_save(&mut self, t: TabId) -> ExitStep {
+        self.phase = ExitPhase::Saving;
+        self.current = Some(t);
+        ExitStep::SaveTab(t)
+    }
+
+    /// 全タブの保存が終わった：実行中なら C-002、でなければ終了（破棄なし）。
+    fn finish_saving(&mut self, running: bool) -> ExitStep {
+        self.current = None;
+        self.ask_running_or_terminate(running)
+    }
+
+    fn ask_running_or_terminate(&mut self, running: bool) -> ExitStep {
+        if running {
+            self.phase = ExitPhase::AskingRunning;
+            ExitStep::AskRunning
+        } else {
+            self.phase = ExitPhase::Done;
+            ExitStep::Terminate {
+                discard: self.discard,
+            }
+        }
+    }
+
+    fn abort(&mut self) -> ExitStep {
+        self.phase = ExitPhase::Done;
+        self.pending.clear();
+        self.current = None;
+        self.discard = false;
+        ExitStep::Abort
     }
 }
 
@@ -287,6 +465,233 @@ mod tests {
         ];
         for (id, state, running, want) in cases {
             assert_eq!(terminal_close(state, running), want, "{id}");
+        }
+    }
+
+    const A: TabId = TabId(1);
+    const B: TabId = TabId(2);
+
+    /// (名前, 未保存, 開始時 running, (応答, その時点の running) の列, ExitStep の列（開始を先頭に）)
+    type XCase = (
+        &'static str,
+        Vec<TabId>,
+        bool,
+        Vec<(ExitAnswer, bool)>,
+        Vec<ExitStep>,
+    );
+
+    #[test]
+    fn x01_to_x15_decision_table() {
+        use ExitAnswer::*;
+        use ExitStep::*;
+        let sv = Saved { still_dirty: false };
+        let cases: Vec<XCase> = vec![
+            (
+                "X01",
+                vec![],
+                false,
+                vec![],
+                vec![Terminate { discard: false }],
+            ),
+            (
+                "X02",
+                vec![],
+                true,
+                vec![(Proceed, true)],
+                vec![AskRunning, Terminate { discard: false }],
+            ),
+            (
+                "X03",
+                vec![],
+                true,
+                vec![(Cancel, true)],
+                vec![AskRunning, Abort],
+            ),
+            (
+                "X04",
+                vec![A],
+                false,
+                vec![(SaveAnd, false), (sv, false)],
+                vec![
+                    AskUnsaved(vec![A]),
+                    SaveTab(A),
+                    Terminate { discard: false },
+                ],
+            ),
+            (
+                "X05",
+                vec![A],
+                false,
+                vec![(DiscardAnd, false)],
+                vec![AskUnsaved(vec![A]), Terminate { discard: true }],
+            ),
+            (
+                "X06",
+                vec![A],
+                false,
+                vec![(Cancel, false)],
+                vec![AskUnsaved(vec![A]), Abort],
+            ),
+            (
+                "X07",
+                vec![A, B],
+                false,
+                vec![(SaveAnd, false), (sv, false), (sv, false)],
+                vec![
+                    AskUnsaved(vec![A, B]),
+                    SaveTab(A),
+                    SaveTab(B),
+                    Terminate { discard: false },
+                ],
+            ),
+            (
+                "X08",
+                vec![A, B],
+                false,
+                vec![(SaveAnd, false), (SaveFailed, false)],
+                vec![AskUnsaved(vec![A, B]), SaveTab(A), Abort],
+            ),
+            (
+                "X09",
+                vec![A, B],
+                false,
+                vec![(SaveAnd, false), (sv, false), (SaveCancelled, false)],
+                vec![AskUnsaved(vec![A, B]), SaveTab(A), SaveTab(B), Abort],
+            ),
+            (
+                "X10",
+                vec![A],
+                false,
+                vec![(SaveAnd, false), (Saved { still_dirty: true }, false)],
+                vec![AskUnsaved(vec![A]), SaveTab(A), Abort],
+            ),
+            (
+                "X11",
+                vec![A],
+                true,
+                vec![(DiscardAnd, true), (Proceed, true)],
+                vec![AskUnsaved(vec![A]), AskRunning, Terminate { discard: true }],
+            ),
+            (
+                "X12",
+                vec![A],
+                true,
+                vec![(DiscardAnd, true), (Cancel, true)],
+                vec![AskUnsaved(vec![A]), AskRunning, Abort],
+            ),
+            (
+                "X13",
+                vec![A],
+                true,
+                vec![(DiscardAnd, false)],
+                vec![AskUnsaved(vec![A]), Terminate { discard: true }],
+            ),
+            (
+                "X14",
+                vec![A],
+                true,
+                vec![(SaveAnd, true), (sv, true), (Proceed, true)],
+                vec![
+                    AskUnsaved(vec![A]),
+                    SaveTab(A),
+                    AskRunning,
+                    Terminate { discard: false },
+                ],
+            ),
+            (
+                "X15",
+                vec![A],
+                false,
+                vec![(SaveAnd, false), (sv, true)],
+                vec![AskUnsaved(vec![A]), SaveTab(A), AskRunning],
+            ),
+        ];
+        for (name, unsaved, running, answers, want) in cases {
+            let (mut f, first) = ExitFlow::start(unsaved, running);
+            let mut got = vec![first];
+            for (a, r) in answers {
+                got.push(f.on_answer(a, r));
+            }
+            assert_eq!(got, want, "{name}");
+            // 最後の Step が AskRunning 以外の「次の入力を待つ」ものでなければ終わっている
+            let waiting = matches!(
+                got.last(),
+                Some(ExitStep::AskRunning | ExitStep::AskUnsaved(_) | ExitStep::SaveTab(_))
+            );
+            assert_eq!(f.is_done(), !waiting, "{name} done");
+            assert_eq!(f.phase() == ExitPhase::Done, f.is_done(), "{name} phase");
+            if f.phase() != ExitPhase::Saving {
+                assert_eq!(f.saving(), None, "{name} saving");
+            }
+        }
+    }
+
+    #[test]
+    fn x07_phase_and_saving_progress() {
+        let sv = ExitAnswer::Saved { still_dirty: false };
+        let (mut f, _) = ExitFlow::start(vec![A, B], false);
+        assert_eq!(f.phase(), ExitPhase::AskingUnsaved);
+        assert_eq!(f.saving(), None);
+        f.on_answer(ExitAnswer::SaveAnd, false);
+        assert_eq!(f.phase(), ExitPhase::Saving);
+        assert_eq!(f.saving(), Some(A));
+        f.on_answer(sv, false);
+        assert_eq!(f.saving(), Some(B));
+        f.on_answer(sv, false);
+        assert_eq!(f.phase(), ExitPhase::Done);
+        assert_eq!(f.saving(), None);
+        // AskingRunning
+        let (g, _) = ExitFlow::start(vec![], true);
+        assert_eq!(g.phase(), ExitPhase::AskingRunning);
+        assert_eq!(g.saving(), None);
+    }
+
+    #[test]
+    fn x16_mismatched_inputs_abort_in_every_phase() {
+        use ExitAnswer::*;
+        let all = [
+            SaveAnd,
+            DiscardAnd,
+            Proceed,
+            Cancel,
+            Saved { still_dirty: false },
+            Saved { still_dirty: true },
+            SaveFailed,
+            SaveCancelled,
+        ];
+        // (段階, 不正な応答)
+        let bad: [(ExitPhase, ExitAnswer); 5] = [
+            (ExitPhase::AskingUnsaved, Saved { still_dirty: false }),
+            (ExitPhase::AskingUnsaved, Proceed),
+            (ExitPhase::Saving, SaveAnd),
+            (ExitPhase::AskingRunning, SaveAnd),
+            (ExitPhase::AskingRunning, Saved { still_dirty: false }),
+        ];
+        for (phase, a) in bad {
+            let (mut f, _) = match phase {
+                ExitPhase::AskingUnsaved => ExitFlow::start(vec![A], false),
+                ExitPhase::Saving => {
+                    let (mut f, s) = ExitFlow::start(vec![A], false);
+                    f.on_answer(SaveAnd, false);
+                    (f, s)
+                }
+                _ => ExitFlow::start(vec![], true),
+            };
+            assert_eq!(f.phase(), phase);
+            assert_eq!(f.on_answer(a, false), ExitStep::Abort, "{phase:?} {a:?}");
+            assert!(f.is_done());
+            assert_eq!(f.saving(), None);
+            // Done の後はどれも Abort
+            for b in all {
+                assert_eq!(f.on_answer(b, true), ExitStep::Abort, "{b:?}");
+                assert!(f.is_done());
+            }
+        }
+        // 開始で Done（確認なし）の後もどれも Abort
+        for b in all {
+            let (mut f, _) = ExitFlow::start(vec![], false);
+            assert_eq!(f.on_answer(b, false), ExitStep::Abort, "{b:?}");
+            assert!(f.is_done());
         }
     }
 }

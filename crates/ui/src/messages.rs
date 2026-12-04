@@ -741,6 +741,87 @@ pub fn c009_task(names: &[String]) -> TaskSpec {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 単位 #14：アプリの終了（contracts/ui-app-exit.md §1、C-001・C-002、SCR-005・SCR-006）。
+
+/// 終了時の確認ダイアログの tag（既存の tag と重ならない値：R-15）。
+pub const EXIT_UNSAVED_TAG: u32 = 19;
+pub const EXIT_RUNNING_TAG: u32 = 20;
+
+/// C-001・C-002 のボタン（キャンセルは既存の `BTN_CANCEL` を使う）。
+pub const BTN_SAVE_EXIT: u32 = 141;
+pub const BTN_DISCARD_EXIT: u32 = 142;
+pub const BTN_EXIT: u32 = 143;
+pub const BTN_SAVE_EXIT_LABEL: &str = "保存して終了(&S)";
+pub const BTN_DISCARD_EXIT_LABEL: &str = "保存せずに終了(&N)";
+pub const BTN_EXIT_LABEL: &str = "終了する(&E)";
+
+/// C-001 の主文（SCR-005）。
+pub const C001_MAIN: &str = "保存されていない変更があります。終了する前に保存しますか？";
+/// C-002 の主文・補足（SCR-006）。
+pub const C002_MAIN: &str = "ターミナルでコマンドが実行中です。";
+pub const C002_SUB: &str = "終了すると実行中のコマンドも終了します。";
+
+/// C-001 の一覧に出す最大行数。
+const EXIT_UNSAVED_MAX_LINES: usize = 10;
+
+/// C-001 の未保存タブの一覧：1 タブ 1 行「{name} — {parent}」（親が無ければ `{name}` のみ）。
+/// 最大 10 行、超過は最終行に「ほか {n} 件」。名前は `escape_display` で 1 行に保つ。
+pub fn exit_unsaved_lines(rows: &[(String, Option<String>)]) -> String {
+    let mut lines: Vec<String> = rows
+        .iter()
+        .take(EXIT_UNSAVED_MAX_LINES)
+        .map(|(name, parent)| match parent {
+            Some(p) => format!("{} — {}", escape_display(name), escape_display(p)),
+            None => escape_display(name).into_owned(),
+        })
+        .collect();
+    if rows.len() > EXIT_UNSAVED_MAX_LINES {
+        lines.push(format!("ほか {} 件", rows.len() - EXIT_UNSAVED_MAX_LINES));
+    }
+    lines.join("\n")
+}
+
+/// C-001（SCR-005）：［保存して終了(S)］［保存せずに終了(N)］［キャンセル］、既定は保存して終了。
+pub fn c001_task(rows: &[(String, Option<String>)]) -> TaskSpec {
+    TaskSpec {
+        icon: TaskIcon::Warning,
+        title: PRODUCT_NAME.to_string(),
+        main: C001_MAIN.to_string(),
+        content: exit_unsaved_lines(rows),
+        expanded: None,
+        buttons: vec![
+            (BTN_SAVE_EXIT, BTN_SAVE_EXIT_LABEL.to_string()),
+            (BTN_DISCARD_EXIT, BTN_DISCARD_EXIT_LABEL.to_string()),
+            (BTN_CANCEL, BTN_CANCEL_LABEL.to_string()),
+        ],
+        default: BTN_SAVE_EXIT,
+        on_cancel: Some(BTN_CANCEL),
+    }
+}
+
+/// C-002（SCR-006）：［終了する(E)］［キャンセル］、既定はキャンセル。実行中の名前が無ければその行を省く。
+pub fn c002_task(names: &[String]) -> TaskSpec {
+    let mut content = C002_SUB.to_string();
+    if let Some(line) = c009_running(names) {
+        content.push('\n');
+        content.push_str(&line);
+    }
+    TaskSpec {
+        icon: TaskIcon::Warning,
+        title: PRODUCT_NAME.to_string(),
+        main: C002_MAIN.to_string(),
+        content,
+        expanded: None,
+        buttons: vec![
+            (BTN_EXIT, BTN_EXIT_LABEL.to_string()),
+            (BTN_CANCEL, BTN_CANCEL_LABEL.to_string()),
+        ],
+        default: BTN_CANCEL,
+        on_cancel: Some(BTN_CANCEL),
+    }
+}
+
 /// W-001：設定ファイルを読み込めなかった（SCR-001 の通知）。
 pub const NOTICE_W001: &str = "W-001";
 pub const W001_TEXT: &str = "設定ファイルを読み込めないため、既定の設定で起動しました。";
@@ -1658,5 +1739,105 @@ mod tests {
         assert!(!existing.contains(&BTN_TERM_CLOSE));
         assert_eq!(TERM_MENU_COPY, (1, "コピー(C)", 'C'));
         assert_eq!(TERM_MENU_PASTE, (2, "貼り付け(P)", 'P'));
+    }
+
+    fn rows(n: usize) -> Vec<(String, Option<String>)> {
+        (0..n)
+            .map(|i| (format!("f{i}.txt"), Some(format!("d{i}"))))
+            .collect()
+    }
+
+    #[test]
+    fn ms12_exit_unsaved_lines() {
+        assert_eq!(exit_unsaved_lines(&[]), "");
+        assert_eq!(exit_unsaved_lines(&rows(1)), "f0.txt — d0");
+        let ten = exit_unsaved_lines(&rows(10));
+        assert_eq!(ten.lines().count(), 10);
+        assert!(!ten.contains("ほか"));
+        let eleven = exit_unsaved_lines(&rows(11));
+        assert_eq!(eleven.lines().count(), 11);
+        assert_eq!(eleven.lines().last(), Some("ほか 1 件"));
+        assert_eq!(
+            exit_unsaved_lines(&rows(12)).lines().last(),
+            Some("ほか 2 件")
+        );
+        // 新規タブ（親なし）は名前のみ。
+        assert_eq!(
+            exit_unsaved_lines(&[("無題-1".to_string(), None)]),
+            "無題-1"
+        );
+        // 改行・制御文字は 1 行に収まるようエスケープする。
+        let evil = exit_unsaved_lines(&[("a\nb\u{202E}c".to_string(), Some("p\nq".to_string()))]);
+        assert_eq!(evil.lines().count(), 1);
+        assert!(!evil.contains('\u{202E}'));
+    }
+
+    #[test]
+    fn ms13_c001_task() {
+        let t = c001_task(&rows(2));
+        assert_eq!(t.title, PRODUCT_NAME);
+        assert_eq!(
+            t.main,
+            "保存されていない変更があります。終了する前に保存しますか？"
+        );
+        assert_eq!(t.content, "f0.txt — d0\nf1.txt — d1");
+        assert_eq!(
+            t.buttons,
+            vec![
+                (BTN_SAVE_EXIT, "保存して終了(&S)".to_string()),
+                (BTN_DISCARD_EXIT, "保存せずに終了(&N)".to_string()),
+                (BTN_CANCEL, "キャンセル".to_string()),
+            ]
+        );
+        assert_eq!(t.default, BTN_SAVE_EXIT);
+        assert_eq!(t.on_cancel, Some(BTN_CANCEL));
+    }
+
+    #[test]
+    fn ms14_c002_task() {
+        let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let t = c002_task(&[]);
+        assert_eq!(t.main, "ターミナルでコマンドが実行中です。");
+        assert_eq!(t.content, C002_SUB);
+        assert_eq!(
+            t.buttons,
+            vec![
+                (BTN_EXIT, "終了する(&E)".to_string()),
+                (BTN_CANCEL, "キャンセル".to_string()),
+            ]
+        );
+        assert_eq!((t.default, t.on_cancel), (BTN_CANCEL, Some(BTN_CANCEL)));
+        let t3 = c002_task(&n(&["a", "b", "c"]));
+        assert_eq!(
+            t3.content,
+            "終了すると実行中のコマンドも終了します。\n実行中：a、b、c"
+        );
+        let t4 = c002_task(&n(&["a", "b", "c", "d"]));
+        assert!(t4.content.contains("ほか 1 件"));
+        assert_eq!(t4.default, BTN_CANCEL);
+    }
+
+    #[test]
+    fn ms15_exit_ids_do_not_collide() {
+        assert_eq!((EXIT_UNSAVED_TAG, EXIT_RUNNING_TAG), (19, 20));
+        assert_eq!((BTN_SAVE_EXIT, BTN_DISCARD_EXIT, BTN_EXIT), (141, 142, 143));
+        let existing = [
+            BTN_SAVE_CLOSE,
+            BTN_DISCARD_CLOSE,
+            BTN_CANCEL,
+            BTN_OVERWRITE,
+            BTN_OK,
+            BTN_RECYCLE,
+            BTN_DELETE_PERMANENT,
+            BTN_RESTORE,
+            BTN_DISCARD_RESTORE,
+            BTN_TERM_CLOSE,
+        ];
+        for b in [BTN_SAVE_EXIT, BTN_DISCARD_EXIT, BTN_EXIT] {
+            assert!(!existing.contains(&b));
+        }
+        let tags = [TERM_CLOSE_TAG, TERM_ERROR_TAG, SETTINGS_TAG];
+        assert!(!tags.contains(&EXIT_UNSAVED_TAG));
+        assert!(!tags.contains(&EXIT_RUNNING_TAG));
     }
 }

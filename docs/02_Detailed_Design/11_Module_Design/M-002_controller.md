@@ -76,6 +76,9 @@
 3. シェル・改行：`AppState.settings` を置き換えるだけ（次回のターミナル起動・新規ファイルから有効）。
 - 単位 #13 の注記（specs/014-settings-theme-font、R-08）：設定の反映の手順は `app::settings_flow`（`crates/app/src/settings_flow.rs`）に置き、コントローラーはそれを呼ぶだけにする。
 
+### 4.5 単位 #14 の注記（specs/015-exit-multi-instance）
+- `AppExit` と `close_requested`（×・Alt+F4・外からの `WM_CLOSE`）は `app::exit_flow::start` に入り、M-016 の `ExitFlow` の Step を実行する。C-001（tag 19）・C-002（tag 20）は TaskDialog、保存は「保存して閉じる」と同じ `FlowIn::CmdSave(id, AfterSave::CloseFlow)` を使い、`SaveFinished` は終了の流れが保存中のタブなら先にそちらへ渡す。`Terminate` は既存の `close(win, discard)`（`discard` は退避フォルダの削除だけを変える）。probe の `TabsProbe.exiting`（0〜3）。
+
 ## 5. 内部構造 (Struct/Member)
 ```rust
 pub struct Controller {

@@ -726,6 +726,7 @@ fn tf27_force_kill_logs_a_warning() {
 fn tf28_closing_the_window_closes_the_shell() {
     let mut app = App::new();
     app.open_running();
+    app.pty.set_process_count(Some(1)); // 実行中のコマンドが無ければ確認なしで閉じる
     app.h.close_requested(&app.w);
     assert_eq!(app.pty.closes(), 1);
 }

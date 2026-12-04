@@ -27,6 +27,7 @@ macro_rules! sources {
 const SOURCES: &[(&str, &str)] = sources![
     "app/src/controller.rs",
     "app/src/diag.rs",
+    "app/src/exit_flow.rs",
     "app/src/external_flow.rs",
     "app/src/file_flow.rs",
     "app/src/find_flow.rs",
@@ -85,6 +86,7 @@ const SOURCES: &[(&str, &str)] = sources![
 
 /// テストだけのファイル（`#[cfg(test)] mod tests;` で読まれる）。製品コードではない。
 const TEST_ONLY: &[&str] = &[
+    "app/src/exit_flow/tests.rs",
     "app/src/terminal_flow/tests.rs",
     "app/src/tree_ops/tests.rs",
     "app/src/workspace_flow/tests.rs",

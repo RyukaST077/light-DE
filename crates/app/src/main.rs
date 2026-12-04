@@ -3,6 +3,7 @@
 
 mod controller;
 mod diag;
+mod exit_flow;
 mod external_flow;
 #[allow(dead_code)]
 mod file_flow;

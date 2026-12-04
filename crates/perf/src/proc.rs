@@ -391,7 +391,9 @@ impl Ide {
         (code != STILL_ACTIVE).then_some(code)
     }
 
-    /// `WM_CLOSE` を送り、最大 5 秒待ち、終了しなければ `TerminateProcess`。自力で終了したら true
+    /// `WM_CLOSE` を送り、最大 5 秒待ち、終了しなければ `TerminateProcess`。自力で終了したら true。
+    /// 単位 #14 から、未保存のタブ・実行中のコマンドがあると終了の確認（C-001・C-002 の TaskDialog）が出るので、
+    /// IDE の TaskDialog があれば「保存せずに終了(N)」→「終了する(E)」の順に答える（測定の後始末なので内容は残さない）。
     pub fn close(&mut self) -> bool {
         if self.hwnd.0.is_null() {
             self.terminate();
@@ -400,8 +402,20 @@ impl Ide {
         unsafe {
             let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
-        if self.wait_exit(EXIT_TIMEOUT_MS) {
-            return true;
+        let end = Instant::now() + Duration::from_millis(u64::from(EXIT_TIMEOUT_MS));
+        let answers = [
+            crate::dialog::Answer::Alt(windows::Win32::UI::Input::KeyboardAndMouse::VK_N),
+            crate::dialog::Answer::Alt(windows::Win32::UI::Input::KeyboardAndMouse::VK_E),
+        ];
+        let mut next = 0usize;
+        while Instant::now() < end {
+            if self.wait_exit(300) {
+                return true;
+            }
+            if crate::dialog::task_dialog(self).is_some() {
+                answers[next % answers.len()].send(self);
+                next += 1;
+            }
         }
         self.terminate();
         false

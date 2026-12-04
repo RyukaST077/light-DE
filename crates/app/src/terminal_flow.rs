@@ -274,6 +274,22 @@ fn close_state(s: State) -> TermCloseState {
     }
 }
 
+/// 実行中のコマンドがあるか（終了の確認 C-002 の要否：BRL-006）。Running のときだけ子プロセスを数え、
+/// 取れなければ「実行中」とみなす（BRL-015）。無い・起動前・終了後は false。
+pub(crate) fn running_now(st: &AppState) -> bool {
+    st.terminal.as_ref().is_some_and(|t| {
+        t.session.state() == State::Running && t.session.is_running().unwrap_or(true)
+    })
+}
+
+/// 実行中の子プロセスの名前（C-002 に出す。最大 3：S-40）。
+pub(crate) fn running_names(st: &AppState) -> Vec<String> {
+    st.terminal
+        .as_ref()
+        .map(|t| t.session.running_children())
+        .unwrap_or_default()
+}
+
 /// ［ターミナルを閉じる］：実行中なら C-009（tag 16）、そうでなければ確認なしで閉じる（BRL-006、BRL-015 1）。
 /// レイアウトを変えたら true（呼び出し側がレイアウトを合わせる）。
 pub(crate) fn on_close_command(st: &mut AppState, win: &dyn Window) -> bool {

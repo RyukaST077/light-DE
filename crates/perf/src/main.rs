@@ -3,7 +3,7 @@
 //! ```text
 //! ulide-perf startup [--runs 20] [--rammap <path>] [--exe <path>]
 //! ulide-perf idle    [--tabs <n> [--dirty <k>] | --s2] [--exe <path>]
-//! ulide-perf e2e     [--only shell|edit|file|tab|clip|ime|syntax|find|tree|ops|repaint|watch|recovery|terminal|settings] [--exe <path>] [--shots <dir>]
+//! ulide-perf e2e     [--only shell|edit|file|tab|clip|ime|syntax|find|tree|ops|repaint|watch|recovery|terminal|settings|exit] [--exe <path>] [--shots <dir>]
 //! ulide-perf latency [--samples 100] [--lines 1000] [--during-open <path> | --tab-switch | --page [--two-tabs] | --file [<path>] | --s2] [--warm none|pin|sibling|other] [--exe <path>]
 //! ulide-perf tabmem  [--exe <path>]
 //! ulide-perf synmem  [--exe <path>]
@@ -17,9 +17,10 @@
 //! ulide-perf watchperf [--exe <path>]
 //! ulide-perf recoveryperf [--exe <path>]
 //! ulide-perf recoverykill [--runs 20] [--exe <path>]
-//! ulide-perf paintprof --scenario find|page|tab [--samples 100] [--gap <ms>] [--warm none|pin|sibling|other] [--no-dup] [--exe <path>]
+//! ulide-perf paintprof --scenario find|page|tab|type [--samples 100] [--gap <ms>] [--warm none|pin|sibling|other] [--no-dup] [--exe <path>]
 //! ulide-perf termbench [--bytes 10000000] [--runs 20]
 //! ulide-perf settingsperf [--exe <path>] [--baseline <path>] [--only sp1,sp2,...]
+//! ulide-perf exitperf  [--exe <path>] [--baseline <path>] [--only ex1,ex2]
 //! ulide-perf termperf  [--warm none|other] [--only tm1,tm2,...]
 //! ulide-perf termchild colors|progress|unsupported|wide|seq <n>|flood <bytes> [--per-char]|ignore-close|echo-ready
 //! ```
@@ -36,6 +37,7 @@ mod e2e;
 mod e2e_clip;
 mod e2e_ctx;
 mod e2e_edit;
+mod e2e_exit;
 mod e2e_file;
 mod e2e_find;
 mod e2e_ime;
@@ -48,6 +50,7 @@ mod e2e_tab;
 mod e2e_term;
 mod e2e_tree;
 mod e2e_watch;
+mod exitperf;
 mod findperf;
 mod fixtures;
 mod ime;
@@ -87,7 +90,7 @@ use windows::Win32::UI::HiDpi::{
 const USAGE: &str = "usage:
   ulide-perf startup [--runs N] [--rammap <path>] [--exe <path>]
   ulide-perf idle    [--tabs N [--dirty K] | --s2] [--exe <path>]
-  ulide-perf e2e     [--only shell|edit|file|tab|clip|ime|syntax|find|tree|ops|repaint|watch|recovery|terminal|settings] [--exe <path>] [--shots <dir>]
+  ulide-perf e2e     [--only shell|edit|file|tab|clip|ime|syntax|find|tree|ops|repaint|watch|recovery|terminal|settings|exit] [--exe <path>] [--shots <dir>]
   ulide-perf latency [--samples N] [--lines N] [--during-open <path> | --tab-switch | --page [--two-tabs] | --file [<path>] | --s2] [--warm none|pin|sibling|other] [--exe <path>]
   ulide-perf tabmem  [--exe <path>]
   ulide-perf synmem  [--exe <path>]
@@ -101,9 +104,10 @@ const USAGE: &str = "usage:
   ulide-perf watchperf [--exe <path>]
   ulide-perf recoveryperf [--exe <path>]
   ulide-perf recoverykill [--runs N] [--exe <path>]
-  ulide-perf paintprof --scenario find|page|tab [--samples N] [--gap <ms>] [--warm none|pin|sibling|other] [--no-dup] [--exe <path>]
+  ulide-perf paintprof --scenario find|page|tab|type [--samples N] [--gap <ms>] [--warm none|pin|sibling|other] [--no-dup] [--exe <path>]
   ulide-perf termbench [--bytes N] [--runs N]
   ulide-perf settingsperf [--exe <path>] [--baseline <path>] [--only sp1,...,sp6]
+  ulide-perf exitperf  [--exe <path>] [--baseline <path>] [--only ex1,ex2]
   ulide-perf termperf  [--warm none|other] [--only tm1,...,tm8,tm10]
   ulide-perf termchild colors|progress|unsupported|wide|seq <n>|flood <bytes> [--per-char]|ignore-close|echo-ready
 exit: 0 = pass, 1 = failure, 2 = could not measure";
@@ -143,6 +147,8 @@ enum Only {
     Terminal,
     /// 設定・テーマ・フォント（E265〜E284：単位 #14）
     Settings,
+    /// 終了の確認・複数のウィンドウ（E285〜E299：単位 #14）
+    Exit,
     /// 未保存内容の退避・復元とエラーログ（E209〜E232：単位 #11）
     Recovery,
 }
@@ -254,6 +260,7 @@ enum Cmd {
     Termperf(termperf::Args),
     /// 設定・テーマ・フォントの測定 SP1〜SP6（単位 #14：contracts/perf-cli.md §3）
     Settingsperf(settingsperf::Args),
+    Exitperf(exitperf::Args),
     /// ターミナルの中で動かす試験用の子プログラム（単位 #12：contracts/perf-cli.md §1）。引数は `termchild` の後ろ
     Termchild(Vec<String>),
     Help,
@@ -268,6 +275,9 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
     }
     if sub == "termperf" {
         return Ok(termperf::parse_args(&args[1..])?.map_or(Cmd::Help, Cmd::Termperf));
+    }
+    if sub == "exitperf" {
+        return Ok(exitperf::parse_args(&args[1..])?.map_or(Cmd::Help, Cmd::Exitperf));
     }
     if sub == "settingsperf" {
         return Ok(settingsperf::parse_args(&args[1..])?.map_or(Cmd::Help, Cmd::Settingsperf));
@@ -358,9 +368,10 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
                     "recovery" => Only::Recovery,
                     "terminal" => Only::Terminal,
                     "settings" => Only::Settings,
+                    "exit" => Only::Exit,
                     other => {
                         return Err(format!(
-                            "--only: shell, edit, file, tab, clip, ime, syntax, find, repaint, tree, ops, watch, recovery, terminal or settings expected: {other}"
+                            "--only: shell, edit, file, tab, clip, ime, syntax, find, repaint, tree, ops, watch, recovery, terminal, settings or exit expected: {other}"
                         ));
                     }
                 }
@@ -797,6 +808,12 @@ fn e2e(exe: PathBuf, shots: Option<PathBuf>, only: Only) -> i32 {
     }
     if both || only == Only::Settings {
         match e2e_settings::run(&exe, shots.as_deref()) {
+            Ok(s) => steps.extend(s),
+            Err(e) => return cannot_measure("e2e", &format!("phase {}: {e}", steps.len())),
+        }
+    }
+    if both || only == Only::Exit {
+        match e2e_exit::run(&exe, shots.as_deref()) {
             Ok(s) => steps.extend(s),
             Err(e) => return cannot_measure("e2e", &format!("phase {}: {e}", steps.len())),
         }
@@ -1261,6 +1278,10 @@ fn main() {
         Cmd::Settingsperf(a) => {
             let exe = a.exe.clone().unwrap_or_else(default_exe);
             settingsperf::run(&exe, &a)
+        }
+        Cmd::Exitperf(a) => {
+            let exe = a.exe.clone().unwrap_or_else(default_exe);
+            exitperf::run(&exe, &a)
         }
         Cmd::Termchild(a) => termchild::run(&a),
         Cmd::Startup { runs, rammap, exe } => {
@@ -1791,7 +1812,7 @@ mod tests {
         assert!(parse_args(&a(&["e2e", "--only", "op"])).is_err());
         assert!(parse_args(&a(&["idle", "--only", "ops"])).is_err());
         let err = parse_args(&a(&["e2e", "--only", "x"])).unwrap_err();
-        assert!(err.contains("terminal or settings"), "{err}");
+        assert!(err.contains("settings or exit"), "{err}");
         assert!(USAGE.contains("syntax|find|tree|ops"));
     }
 
@@ -1805,7 +1826,7 @@ mod tests {
                 only: Only::Repaint
             })
         );
-        assert!(USAGE.contains("|repaint|watch|recovery|terminal|settings]"));
+        assert!(USAGE.contains("|repaint|watch|recovery|terminal|settings|exit]"));
         assert!(matches!(
             parse_args(&a(&["paintprof", "--scenario", "page"])),
             Ok(Cmd::Paintprof(_))
@@ -1824,7 +1845,7 @@ mod tests {
             })
         );
         assert!(parse_args(&a(&["e2e", "--only", "Watch"])).is_err());
-        assert!(USAGE.contains("|repaint|watch|recovery|terminal|settings]"));
+        assert!(USAGE.contains("|repaint|watch|recovery|terminal|settings|exit]"));
         assert_eq!(
             parse_args(&a(&["watchperf"])),
             Ok(Cmd::Watchperf { exe: None })
@@ -2094,7 +2115,7 @@ mod tests {
         );
         assert!(parse_args(&a(&["e2e", "--only", "Recovery"])).is_err());
         assert!(parse_args(&a(&["e2e", "--only"])).is_err());
-        assert!(USAGE.contains("repaint|watch|recovery|terminal|settings]"));
+        assert!(USAGE.contains("repaint|watch|recovery|terminal|settings|exit]"));
         assert_eq!(
             parse_args(&a(&["e2e", "--only", "terminal"])),
             Ok(Cmd::E2e {

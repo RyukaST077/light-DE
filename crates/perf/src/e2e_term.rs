@@ -1249,8 +1249,13 @@ fn e264(exe: &Path, shots: Option<&Path>, tc: &Path, home: &str) -> R {
     let rec = tm.descendants();
     let names: Vec<&str> = rec.iter().map(|(_, n)| n.as_str()).collect();
     tm.ed().fg()?;
-    let t0 = Instant::now();
     input::chord(Mods::ALT, VK_F4);
+    // 単位 #14：コマンドの実行中は C-002 が出る。［終了する(E)］で確定した時点から数える
+    tm.ed().wait("C-002 on exit", WAIT_MS, |f| {
+        f.dialog.as_deref() == Some("C-002")
+    })?;
+    let t0 = Instant::now();
+    crate::dialog::Answer::Alt(VK_E).send(&tm.ed().ide);
     let exited = tm.ed().ide.wait_exit(ORPHAN_MS as u32);
     let exit_ms = t0.elapsed().as_millis();
     let left = wait_gone(&rec, t0);

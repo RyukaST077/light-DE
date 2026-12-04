@@ -709,7 +709,7 @@ fn tabs_json_fields(t: &TabsProbe, dpi: u32) -> String {
         |(id, close)| format!("{{\"id\":{id},\"close\":{close}}}"),
     );
     format!(
-        ",\"tabs\":[{}],\"active\":{},\"tabbar\":{{\"scroll\":{:.1},\"max_scroll\":{:.1},\"arrows\":{},\"view\":{},\"arrow_left\":{},\"arrow_right\":{}}},\"hover\":{},\"tooltip\":{},\"dialog_target\":{}",
+        ",\"tabs\":[{}],\"active\":{},\"tabbar\":{{\"scroll\":{:.1},\"max_scroll\":{:.1},\"arrows\":{},\"view\":{},\"arrow_left\":{},\"arrow_right\":{}}},\"hover\":{},\"tooltip\":{},\"dialog_target\":{},\"exiting\":{}",
         items.join(","),
         num_opt(t.active),
         t.scroll,
@@ -721,6 +721,7 @@ fn tabs_json_fields(t: &TabsProbe, dpi: u32) -> String {
         hover,
         num_opt(t.tooltip),
         num_opt(t.dialog_target),
+        t.exiting,
     )
 }
 
@@ -1375,7 +1376,7 @@ mod tests {
             "\"marks\":{\"tree\":0,\"index\":0,\"cands\":0,\"treeop\":0}}"
         )));
         // tabs の後ろ（最後のキー）で、1 つだけ
-        assert!(j.contains("\"dialog_target\":2,\"syntax\":"));
+        assert!(j.contains("\"dialog_target\":2,\"exiting\":0,\"syntax\":"));
         assert_eq!(j.matches("\"syntax\"").count(), 1);
         // 単位 #2 の probe_json（ime で終わる）には足さない
         assert!(!probe_json(&p).contains("syntax"));
@@ -1814,6 +1815,7 @@ mod tests {
             hover: Some((1, true)),
             tooltip: Some(1),
             dialog_target: Some(2),
+            exiting: 0,
         }
     }
 
@@ -1839,7 +1841,7 @@ mod tests {
             "\"active\":2,",
             "\"tabbar\":{\"scroll\":12.0,\"max_scroll\":40.5,\"arrows\":true,\"view\":[0,48,1200,64],",
             "\"arrow_left\":[1200,48,40,64],\"arrow_right\":[1240,48,40,64]},",
-            "\"hover\":{\"id\":1,\"close\":true},\"tooltip\":1,\"dialog_target\":2,",
+            "\"hover\":{\"id\":1,\"close\":true},\"tooltip\":1,\"dialog_target\":2,\"exiting\":0,",
             "\"syntax\":{\"lang\":\"plain\",\"pending\":false},\"find\":null",
             ",\"tree\":null,\"quick_open\":null,\"popup\":null,\"terminal\":null,",
             "\"marks\":{\"tree\":0,\"index\":0,\"cands\":0,\"treeop\":0}}"
@@ -1866,6 +1868,7 @@ mod tests {
             hover: None,
             tooltip: None,
             dialog_target: None,
+            exiting: 0,
         };
         let p = EditorProbe { dpi: 96, ..probe() };
         let j = probe_json_full(&p, None, Some(&t), None, 0, &Unit8Probe::default());
@@ -1874,7 +1877,7 @@ mod tests {
             ",\"tabs\":[],\"active\":null,",
             "\"tabbar\":{\"scroll\":0.0,\"max_scroll\":0.0,\"arrows\":false,\"view\":[0,24,800,32],",
             "\"arrow_left\":null,\"arrow_right\":null},",
-            "\"hover\":null,\"tooltip\":null,\"dialog_target\":null,",
+            "\"hover\":null,\"tooltip\":null,\"dialog_target\":null,\"exiting\":0,",
             "\"syntax\":{\"lang\":\"plain\",\"pending\":false},\"find\":null",
             ",\"tree\":null,\"quick_open\":null,\"popup\":null,\"terminal\":null,",
             "\"marks\":{\"tree\":0,\"index\":0,\"cands\":0,\"treeop\":0}}"

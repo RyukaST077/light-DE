@@ -52,7 +52,8 @@ PO の未決事項（TBD-004〜007、RSK-101、DEP-005 の名称・OSS 公開、
 - [ ] AC-065・AC-066 の `cargo`・`git` を使うターミナルの確認を受入試験で人が行う（specs/013 A-012）
 - [ ] 単位 #5 の T049（メモ帳との往復の目視、表示スケール 150%・200% の IME）。T046・T047（E95・E88・E89）は 2026-12-04 に再実行して合格、完了
 - [X] termperf TM8（IDE の終了後に子が残る）の原因を確かめる（上の調査項目）：測定側の不具合で、直して `orphans 0`（2026-12-04）
-- [ ] コミット・push、GitHub 上の CI、基準機を自前ランナーとして登録（TBD-007：`perf-runner.toml` は `is_reference = true`）
+- [ ] 基準機を自前ランナーとして登録（TBD-007：`perf-runner.toml` は `is_reference = true`、ラベル `self-hosted, windows, perf`）。登録までは main への push ごとに `perf` が待ちのまま残る（24 時間で GitHub が取り消す。`gh run cancel` で取り消してよい）
+  - [X] コミット・push と GitHub 上の CI（2026-12-04）：main に取り込み、`ci` 合格（run 47307515578）。初回はランナーの一時フォルダの ACL でテスト 1 件が失敗 → テストを直し、`xtask ci` の test に `--no-fail-fast`
 - [ ] 基準機で正式測定（`run --kind formal`、コールド起動は管理者権限）と 8 時間の長時間試験
 - [ ] PO の受入試験と、判定記録（`docs/decisions/DEC-*.md`、release。署名なしを記録：DEP-006）
 - [ ] リリース時に GitHub リポジトリを公開する（DEP-005。操作は PO）

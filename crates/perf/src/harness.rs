@@ -816,6 +816,44 @@ fn resolve_push(flag: Option<bool>, github_actions: Option<&str>) -> bool {
     flag.unwrap_or(github_actions == Some("true"))
 }
 
+/// 1 つのシナリオを子として測り、`RawMetric` にする（H1 のファイルを用意できなければ H1 は失敗）
+fn measure_step(step: Step, p: &Plan, exe: &str, h1: &Result<String, String>) -> Vec<RawMetric> {
+    eprintln!("run: --- {} ---", step_name(step));
+    let j = match (h1, step) {
+        (Err(e), Step::H1) => {
+            eprintln!("run: the 50 MB file could not be prepared: {e}");
+            None
+        }
+        _ => run_child(&step_args(step, p, exe, h1.as_deref().unwrap_or(""))),
+    };
+    extract(step, j.as_ref(), p)
+}
+
+/// 回帰になった指標を含むシナリオ（測り直す対象：ASM-051 の補足）。`spans` はシナリオごとの `metrics` の範囲
+fn regressed_steps(spans: &[(Step, std::ops::Range<usize>)], metrics: &[Metric]) -> Vec<Step> {
+    spans
+        .iter()
+        .filter(|(_, r)| {
+            metrics
+                .get(r.clone())
+                .is_some_and(|ms| ms.iter().any(|m| m.result == Res::Regression))
+        })
+        .map(|(s, _)| *s)
+        .collect()
+}
+
+/// 測り直した結果で `metrics` の該当範囲を置き換える（metric・scenario で突き合わせ、`confirm_regression` で選ぶ）
+fn apply_retry(metrics: &mut [Metric], range: std::ops::Range<usize>, second: Vec<Metric>) {
+    for s in second {
+        if let Some(f) = metrics[range.clone()]
+            .iter_mut()
+            .find(|f| f.metric == s.metric && f.scenario == s.scenario)
+        {
+            *f = verdict::confirm_regression(f, s);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // run
 
@@ -868,6 +906,9 @@ fn run_inner(a: &Args) -> Result<i32, String> {
     let p = plan(a.quick);
     let exe_s = exe.to_string_lossy().into_owned();
     let mut raws: Vec<RawMetric> = Vec::new();
+    // シナリオごとの raws（＝ metrics）の範囲。回帰の再測定に使う
+    let mut spans: Vec<(Step, std::ops::Range<usize>)> = Vec::new();
+    let mut h1: Result<String, String> = Err("not prepared".into());
     if a.kind == Kind::Soak {
         let j = run_child(&s(&[
             "soak",
@@ -878,20 +919,11 @@ fn run_inner(a: &Args) -> Result<i32, String> {
         ]));
         raws.extend(soak_metrics(j.as_ref()));
     } else {
-        let h1 = fixtures::ensure_h1().map(|f| f.to_string_lossy().into_owned());
+        h1 = fixtures::ensure_h1().map(|f| f.to_string_lossy().into_owned());
         for step in ORDER {
-            eprintln!("run: --- {} ---", step_name(step));
-            let j = match (&h1, step) {
-                (Err(e), Step::H1) => {
-                    eprintln!("run: the 50 MB file could not be prepared: {e}");
-                    None
-                }
-                _ => {
-                    let h1s = h1.as_deref().unwrap_or("");
-                    run_child(&step_args(step, &p, &exe_s, h1s))
-                }
-            };
-            raws.extend(extract(step, j.as_ref(), &p));
+            let start = raws.len();
+            raws.extend(measure_step(step, &p, &exe_s, &h1));
+            spans.push((step, start..raws.len()));
         }
         raws.push(exe_size_metric(&exe));
         raws.push(install_size_metric(
@@ -912,7 +944,22 @@ fn run_inner(a: &Args) -> Result<i32, String> {
         (None, None) => Records::default(),
     };
     let sel = record::select_baseline(&records, &env.machine_id);
-    let metrics = judge_all(&raws, sel.as_ref().map(|(_, t)| t.as_slice()));
+    let base = sel.as_ref().map(|(_, t)| t.as_slice());
+    let mut metrics = judge_all(&raws, base);
+    // 回帰の再測定（ASM-051 の補足：2026-12-04 PO 判断）。回帰になった指標のシナリオだけを 1 回測り直し、
+    // 2 回続けて基準値を超えたときだけ回帰にする。soak・サイズは測り直さない（spans に無い）
+    let retried = regressed_steps(&spans, &metrics);
+    for step in &retried {
+        let Some((_, r)) = spans.iter().find(|(s, _)| s == step).cloned() else {
+            continue;
+        };
+        eprintln!(
+            "run: regression in {}, measuring once more",
+            step_name(*step)
+        );
+        let second = judge_all(&measure_step(*step, &p, &exe_s, &h1), base);
+        apply_retry(&mut metrics, r, second);
+    }
     let m = Measurement {
         kind: a.kind.as_str(),
         app_version: app_version(root.as_deref()),
@@ -958,6 +1005,12 @@ fn run_inner(a: &Args) -> Result<i32, String> {
                 format!("追記に失敗: {e}")
             }
         }
+    };
+    let note = if retried.is_empty() {
+        note
+    } else {
+        let names: Vec<&str> = retried.iter().map(|s| step_name(*s)).collect();
+        format!("{note}。回帰のため測り直した: {}", names.join("、"))
     };
     let rpt = record::rpt001(&m, &id, &note);
     match std::env::var("GITHUB_STEP_SUMMARY") {
@@ -1315,5 +1368,60 @@ mod tests {
         assert_eq!(m[0].baseline, Some(10.0));
         let m = judge_all(&raws, None);
         assert_eq!(m[0].baseline, None);
+    }
+
+    #[test]
+    fn regression_retry_selects_steps_and_needs_two_exceedances() {
+        let base = vec![
+            (
+                ("startup_cold_ms".to_string(), "S1".to_string()),
+                BaselineMetric {
+                    median: Some(50.0),
+                    p95: Some(60.0),
+                    ..Default::default()
+                },
+            ),
+            (
+                ("open_10mb_ms".to_string(), "S3".to_string()),
+                BaselineMetric {
+                    median: Some(15.0),
+                    p95: Some(20.0),
+                    ..Default::default()
+                },
+            ),
+        ];
+        let cold = |med: f64| {
+            RawMetric::stat(
+                "startup_cold_ms",
+                "S1",
+                Some(med),
+                Some(med),
+                Some(med),
+                20,
+                0,
+            )
+        };
+        let open = |med: f64| {
+            RawMetric::stat("open_10mb_ms", "S3", Some(med), Some(med), Some(med), 20, 0)
+        };
+        // 1 回目：起動は回帰（+20%）、開くは合格
+        let raws = vec![cold(60.0), open(15.5)];
+        let spans = vec![(Step::StartupCold, 0..1), (Step::Open, 1..2)];
+        let mut m = judge_all(&raws, Some(&base));
+        assert_eq!((m[0].result, m[1].result), (Res::Regression, Res::Pass));
+        // 測り直すのは回帰の出たシナリオだけ
+        assert_eq!(regressed_steps(&spans, &m), vec![Step::StartupCold]);
+        // 2 回目は +4% → 合格の値を記録する
+        let second = judge_all(&[cold(52.0)], Some(&base));
+        apply_retry(&mut m, 0..1, second);
+        assert_eq!((m[0].result, m[0].median), (Res::Pass, Some(52.0)));
+        assert_eq!(verdict::overall(&m), Res::Pass);
+        // 2 回とも回帰なら回帰のまま
+        let mut m = judge_all(&raws, Some(&base));
+        apply_retry(&mut m, 0..1, judge_all(&[cold(58.0)], Some(&base)));
+        assert_eq!((m[0].result, m[0].median), (Res::Regression, Some(58.0)));
+        // 回帰が無ければ測り直さない
+        let ok = judge_all(&[cold(51.0), open(15.0)], Some(&base));
+        assert!(regressed_steps(&spans, &ok).is_empty());
     }
 }

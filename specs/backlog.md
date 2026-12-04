@@ -76,6 +76,12 @@ PO の未決事項（TBD-004〜007、RSK-101、DEP-005 の名称・OSS 公開、
     ウォーム 43.2 ms、PWS S1 1.64・S2 3.03 MB、CPU 0、入力 p95 2.76 ms、10 MB を開く 14.8 ms、ターミナル +0.32 MB、
     H1 p95 4.75・H2 p95 0.99 ms、応答なし 0、exe 2,440,704 B・配布物 2,457,422 B。
     その前の push の自動測定（run 47346223022）はランナーを `run.cmd` から直接起動したため管理者でなく、コールド起動だけ indeterminate
+  - 基準値の登録の後の push の自動測定（run 47354193341、MR-20261204T143926Z-37c233de）が regression になった。
+    コールド起動 +18.9%・10 MB を開く +19.2%・H1 中央値 +10.6% だが、基準値とは backlog.md だけの違いで exe はバイト単位で同じ。
+    同じ exe でも測るたびに 10〜20% 動く（コールド起動 54.9／54.1／64.4 ms）ので、測定のばらつきによる誤検知と判断した
+    - PO 判断（2026-12-04）：回帰になった指標のシナリオを 1 回だけ測り直し、2 回続けて +10% を超えたときだけ regression にする。
+      ASM-051（01 v1.7）・02・TBL-005・M-037 §4.6・M-038・contracts（§1、V15）と、`harness.rs`（`regressed_steps`・`apply_retry`）・
+      `verdict.rs`（`confirm_regression`）に反映した
   - [ ] 8 時間の長時間試験（`soak`）
   - [X] この記録を基準値にした（2026-12-04、PO の指示）：`append baseline --source MR-20261204T142522Z-8553ec9e --machine inspiron14-5440`
     → BL-20261204T142730Z-6e299b13（`perf-records` 20532f0、差分は +1 行）。以後の自動測定はこの値から +10% 超で regression

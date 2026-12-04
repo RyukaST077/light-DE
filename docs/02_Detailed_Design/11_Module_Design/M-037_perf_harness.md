@@ -133,6 +133,7 @@ Release ビルドの IDE を別プロセスとして起動し、TBL-005 §2.6 �
 1. ビルド成果物のサイズを測る。
 2. シナリオごとに §4.2 を実行。各試行の後に IDE を `WM_CLOSE` で終了させ、5 秒で終わらなければ強制終了して失敗 1 回。
 3. 指標ごとの標本と失敗回数を `RawMetric` にまとめ、M-038 の `judge_and_record` に渡す。
+4. 回帰の再測定（ASM-051 の補足、2026-12-04 PO 判断）：判定で `regression` になった指標を含むシナリオだけを 1 回測り直して判定し直す。1 回目も 2 回目も回帰なら `regression`、2 回目が合格・超過・判定不能ならその結果、1 回目は回帰でなく 2 回目だけ回帰の指標は 1 回目のまま（M-038 `confirm_regression`）。記録する値は採った方の回。`soak` とサイズの指標は測り直さない。RPT-001 の最後の行に測り直したシナリオを書く。
 
 ## 5. 内部構造
 ```rust
@@ -160,3 +161,4 @@ pub struct RawMetric { pub metric: &'static str, pub scenario: &'static str, pub
 | 1.8 | 2026-12-04 | 単位 #14（specs/015-exit-multi-instance）の実装に合わせて注記（§4.3 probe の `exiting`・E285〜E299・`exitperf`・`paintprof --scenario type`・閉じるときの確認への応答） | — |
 | 1.9 | 2026-12-04 | 単位 #15（specs/016-perf-ci-package）の実装に合わせて注記（run・append・soak、startup --cold、idle --s2d、出力の追加、データ領域の扱い） | — |
 | 1.10 | 2026-12-04 | `e2e --only keys`（E300〜E306：AC-076・AC-105 の補い）と TM8（b）の終了の確認への応答を注記 | — |
+| 1.11 | 2026-12-04 | §4.6 に回帰の再測定（回帰になったシナリオを 1 回測り直し、2 回続けて超えたときだけ回帰）を追記 | PO |

@@ -443,6 +443,18 @@ pub fn judge_metric(raw: &RawMetric, base: Option<&BaselineMetric>) -> Metric {
     m
 }
 
+/// 回帰の再測定（ASM-051 の補足：2026-12-04 PO 判断）。回帰になった指標のシナリオを 1 回測り直した結果 `second` と、
+/// 1 回目の判定 `first` から、記録する判定を選ぶ。回帰は 2 回続けて基準値を超えたときだけ。
+/// - 1 回目が回帰でなく、2 回目だけ回帰 → 1 回目（1 回しか超えていない）
+/// - それ以外 → 2 回目（2 回とも回帰なら回帰。2 回目が合格・超過・判定不能ならその結果）
+pub fn confirm_regression(first: &Metric, second: Metric) -> Metric {
+    if second.result == Res::Regression && first.result != Res::Regression {
+        first.clone()
+    } else {
+        second
+    }
+}
+
 /// 全体の判定：`Recorded` を除いた最悪。判定対象が 1 つも無ければ `Indeterminate`
 pub fn overall(metrics: &[Metric]) -> Res {
     metrics
@@ -514,6 +526,29 @@ mod tests {
             judge_metric(&time("startup_cold_ms", 40.0, 80.0), None).result,
             Res::Pass
         );
+    }
+
+    #[test]
+    fn v15_regression_needs_two_consecutive_exceedances() {
+        let b = bm(Some(50.0), Some(60.0), None);
+        let j = |med: f64| judge_metric(&time("startup_cold_ms", med, med), Some(&b));
+        let (pass, reg) = (j(52.0), j(60.0));
+        assert_eq!((pass.result, reg.result), (Res::Pass, Res::Regression));
+        // 1 回目 回帰 → 2 回目 回帰：回帰（2 回目の値）
+        let m = confirm_regression(&reg, j(61.0));
+        assert_eq!((m.result, m.median), (Res::Regression, Some(61.0)));
+        // 1 回目 回帰 → 2 回目 合格：合格（2 回目の値）
+        let m = confirm_regression(&reg, pass.clone());
+        assert_eq!((m.result, m.median), (Res::Pass, Some(52.0)));
+        // 1 回目 合格（同じシナリオの別の指標）→ 2 回目だけ回帰：1 回目のまま
+        let m = confirm_regression(&pass, reg.clone());
+        assert_eq!((m.result, m.median), (Res::Pass, Some(52.0)));
+        // 2 回目が判定不能・超過ならその結果
+        let mut bad = time("startup_cold_ms", 52.0, 52.0);
+        bad.failures = 1;
+        let ind = judge_metric(&bad, Some(&b));
+        assert_eq!(confirm_regression(&reg, ind).result, Res::Indeterminate);
+        assert_eq!(confirm_regression(&reg, j(120.0)).result, Res::OverBudget);
     }
 
     #[test]

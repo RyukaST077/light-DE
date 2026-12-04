@@ -40,7 +40,7 @@ M-037 の測定値から統計値を求め、BRL-018 で指標ごと・全体の
 1. 記録のみの指標（`budget` が null）→ `recorded`。
 2. `failures ≥ 1`、または時間系で `p95 > median × 2` → `indeterminate`。p95 の条件は（指標, シナリオ）が `SPREAD_EXEMPT`（`heavy_input_latency_ms`, H1）なら適用しない（ASM-052 の例外、2026/12/04 PO）。median・p95 の欠けは判定不能のまま。
 3. 判定に使う値（median／p95／max／value：TBL-005 §2.6）が基準目標を超える → `over_budget`（`not_responding_count` は 0 を超えたら）。
-4. 基準値があり、`(値 − 基準値) / 基準値 > 0.10`（時間系は median と p95 の両方で調べ、どちらかが超えたら）→ `regression`。基準値が 0 の指標は回帰の判定をしない（仮置き M-59: 0 での割り算を避ける。0 が基準の指標（応答なし回数）は手順 3 で判定済み）。
+4. 基準値があり、`(値 − 基準値) / 基準値 > 0.10`（時間系は median と p95 の両方で調べ、どちらかが超えたら）→ `regression`（回帰になった指標のシナリオは M-037 §4.6 で 1 回測り直し、`confirm_regression` で 2 回続けて超えたときだけ `regression` にする：2026/12/04 PO）。基準値が 0 の指標は回帰の判定をしない（仮置き M-59: 0 での割り算を避ける。0 が基準の指標（応答なし回数）は手順 3 で判定済み）。
 5. それ以外 → `pass`。
 - `delta_pct` ＝ `(値 − 基準値) / 基準値 × 100`（小数 1 桁、時間系は median で計算）。
 
@@ -103,4 +103,4 @@ pub struct Metric { pub metric: String, pub scenario: String, pub unit: Unit, pu
 - §5：指標の表は `soak_mem_ratio` を含めて 17 行（`[MetricDef; 17]`）。`not_responding_count` の単位は `count`（TBL-005 §2.5 に追記）。
 - §4.5：記録に `quick`（試行数を減らした手元の確認用の測定。基準値に指定できない：A-013）を足す。手元の実行は既定で送信しない（CI の `GITHUB_ACTIONS=true` のときだけ送信：A-004）。`--records <remote>`・`--no-push`・`--push`・`--baseline-file` を足す（contracts/perf-cli.md §1）。
 - §4.6：worktree は `target/ulide-perf/` の下の一時フォルダ。送信しないときはローカルの `perf-records` ブランチを進める（次の追記がつながるように）。
-- 判定の単体テスト：V01〜V14、基準値の選択 B01〜B05、記録の行 R01〜R06、追記のみの検査 A01〜A05（contracts/perf-cli.md §6）。
+- 判定の単体テスト：V01〜V15（V15：回帰の再測定の選び方）、基準値の選択 B01〜B05、記録の行 R01〜R06、追記のみの検査 A01〜A05（contracts/perf-cli.md §6）。

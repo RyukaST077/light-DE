@@ -207,7 +207,20 @@ mod tests {
         ] {
             assert!(perf.contains(k), "perf.yml: {k}");
         }
+        // 配布：タグで品質ゲート → zip → 下書きのリリース（公開は PO：DEP-005）
+        let rel = std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+        for k in [
+            "tags: [\"v*\"]",
+            "runs-on: windows-latest",
+            "contents: write",
+            "cargo xtask ci",
+            "cargo xtask package --version",
+            "--draft",
+            "SHA256",
+        ] {
+            assert!(rel.contains(k), "release.yml: {k}");
+        }
         // タブは YAML で使えない
-        assert!(!ci.contains('\t') && !perf.contains('\t'));
+        assert!(!ci.contains('\t') && !perf.contains('\t') && !rel.contains('\t'));
     }
 }

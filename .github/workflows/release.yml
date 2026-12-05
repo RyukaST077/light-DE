@@ -1,0 +1,80 @@
+# 配布（BP-103、FNC-040、CON-009：ポータブル版の zip のみ）。`v<版>` のタグの push で、品質ゲートを通した zip と
+# SHA-256 を GitHub Releases の下書き（draft）に置く。公開（下書き → 公開）は PO が判定記録の後に行う（BRL-021、DEP-005）。
+# 手順：Cargo.toml の version を上げてコミット → `git tag v0.1.0` → `git push origin v0.1.0` → Releases の下書きを確かめて公開。
+# 第三者の action は使わない（R-12）。リリースの作成は GitHub ホストのランナーに入っている gh で行う。
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  # リリースの作成と成果物の添付だけに使う
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Cache cargo and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/cargo-deny.exe
+            ~/.cargo/bin/cargo-about.exe
+            target
+          key: ci-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: ci-${{ runner.os }}-
+
+      - name: Install cargo-deny and cargo-about
+        shell: pwsh
+        run: |
+          if (-not (Get-Command cargo-deny -ErrorAction SilentlyContinue)) { cargo install --locked cargo-deny }
+          if (-not (Get-Command cargo-about -ErrorAction SilentlyContinue)) { cargo install --locked cargo-about --features cli }
+
+      - name: Check tag matches version
+        shell: pwsh
+        run: |
+          $tag = '${{ github.ref_name }}'
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ($tag -ne "v$ver") { Write-Error "tag $tag does not match Cargo.toml version $ver"; exit 1 }
+          "VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Quality gate
+        run: cargo xtask ci
+
+      - name: Package
+        shell: pwsh
+        run: |
+          cargo xtask package --version $env:VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $zip = "target/ulide-$env:VERSION-x86_64-windows.zip"
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          # sha256sum と同じ形（Get-FileHash の値と大文字小文字を無視して比べられる）
+          "$hash  ulide-$env:VERSION-x86_64-windows.zip" | Out-File -FilePath "$zip.sha256" -Encoding ascii -NoNewline
+          "SHA-256: $hash"
+
+      - name: Create draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = "target/ulide-$env:VERSION-x86_64-windows.zip"
+          $notes = "docs/release-notes/v$env:VERSION.md"
+          if (-not (Test-Path $notes)) { Write-Error "$notes がありません（リリースノートを先にコミットする）"; exit 1 }
+          $hash = (Get-Content "$zip.sha256").Split(' ')[0]
+          $body = (Get-Content $notes -Raw -Encoding utf8) -replace '\{\{SHA256\}\}', $hash
+          $body | Out-File -FilePath target/release-notes.md -Encoding utf8
+          gh release create '${{ github.ref_name }}' $zip "$zip.sha256" --draft --verify-tag `
+            --title "Ultra Lightweight IDE $env:VERSION" --notes-file target/release-notes.md

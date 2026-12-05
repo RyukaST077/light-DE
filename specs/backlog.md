@@ -49,8 +49,15 @@ PO の未決事項（TBD-004〜007、RSK-101、DEP-005 の名称・OSS 公開、
 
 - [ ] AC-076・AC-105（キー操作・メニューの網羅）を自動で確かめ、受入試験で PO が最終確認する（specs/001 A-003）
   - [X] 自動の確認（2026-12-04）：押していなかったキーを E300〜E306（`e2e --only keys` 7/7）で補い、全キーと E2E の対応を `docs/test-records/AC-076_AC-105.md` に記録。残りは受入試験（JIS 配列での Ctrl+@、設定のメニュー経路）
-- [ ] AC-065・AC-066 の `cargo`・`git` を使うターミナルの確認を受入試験で人が行う（specs/013 A-012）
+  - [X] 設定のメニュー経路（2026-12-05、Claude が実施）：Alt+F → T で設定の画面が開き、キーボードだけで変更・適用・取り消しができた
+  - [ ] JIS 配列のキーボードで Ctrl+@（基準機は 101 配列で確かめられない。PO が JIS キーボードで 1 回押す）
+- [X] AC-065・AC-066 の `cargo`・`git` を使うターミナルの確認を受入試験で人が行う（specs/013 A-012）
+  - 2026-12-05：PO の指示で Claude が実アプリを操作して実施し、合格（`cargo build`・`cargo run`・`git status`・`git log`・`git diff`、色と進捗の書き換え）。
+    記録 `docs/test-records/acceptance-2026-12-05.md`、画面は `%USERPROFILE%\ulide-acceptance\2026-12-05\`。PO が記録で最終確認する
 - [ ] 単位 #5 の T049（メモ帳との往復の目視、表示スケール 150%・200% の IME）。T046・T047（E95・E88・E89）は 2026-12-04 に再実行して合格、完了
+  - [X] 2026-12-05（Claude が実施）：メモ帳との往復（日本語・絵文字・タブ、切り取り）、表示スケール 100%・150%・200% の IME（各 3/3）、変換中の Alt+Tab で確定、すべて合格
+  - [ ] 変換中にウィンドウを拡大率の違うモニターへ移す（試験時はモニターが 1 枚。外部モニターをつないだときに PO が確かめる）
+  - 気づいた点：`cargo build` の後に残る `vctip.exe`（MSVC）のため、IDE を閉じるときに「ターミナルでコマンドが実行中です」の確認が出る。扱いは PO の判断
 - [X] termperf TM8（IDE の終了後に子が残る）の原因を確かめる（上の調査項目）：測定側の不具合で、直して `orphans 0`（2026-12-04）
 - [X] 基準機を自前ランナーとして登録（TBD-007：`perf-runner.toml` は `is_reference = true`、ラベル `self-hosted, windows, perf`）。登録までは main への push ごとに `perf` が待ちのまま残る（24 時間で GitHub が取り消す。`gh run cancel` で取り消してよい）
   - [X] 登録（2026-12-04）：Inspiron 14 5440 を `inspiron14-5440`（`self-hosted, Windows, X64, perf`）として登録。
@@ -88,7 +95,14 @@ PO の未決事項（TBD-004〜007、RSK-101、DEP-005 の名称・OSS 公開、
     - PO 判断（2026-12-05）：標本 100 未満の時間系（起動・開くの 20 回）は回帰を中央値だけで見る（`verdict.rs` の `P95_REGRESSION_MIN_N`）。
       基準値は時間をおいた 3 回の正式測定の、指標ごとの中央値にする（`append baseline --source A,B,C` → `source_ids`。`record.rs` の `select_baseline`）。
       ASM-051（01 v1.8）・02・TBL-005（§2.3 `source_ids`）・M-038・contracts（V07、B06）・data-model に反映した
-  - [ ] 時間をおいて正式測定を 3 回行い、その 3 つで基準値を取り直す（`append baseline --source <MR1>,<MR2>,<MR3> --machine inspiron14-5440`）
+  - [X] 時間をおいた 3 回の正式測定で基準値を取り直した（2026-12-05、PO の指示）
+    - 古い基準値のままの正式測定（run 47462027127、MR-20261205T014845Z-789a05a2）はコールド起動 +23.2% で regression になり、基準値にできなかった
+      → BL-20261204T142730Z-6e299b13 を無効化した（CR-20261205T022905Z-b422ce89）
+    - 20 分おきに 3 回（run 47467822802・47470887414・47473919428、commit 40f7ef7）。どれも全体 pass。
+      コールド起動の中央値 83.73／91.43／65.46 ms、入力 p95 2.53／2.68／1.77 ms、10 MB を開く 16.27／16.40／16.75 ms
+    - `append baseline --source MR-20261205T024105Z-bc1b2e3b,MR-20261205T031313Z-2f81a11d,MR-20261205T034547Z-ed108557`
+      → BL-20261205T040304Z-157e4a11（コールド起動の基準値は 83.73 ms。回帰になるのは 92.1 ms 超）
+  - [ ] コールド起動が同じ exe で 54 → 91 ms と動く原因を調べる（測定中にメモリ不足が起きた。上限 100 ms との余裕が小さい）
   - [ ] 8 時間の長時間試験（`soak`）
   - [X] この記録を基準値にした（2026-12-04、PO の指示）：`append baseline --source MR-20261204T142522Z-8553ec9e --machine inspiron14-5440`
     → BL-20261204T142730Z-6e299b13（`perf-records` 20532f0、差分は +1 行）。以後の自動測定はこの値から +10% 超で regression
@@ -96,4 +110,12 @@ PO の未決事項（TBD-004〜007、RSK-101、DEP-005 の名称・OSS 公開、
     `core.autocrlf=input` の作業コピーでは vt30 が失敗し、GitHub のランナー（autocrlf=true）では合格していた。
     `.gitattributes` で `*.bin -text` にし、CRLF に戻した
 - [ ] PO の受入試験と、判定記録（`docs/decisions/DEC-*.md`、release。署名なしを記録：DEP-006）
+  - [X] 下書き（2026-12-05、Claude）：`docs/decisions/_draft_release_0.1.0.md`。判定の前に残る確認（soak・JIS の Ctrl+@・モニターの移動・記録の承認・zip の作り直し）を載せた。
+    PO が判定したら `DEC-0001.md` として新しく作り、下書きは消す。zip の試作 `cargo xtask package --version 0.1.0` は合格
 - [ ] リリース時に GitHub リポジトリを公開する（DEP-005。操作は PO）
+  - [X] 配布の仕組み（2026-12-05、PO 判断：CON-009 のとおり zip を GitHub Releases に置く。インストーラーは作らない）：
+    `.github/workflows/release.yml`（`v<版>` のタグの push → 品質ゲート → `xtask package` → zip と `.sha256` を下書きのリリースに添付）、
+    リリースノート `docs/release-notes/v0.1.0.md`（SHA-256 は自動で埋まる）
+  - 手順：判定記録（DEC-0001）をコミット → `git tag v0.1.0` → `git push origin v0.1.0` → Releases の下書きを確かめる →
+    リポジトリを公開（Settings → Danger Zone → Change visibility）→ 下書きを公開（Publish release）。
+    非公開のリポジトリのリリースは他の人からダウンロードできないので、公開の順番はリポジトリが先

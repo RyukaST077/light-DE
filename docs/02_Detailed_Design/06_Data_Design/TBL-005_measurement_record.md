@@ -112,7 +112,7 @@
 - **判定（BRL-018）**：指標ごとに次の順で判定し、最も悪い結果を `verdict.overall` にする（悪い順：indeterminate ＞ over_budget ＞ regression ＞ pass。`recorded` は全体の判定に影響しない）。
   1. `failures ≥ 1`、または時間系で `p95 > median × 2` → `indeterminate`（例外：H1 の `heavy_input_latency_ms` には p95 の条件を適用しない。2026/12/04 PO）
   2. 判定に使う値 ＞ `budget` → `over_budget`（`env.is_reference=false` の自動測定でも判定は出すが、合否の正式判定は `formal` のみ：ASM-014）
-  3. 基準値あり、かつ `(値 − 基準値) / 基準値 > 0.10`（時間系は median と p95 の両方で判定し、どちらかが超えたら。ただし `n` が 100 未満なら median だけ：2026/12/05 PO）→ `regression`（ASM-051）。回帰になった指標のシナリオは M-037 が 1 回測り直し、2 回とも超えたときだけ `regression`（記録する値は 2 回目。2026/12/04 PO）
+  3. 基準値あり、かつ `(値 − 基準値) / 基準値 > 0.10`（時間系は median と p95 の両方で判定し、どちらかが超えたら。ただし `n` が 100 未満、または H1 の `heavy_input_latency_ms` なら median だけ：2026/12/05 PO）→ `regression`（ASM-051）。回帰になった指標のシナリオは M-037 が 1 回測り直し、2 回とも超えたときだけ `regression`（記録する値は 2 回目。2026/12/04 PO）
   4. それ以外 → `pass`
 - **基準値の選択**：同じ `machine_id` の `baseline` 行のうち最新のもの。その `source_id`（`source_ids` があればそのどれか）の測定行が `correction(invalidate)` されている場合は、その 1 つ前の baseline を使う。`source_ids` が複数なら、`metric` と `scenario` の組ごとに median・p95・max・value をそれぞれ中央値にしたものを基準値とする。
 - **判定不能の扱い**：`indeterminate` の行は基準値にできない（`baseline.source_id` に指定できない）。

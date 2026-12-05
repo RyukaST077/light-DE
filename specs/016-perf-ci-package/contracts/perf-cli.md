@@ -85,7 +85,7 @@ ulide-perf soak [--minutes 480] [--exe <path>]
 | V04 | 判定値 ＞ budget → `over_budget`（= budget は pass） |
 | V05 | `not_responding_count` が 1 → `over_budget` |
 | V06 | median が基準値から +10% 超 → `regression`（+10% ちょうどは pass） |
-| V07 | p95 だけが +10% 超 → 標本 100 以上なら `regression`、100 未満（起動・開くの 20 回）なら `pass`（2026/12/05 PO） |
+| V07 | p95 だけが +10% 超 → 標本 100 以上なら `regression`、100 未満（起動・開くの 20 回）と H1（`SPREAD_EXEMPT`）なら `pass`（2026/12/05 PO） |
 | V08 | 値系の +10% 超 → `regression` |
 | V09 | 基準値なし → pass、`baseline`・`delta_pct` は null |
 | V10 | 基準値 0 → 回帰の判定なし |

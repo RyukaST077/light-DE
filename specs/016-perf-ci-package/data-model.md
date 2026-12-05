@@ -50,7 +50,7 @@ RawMetric の項目に `result`（`pass`／`over_budget`／`regression`／`indet
 budget なし                               → recorded（baseline・delta_pct は記録する）
 failures ≥ 1 / 判定値なし / 時間系で p95 > median×2 → indeterminate
 判定値 > budget（not_responding_count は > 0）        → over_budget
-baseline あり・≠0 で (v−b)/b > 0.10（時間系は median と p95 のどちらか。p95 は n ≥ 100 のときだけ） → regression
+baseline あり・≠0 で (v−b)/b > 0.10（時間系は median と p95 のどちらか。p95 は n ≥ 100 で、H1 でないときだけ） → regression
 それ以外                                   → pass
 ```
 

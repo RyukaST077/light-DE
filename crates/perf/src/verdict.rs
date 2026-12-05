@@ -186,7 +186,8 @@ pub static METRICS: [MetricDef; 17] = [
 
 /// 時間系でも「p95 > median×2 は判定不能」を適用しない（指標, シナリオ）の組（ASM-052 の例外：2026-12-04 PO 判断）。
 /// H1 は 10 MB のファイルを読み込んでいる最中の入力なので、ばらつくのは測る対象そのものの性質による
-/// （median 1.85・p95 8.09 ms、基準目標 100 ms）。failures ≥ 1、median・p95 の欠けは判定不能のまま
+/// （median 1.85・p95 8.09 ms、基準目標 100 ms）。failures ≥ 1、median・p95 の欠けは判定不能のまま。
+/// 回帰も median だけで見る（同じ exe で p95 が 4.06 → 6.65 ms と動いた：2026-12-05 PO 判断）
 const SPREAD_EXEMPT: [(&str, &str); 1] = [("heavy_input_latency_ms", "H1")];
 
 /// 指標名から定義を引く
@@ -434,7 +435,7 @@ pub fn judge_metric(raw: &RawMetric, base: Option<&BaselineMetric>) -> Metric {
         };
         let r = if df.time_based {
             regress(raw.median, b.median)
-                || (raw.n >= P95_REGRESSION_MIN_N && regress(raw.p95, b.p95))
+                || (raw.n >= P95_REGRESSION_MIN_N && !spread_exempt && regress(raw.p95, b.p95))
         } else {
             regress(judged, pick(df.value_of, b.median, b.p95, b.max, b.value))
         };
@@ -590,6 +591,22 @@ mod tests {
         assert_eq!(
             judge_metric(&h("H2", 0.77, 1.55, 0), None).result,
             Res::Indeterminate
+        );
+        // H1 の回帰は median だけ：p95 だけの悪化は合格、median の悪化は回帰（2026-12-05 PO 判断）
+        let b = bm(Some(1.14), Some(4.06), None);
+        assert_eq!(
+            judge_metric(&h("H1", 1.06, 6.65, 0), Some(&b)).result,
+            Res::Pass
+        );
+        assert_eq!(
+            judge_metric(&h("H1", 1.3, 4.0, 0), Some(&b)).result,
+            Res::Regression
+        );
+        // H2 は p95 も回帰に使う
+        let b2 = bm(Some(0.65), Some(1.0), None);
+        assert_eq!(
+            judge_metric(&h("H2", 0.65, 1.2, 0), Some(&b2)).result,
+            Res::Regression
         );
     }
 

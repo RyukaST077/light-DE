@@ -22,7 +22,7 @@
 //! ulide-perf settingsperf [--exe <path>] [--baseline <path>] [--only sp1,sp2,...]
 //! ulide-perf exitperf  [--exe <path>] [--baseline <path>] [--only ex1,ex2]
 //! ulide-perf termperf  [--warm none|other] [--only tm1,tm2,...]
-//! ulide-perf append  baseline --source <MR-id> --machine <id> --reason <text> | correction --target <id> --reason <text> | raw <file>  [--records <remote>] [--no-push]
+//! ulide-perf append  baseline --source <MR-id>[,<MR-id>...] --machine <id> --reason <text> | correction --target <id> --reason <text> | raw <file>  [--records <remote>] [--no-push]
 //! ulide-perf soak    [--minutes 480] [--exe <path>]
 //! ulide-perf run     [--kind auto|formal|soak] [--exe <path>] [--package <dir>] [--config <toml>] [--records <remote>] [--no-push|--push] [--quick] [--minutes <n>] [--baseline-file <jsonl>] [--out <file>]
 //! ulide-perf termchild colors|progress|unsupported|wide|seq <n>|flood <bytes> [--per-char]|ignore-close|echo-ready
@@ -119,7 +119,7 @@ const USAGE: &str = "usage:
   ulide-perf settingsperf [--exe <path>] [--baseline <path>] [--only sp1,...,sp6]
   ulide-perf exitperf  [--exe <path>] [--baseline <path>] [--only ex1,ex2]
   ulide-perf termperf  [--warm none|other] [--only tm1,...,tm8,tm10] [--exe <path>]
-  ulide-perf append baseline --source <MR-id> --machine <id> --reason <text> [--records <remote>] [--no-push]
+  ulide-perf append baseline --source <MR-id>[,<MR-id>...] --machine <id> --reason <text> [--records <remote>] [--no-push]
   ulide-perf append correction --target <id> --reason <text> [--records <remote>] [--no-push]
   ulide-perf append raw <file> [--records <remote>] [--no-push]
   ulide-perf soak    [--minutes N] [--exe <path>]

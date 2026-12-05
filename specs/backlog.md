@@ -82,6 +82,13 @@ PO の未決事項（TBD-004〜007、RSK-101、DEP-005 の名称・OSS 公開、
     - PO 判断（2026-12-04）：回帰になった指標のシナリオを 1 回だけ測り直し、2 回続けて +10% を超えたときだけ regression にする。
       ASM-051（01 v1.7）・02・TBL-005・M-037 §4.6・M-038・contracts（§1、V15）と、`harness.rs`（`regressed_steps`・`apply_retry`）・
       `verdict.rs`（`confirm_regression`）に反映した
+  - 測り直しを入れた後の自動測定（run 47362087650、MR-20261204T152359Z-7266a582、commit f1c92dc）も regression だった。
+    測り直しは動いたが、コールド起動 中央値 65.75 ms（+21.4%）・10 MB を開く p95 25.63 ms（+21.6%、中央値は +7.9%）で 2 回とも超えた。
+    同じジョブの中で続けて測っても PC の状態は変わらず、基準値の 54.1 ms が 1 回だけよかった可能性が高い。20 回の p95 は 2 番目に遅い値で、外れ値 1 つで動く
+    - PO 判断（2026-12-05）：標本 100 未満の時間系（起動・開くの 20 回）は回帰を中央値だけで見る（`verdict.rs` の `P95_REGRESSION_MIN_N`）。
+      基準値は時間をおいた 3 回の正式測定の、指標ごとの中央値にする（`append baseline --source A,B,C` → `source_ids`。`record.rs` の `select_baseline`）。
+      ASM-051（01 v1.8）・02・TBL-005（§2.3 `source_ids`）・M-038・contracts（V07、B06）・data-model に反映した
+  - [ ] 時間をおいて正式測定を 3 回行い、その 3 つで基準値を取り直す（`append baseline --source <MR1>,<MR2>,<MR3> --machine inspiron14-5440`）
   - [ ] 8 時間の長時間試験（`soak`）
   - [X] この記録を基準値にした（2026-12-04、PO の指示）：`append baseline --source MR-20261204T142522Z-8553ec9e --machine inspiron14-5440`
     → BL-20261204T142730Z-6e299b13（`perf-records` 20532f0、差分は +1 行）。以後の自動測定はこの値から +10% 超で regression

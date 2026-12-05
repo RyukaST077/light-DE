@@ -40,7 +40,7 @@ M-037 の測定値から統計値を求め、BRL-018 で指標ごと・全体の
 1. 記録のみの指標（`budget` が null）→ `recorded`。
 2. `failures ≥ 1`、または時間系で `p95 > median × 2` → `indeterminate`。p95 の条件は（指標, シナリオ）が `SPREAD_EXEMPT`（`heavy_input_latency_ms`, H1）なら適用しない（ASM-052 の例外、2026/12/04 PO）。median・p95 の欠けは判定不能のまま。
 3. 判定に使う値（median／p95／max／value：TBL-005 §2.6）が基準目標を超える → `over_budget`（`not_responding_count` は 0 を超えたら）。
-4. 基準値があり、`(値 − 基準値) / 基準値 > 0.10`（時間系は median と p95 の両方で調べ、どちらかが超えたら）→ `regression`（回帰になった指標のシナリオは M-037 §4.6 で 1 回測り直し、`confirm_regression` で 2 回続けて超えたときだけ `regression` にする：2026/12/04 PO）。基準値が 0 の指標は回帰の判定をしない（仮置き M-59: 0 での割り算を避ける。0 が基準の指標（応答なし回数）は手順 3 で判定済み）。
+4. 基準値があり、`(値 − 基準値) / 基準値 > 0.10`（時間系は median と p95 の両方で調べ、どちらかが超えたら。p95 は `n ≥ 100`（`P95_REGRESSION_MIN_N`）のときだけ使い、起動・開く（20 回）は median だけ：2026/12/05 PO）→ `regression`（回帰になった指標のシナリオは M-037 §4.6 で 1 回測り直し、`confirm_regression` で 2 回続けて超えたときだけ `regression` にする：2026/12/04 PO）。基準値が 0 の指標は回帰の判定をしない（仮置き M-59: 0 での割り算を避ける。0 が基準の指標（応答なし回数）は手順 3 で判定済み）。
 5. それ以外 → `pass`。
 - `delta_pct` ＝ `(値 − 基準値) / 基準値 × 100`（小数 1 桁、時間系は median で計算）。
 
@@ -54,8 +54,8 @@ M-037 の測定値から統計値を求め、BRL-018 で指標ごと・全体の
 | machine_id | `&str` | 〇 | 測定機 |
 
 1. `type=baseline` かつ同じ `machine_id` の行を `ts` の新しい順に見る。
-2. その `source_id` の測定行が `correction(invalidate)` の対象なら次（1 つ前）へ（TBL-005 §4）。
-3. 見つかった基準値の `source_id` の測定行を返す（無ければ `None`、`verdict.baseline_id` は null）。
+2. その `source_id`（`source_ids` があればそのどれか）の測定行が無いか `correction(invalidate)` の対象なら次（1 つ前）へ（TBL-005 §4）。
+3. 見つかった基準値の測定行の指標を返す。`source_ids` が複数なら（metric, scenario）ごとに各値の中央値（無ければ `None`、`verdict.baseline_id` は null）。
 
 ### 4.5 `judge_and_record`
 1. `git fetch` 後の最新の `records/measurements.jsonl` を読み、§4.4 で基準値を選ぶ。
@@ -78,7 +78,7 @@ M-037 の測定値から統計値を求め、BRL-018 で指標ごと・全体の
 - リポジトリ未作成（`origin` が無い）の間は手順 4 の push を行わない（IF-006 §5）。
 
 ### 4.7 `append` サブコマンド（PO 用）
-- `ulide-perf append baseline --source <MR-id> --machine <id> --reason <文>`：`source_id` の行が存在し `verdict.overall=pass` であることを確認してから baseline 行を追記（BRL-018 C4、SOD-002）。
+- `ulide-perf append baseline --source <MR-id>[,<MR-id>...] --machine <id> --reason <文>`：どの行も存在し `verdict.overall=pass` であることを確認してから baseline 行を追記（BRL-018 C4、SOD-002）。2 つ以上なら `source_ids` に書く。標準は時間をおいた 3 回の正式測定（ASM-051、2026/12/05 PO）。
 - `ulide-perf append correction --target <id> --reason <文>`：`reason` 必須（SOD-003）。
 - `ulide-perf append raw <file>`：成果物に残った行の手動追記（IF-006 §5）。`xtask perf append` から呼ぶ（M-039）。
 
@@ -103,4 +103,5 @@ pub struct Metric { pub metric: String, pub scenario: String, pub unit: Unit, pu
 - §5：指標の表は `soak_mem_ratio` を含めて 17 行（`[MetricDef; 17]`）。`not_responding_count` の単位は `count`（TBL-005 §2.5 に追記）。
 - §4.5：記録に `quick`（試行数を減らした手元の確認用の測定。基準値に指定できない：A-013）を足す。手元の実行は既定で送信しない（CI の `GITHUB_ACTIONS=true` のときだけ送信：A-004）。`--records <remote>`・`--no-push`・`--push`・`--baseline-file` を足す（contracts/perf-cli.md §1）。
 - §4.6：worktree は `target/ulide-perf/` の下の一時フォルダ。送信しないときはローカルの `perf-records` ブランチを進める（次の追記がつながるように）。
-- 判定の単体テスト：V01〜V15（V15：回帰の再測定の選び方）、基準値の選択 B01〜B05、記録の行 R01〜R06、追記のみの検査 A01〜A05（contracts/perf-cli.md §6）。
+- 判定の単体テスト：V01〜V15（V15：回帰の再測定の選び方）、基準値の選択 B01〜B06（B06：複数の測定の中央値）、記録の行 R01〜R06、追記のみの検査 A01〜A05（contracts/perf-cli.md §6）。
+- 2026/12/05 PO 判断（ASM-051 の補足）：時間系の回帰で p95 を使うのは `n ≥ 100`（`P95_REGRESSION_MIN_N`）のときだけ（20 回の p95 は 2 番目に遅い値で、外れ値 1 つで +20% 動いた）。基準値は `append baseline --source` に時間をおいた 3 回の正式測定を並べ、指標ごとの中央値にする（`select_baseline`）。

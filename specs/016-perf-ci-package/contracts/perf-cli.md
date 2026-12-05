@@ -32,12 +32,12 @@ ulide-perf run [--kind auto|formal|soak] [--exe <ulide.exe>] [--package <dir>] [
 ## 2. `append`（FNC-038、M-038 §4.7）
 
 ```text
-ulide-perf append baseline   --source <MR-id> --machine <id> --reason <text> [--records <remote>] [--no-push]
+ulide-perf append baseline   --source <MR-id>[,<MR-id>...] --machine <id> --reason <text> [--records <remote>] [--no-push]
 ulide-perf append correction --target <id> --reason <text> [--records <remote>] [--no-push]
 ulide-perf append raw <file>                                [--records <remote>] [--no-push]
 ```
 
-- `baseline`：記録に `source_id` の measurement があり、`verdict.overall = pass`、`quick` でなく、無効化されていないこと（data-model §1.5）。違えば終了コード 1 で何もしない。
+- `baseline`：記録に `--source` のどの measurement もあり、`verdict.overall = pass`、`quick` でなく、無効化されていないこと（data-model §1.5）。同じ id を 2 度書くのも不可。違えば終了コード 1 で何もしない。2 つ以上なら `source_ids` に書き、基準値は指標ごとの中央値（標準は時間をおいた 3 回の正式測定：2026/12/05 PO）。
 - `correction`：`reason` が空なら 1。`target_id` が記録に無ければ 1。
 - `raw <file>`：ファイルの各行（空行を除く）を順に追記する。各行は JSON として解析でき、`type` と `id` を持つこと。
 - `append` の既定は送信する（PO の手作業。`--no-push` で手元のコミットまで）。
@@ -85,7 +85,7 @@ ulide-perf soak [--minutes 480] [--exe <path>]
 | V04 | 判定値 ＞ budget → `over_budget`（= budget は pass） |
 | V05 | `not_responding_count` が 1 → `over_budget` |
 | V06 | median が基準値から +10% 超 → `regression`（+10% ちょうどは pass） |
-| V07 | p95 だけが +10% 超 → `regression` |
+| V07 | p95 だけが +10% 超 → 標本 100 以上なら `regression`、100 未満（起動・開くの 20 回）なら `pass`（2026/12/05 PO） |
 | V08 | 値系の +10% 超 → `regression` |
 | V09 | 基準値なし → pass、`baseline`・`delta_pct` は null |
 | V10 | 基準値 0 → 回帰の判定なし |
@@ -94,7 +94,7 @@ ulide-perf soak [--minutes 480] [--exe <path>]
 | V13 | stats：奇数・偶数の中央値、p95 の最近傍順位、小数 3 桁 |
 | V14 | delta_pct は時間系で median から、小数 1 桁 |
 | V15 | 回帰の再測定：1 回目・2 回目とも回帰 → 回帰、2 回目が合格 → 合格、2 回目だけ回帰 → 1 回目のまま、2 回目が判定不能・超過 → その結果 |
-| B01〜B05 | select_baseline：最新、機械違いを無視、source の無効化で 1 つ前、baseline 行自体の無効化、壊れた行を飛ばす |
+| B01〜B06 | select_baseline：最新、機械違いを無視、source の無効化で 1 つ前、baseline 行自体の無効化、壊れた行を飛ばす、複数の測定（`source_ids`）は指標ごとの中央値で 1 つでも無効化なら 1 つ前 |
 | R01〜R06 | 記録の行：ID の形式、ts の形式、1 行 64 KiB 超で失敗、JSON の往復（自前の解析器で読める）、RPT-001 の表、`quick` |
 | A01〜A05 | 追記のみの検査：末尾が LF でない、既存部分の変化、正常、空ファイル、ブランチなし（一時的な git リポジトリで） |
 | J01〜J06 | json.rs：各型、エスケープ・サロゲート、入れ子の上限、不正な入力で panic しない |

@@ -235,21 +235,40 @@ fn check_reason(reason: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// baseline 行（PO が追記する：`recorded_by` は `po`）
-pub fn baseline_line(source_id: &str, machine_id: &str, reason: &str) -> Result<String, String> {
+/// baseline 行（PO が追記する：`recorded_by` は `po`）。`sources` が 2 つ以上なら `source_ids` に全部を書き、
+/// 基準値は指標ごとの中央値になる（ASM-051 の補足：2026-12-05 PO 判断）。`source_id` は先頭（1 つのときと同じ形）
+pub fn baseline_line(sources: &[String], machine_id: &str, reason: &str) -> Result<String, String> {
     check_reason(reason)?;
-    if source_id.is_empty() || machine_id.is_empty() {
+    let Some(first) = sources.first() else {
+        return Err("source must not be empty".into());
+    };
+    if sources.iter().any(String::is_empty) || machine_id.is_empty() {
         return Err("source and machine must not be empty".into());
     }
+    let ids = if sources.len() > 1 {
+        let list: Vec<String> = sources.iter().map(|s| json_str(s)).collect();
+        format!(",\"source_ids\":[{}]", list.join(","))
+    } else {
+        String::new()
+    };
     let ts = now_iso();
     check_len(format!(
-        "{{\"schema_version\":1,\"type\":\"baseline\",\"id\":{},\"ts\":{},\"recorded_by\":\"po\",\"source_id\":{},\"machine_id\":{},\"reason\":{}}}",
+        "{{\"schema_version\":1,\"type\":\"baseline\",\"id\":{},\"ts\":{},\"recorded_by\":\"po\",\"source_id\":{}{},\"machine_id\":{},\"reason\":{}}}",
         json_str(&new_id("BL")),
         json_str(&ts),
-        json_str(source_id),
+        json_str(first),
+        ids,
         json_str(machine_id),
         json_str(reason),
     ))
+}
+
+/// baseline 行の基準にする測定の id（`source_ids` があればそれ、無ければ `source_id` の 1 つ）
+fn baseline_sources(b: &Json) -> Vec<&str> {
+    match b.get("source_ids").and_then(Json::as_arr) {
+        Some(a) => a.iter().filter_map(Json::as_str).collect(),
+        None => b.str_of("source_id").into_iter().collect(),
+    }
 }
 
 /// correction 行（無効化。理由は必須：SOD-003）
@@ -397,7 +416,38 @@ fn baseline_metrics(measurement: &Json) -> Vec<((String, String), BaselineMetric
     out
 }
 
-/// 測定機の最新の有効な基準値：(baseline の id, 指標の表)
+/// 複数の測定の指標を、(metric, scenario) ごとに各値の中央値へまとめる（値の無い測定は除いて数える）
+fn merge_baseline_metrics(
+    sets: Vec<Vec<((String, String), BaselineMetric)>>,
+) -> Vec<((String, String), BaselineMetric)> {
+    let mut keys: Vec<(String, String)> = Vec::new();
+    for (k, _) in sets.iter().flatten() {
+        if !keys.contains(k) {
+            keys.push(k.clone());
+        }
+    }
+    keys.into_iter()
+        .map(|k| {
+            let all: Vec<&BaselineMetric> = sets
+                .iter()
+                .filter_map(|s| s.iter().find(|(kk, _)| *kk == k).map(|(_, m)| m))
+                .collect();
+            let mid = |f: fn(&BaselineMetric) -> Option<f64>| {
+                let xs: Vec<f64> = all.iter().filter_map(|m| f(m)).collect();
+                crate::report::median(&xs).map(crate::verdict::round3)
+            };
+            let m = BaselineMetric {
+                median: mid(|m| m.median),
+                p95: mid(|m| m.p95),
+                max: mid(|m| m.max),
+                value: mid(|m| m.value),
+            };
+            (k, m)
+        })
+        .collect()
+}
+
+/// 測定機の最新の有効な基準値：(baseline の id, 指標の表)。基準の測定が複数なら指標ごとの中央値
 #[allow(clippy::type_complexity)]
 pub fn select_baseline(
     r: &Records,
@@ -417,17 +467,28 @@ pub fn select_baseline(
         let tb = b.1.str_of("ts").unwrap_or("");
         tb.cmp(ta).then(b.0.cmp(&a.0))
     });
-    for (_, b) in cands {
-        let (Some(id), Some(src)) = (b.str_of("id"), b.str_of("source_id")) else {
+    'next: for (_, b) in cands {
+        let Some(id) = b.str_of("id") else {
             continue;
         };
-        if is_invalidated(r, id) || is_invalidated(r, src) {
+        let srcs = baseline_sources(b);
+        if srcs.is_empty() || is_invalidated(r, id) {
             continue;
         }
-        let Some(mr) = find(r, src).filter(|l| l.str_of("type") == Some("measurement")) else {
-            continue;
+        // 基準の測定のどれか 1 つでも無い・無効化されていれば、この baseline は使わない
+        let mut sets = Vec::new();
+        for src in srcs {
+            match find(r, src).filter(|l| l.str_of("type") == Some("measurement")) {
+                Some(mr) if !is_invalidated(r, src) => sets.push(baseline_metrics(mr)),
+                _ => continue 'next,
+            }
+        }
+        let ms = if sets.len() == 1 {
+            sets.pop().unwrap_or_default()
+        } else {
+            merge_baseline_metrics(sets)
         };
-        return Some((id.to_string(), baseline_metrics(mr)));
+        return Some((id.to_string(), ms));
     }
     None
 }
@@ -807,7 +868,8 @@ fn append_in(root: &Path, line: &str, opts: &AppendOpts, work: &Path) -> Result<
 #[derive(Debug, PartialEq)]
 pub enum AppendKind {
     Baseline {
-        source: String,
+        /// 基準にする測定（`--source` にカンマ区切り。標準は時間をおいた 3 回の正式測定）
+        sources: Vec<String>,
         machine: String,
         reason: String,
     },
@@ -863,7 +925,10 @@ pub fn parse_append_args(args: &[String]) -> Result<AppendArgs, String> {
     };
     let kind = match sub.as_str() {
         "baseline" => AppendKind::Baseline {
-            source: need(source, "--source")?,
+            sources: need(source, "--source")?
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .collect(),
             machine: need(machine, "--machine")?,
             reason: need(reason, "--reason")?,
         },
@@ -897,6 +962,17 @@ fn check_baseline_source(r: &Records, source: &str) -> Result<(), String> {
     }
     if is_invalidated(r, source) {
         return Err(format!("{source}: invalidated"));
+    }
+    Ok(())
+}
+
+/// 基準にする測定の全部を検査する（重複は受け付けない）
+fn check_baseline_sources(r: &Records, sources: &[String]) -> Result<(), String> {
+    for (i, s) in sources.iter().enumerate() {
+        if sources[..i].contains(s) {
+            return Err(format!("{s}: listed twice"));
+        }
+        check_baseline_source(r, s)?;
     }
     Ok(())
 }
@@ -948,15 +1024,15 @@ pub fn run_append(a: &AppendArgs) -> i32 {
     };
     let lines = match &a.kind {
         AppendKind::Baseline {
-            source,
+            sources,
             machine,
             reason,
         } => {
             let recs = read_records(&root, &a.remote, true);
-            if let Err(e) = check_baseline_source(&recs, source) {
+            if let Err(e) = check_baseline_sources(&recs, sources) {
                 return reject(e);
             }
-            match baseline_line(source, machine, reason) {
+            match baseline_line(sources, machine, reason) {
                 Ok(l) => vec![l],
                 Err(e) => return reject(e),
             }
@@ -1101,8 +1177,10 @@ mod tests {
         let mut m = sample(false);
         m.env.cpu = "x".repeat(MAX_LINE_BYTES);
         assert!(measurement_line(&m, "MR-1", "t").is_err());
-        assert!(baseline_line("MR-1", "m", &"あ".repeat(513)).is_err());
-        assert!(baseline_line("MR-1", "m", &"あ".repeat(512)).is_ok());
+        let one = ["MR-1".to_string()];
+        assert!(baseline_line(&one, "m", &"あ".repeat(513)).is_err());
+        assert!(baseline_line(&one, "m", &"あ".repeat(512)).is_ok());
+        assert!(baseline_line(&[], "m", "r").is_err());
         assert!(correction_line("MR-1", "  ").is_err());
     }
 
@@ -1136,9 +1214,15 @@ mod tests {
         // キーの順
         assert!(line.starts_with("{\"schema_version\":1,\"type\":\"measurement\",\"id\":"));
         assert!(line.find("\"kind\"").unwrap() < line.find("\"quick\"").unwrap());
-        let b = baseline_line("MR-x", "perf-runner-01", "理由").unwrap();
+        let b = baseline_line(&["MR-x".to_string()], "perf-runner-01", "理由").unwrap();
         let bj = json::parse(&b).unwrap();
+        assert!(bj.get("source_ids").is_none());
+        assert_eq!(bj.str_of("source_id"), Some("MR-x"));
         assert_eq!(bj.str_of("recorded_by"), Some("po"));
+        let three: Vec<String> = ["MR-a", "MR-b", "MR-c"].map(String::from).to_vec();
+        let b3 = json::parse(&baseline_line(&three, "m", "r").unwrap()).unwrap();
+        assert_eq!(b3.str_of("source_id"), Some("MR-a"));
+        assert_eq!(baseline_sources(&b3), vec!["MR-a", "MR-b", "MR-c"]);
         assert_eq!(bj.str_of("reason"), Some("理由"));
         assert!(bj.str_of("id").unwrap().starts_with("BL-"));
         let c = json::parse(&correction_line("MR-x", "r").unwrap()).unwrap();
@@ -1308,7 +1392,7 @@ mod tests {
             r,
             AppendArgs {
                 kind: AppendKind::Baseline {
-                    source: "MR-1".into(),
+                    sources: vec!["MR-1".into()],
                     machine: "m".into(),
                     reason: "x y".into()
                 },
@@ -1336,6 +1420,19 @@ mod tests {
                 file: "f.jsonl".into()
             }
         );
+        let r = parse_append_args(&a(&[
+            "baseline",
+            "--source",
+            "MR-1, MR-2,MR-3",
+            "--machine",
+            "m",
+            "--reason",
+            "r",
+        ]))
+        .unwrap();
+        assert!(
+            matches!(r.kind, AppendKind::Baseline { ref sources, .. } if sources == &["MR-1", "MR-2", "MR-3"])
+        );
         assert!(parse_append_args(&a(&[])).is_err());
         assert!(parse_append_args(&a(&["baseline", "--source", "x"])).is_err());
         assert!(parse_append_args(&a(&["raw"])).is_err());
@@ -1356,6 +1453,41 @@ mod tests {
         assert!(check_baseline_source(&r, "MR9").is_err());
         let r = Records::parse(ok);
         assert!(check_baseline_source(&r, "MR1").is_ok());
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(check_baseline_sources(&r, &v(&["MR1"])).is_ok());
+        assert!(check_baseline_sources(&r, &v(&["MR1", "MR1"])).is_err()); // 重複
+        assert!(check_baseline_sources(&r, &v(&["MR1", "MR9"])).is_err()); // 1 つでも駄目なら駄目
+    }
+
+    #[test]
+    fn b06_baseline_from_several_measurements_is_per_metric_median() {
+        let bl3 = |id: &str, srcs: &[&str]| {
+            let list: Vec<String> = srcs.iter().map(|s| format!("\"{s}\"")).collect();
+            format!(
+                "{{\"type\":\"baseline\",\"id\":\"{id}\",\"ts\":\"2026-01-09T00:00:00.000Z\",\"source_id\":\"{}\",\"source_ids\":[{}],\"machine_id\":\"m\"}}",
+                srcs[0],
+                list.join(",")
+            )
+        };
+        let base = vec![
+            mr("MR1", "2026-01-01T00:00:00.000Z", 54.0),
+            mr("MR2", "2026-01-02T00:00:00.000Z", 66.0),
+            mr("MR3", "2026-01-03T00:00:00.000Z", 60.0),
+            bl("BL1", "2026-01-04T00:00:00.000Z", "MR1", "m"),
+            bl3("BL2", &["MR1", "MR2", "MR3"]),
+        ];
+        // 3 つの中央値（54・66・60 → 60）。p95 はどれも null なので None
+        assert_eq!(select(&base, "m"), Some(("BL2".into(), 60.0)));
+        let r = Records::parse(&base.join("\n"));
+        assert_eq!(select_baseline(&r, "m").unwrap().1[0].1.p95, None);
+        // 1 つでも無効化されたら、その baseline は使わず 1 つ前
+        let mut b2 = base.clone();
+        b2.push(cr("CR1", "MR3"));
+        assert_eq!(select(&b2, "m"), Some(("BL1".into(), 54.0)));
+        // 2 つなら平均（54・66 → 60）
+        let mut b3 = base[..4].to_vec();
+        b3.push(bl3("BL3", &["MR1", "MR2"]));
+        assert_eq!(select(&b3, "m"), Some(("BL3".into(), 60.0)));
     }
 
     #[test]

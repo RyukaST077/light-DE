@@ -50,7 +50,7 @@ RawMetric の項目に `result`（`pass`／`over_budget`／`regression`／`indet
 budget なし                               → recorded（baseline・delta_pct は記録する）
 failures ≥ 1 / 判定値なし / 時間系で p95 > median×2 → indeterminate
 判定値 > budget（not_responding_count は > 0）        → over_budget
-baseline あり・≠0 で (v−b)/b > 0.10（時間系は median と p95 のどちらか） → regression
+baseline あり・≠0 で (v−b)/b > 0.10（時間系は median と p95 のどちらか。p95 は n ≥ 100 のときだけ） → regression
 それ以外                                   → pass
 ```
 
@@ -59,7 +59,7 @@ baseline あり・≠0 で (v−b)/b > 0.10（時間系は median と p95 のど
 ### 1.5 記録の行（TBL-005 §2.1〜2.4）
 
 - `measurement`：`schema_version`・`type`・`id`（`MR-…`）・`ts`・`recorded_by`（`auto`、`formal` は `po`）・`kind`・`app_version`・`commit`・`env{…}`・`build{…}`・`metrics[]`・`verdict{overall, baseline_id}`、加えて `quick`（真偽。試行数を減らしたとき `true`：A-013。TBL-005 に注記）。
-- `baseline`：`source_id`・`machine_id`・`reason`（≤ 512 文字）。追記の前に「`source_id` の measurement があり、`verdict.overall = pass`、`quick` でない、無効化されていない」を確かめる。
+- `baseline`：`source_id`・`machine_id`・`reason`（≤ 512 文字）、2 つ以上の測定から作るときは `source_ids`（先頭が `source_id`）。追記の前に「`source_id` の measurement があり、`verdict.overall = pass`、`quick` でない、無効化されていない」を確かめる。
 - `correction`：`target_id`（既存の id）・`action = invalidate`・`reason`（必須、≤ 512 文字）。
 - 1 行 ≤ 64 KiB、UTF-8、改行 LF。ID は `<種別>-<yyyyMMddTHHmmssZ>-<8 桁 16 進>`。
 
@@ -67,8 +67,8 @@ baseline あり・≠0 で (v−b)/b > 0.10（時間系は median と p95 のど
 
 1. 解析できない行は飛ばして警告。
 2. `type=baseline` かつ `machine_id` が同じ行を `ts` の新しい順に。
-3. その `source_id` が `correction(invalidate)` の `target_id` なら次へ。baseline 行そのものが無効化されていても次へ。
-4. 見つかった baseline の id と、`source_id` の measurement 行の `metrics` を返す。比べるときは `metric` と `scenario` の組で引く。
+3. その `source_id`（`source_ids` があればそのどれか）が `correction(invalidate)` の `target_id` なら次へ。baseline 行そのものが無効化されていても次へ。
+4. 見つかった baseline の id と、`source_id` の measurement 行の `metrics` を返す（`source_ids` が複数なら metric・scenario ごとに各値の中央値）。比べるときは `metric` と `scenario` の組で引く。
 
 ### 1.7 測定機の設定（`perf-runner.toml`、リポジトリ外）
 

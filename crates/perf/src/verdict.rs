@@ -9,6 +9,9 @@ use crate::report::{median, percentile};
 /// 回帰とみなす悪化の割合（BRL-018：+10% 超）。浮動小数点の誤差で「ちょうど +10%」が超過にならないよう余裕を持たせる
 const REGRESSION_RATIO: f64 = 0.10;
 const EPS: f64 = 1e-9;
+/// 時間系で p95 も回帰に使う最小の標本数（ASM-051 の補足：2026-12-05 PO 判断）。20 回の p95 は最近傍順位で
+/// 「2 番目に遅い値」になり、外れ値 1 つで +20% 動く。起動・開く（20 回）は中央値だけで見る
+const P95_REGRESSION_MIN_N: u32 = 100;
 
 /// 小数 3 桁へ丸める
 pub fn round3(v: f64) -> f64 {
@@ -92,7 +95,7 @@ pub struct MetricDef {
     pub unit: Unit,
     pub value_of: ValueOf,
     pub budget: Option<f64>,
-    /// 時間系：median・p95 が必須、p95 > median×2 は判定不能、回帰は median と p95 の両方で見る
+    /// 時間系：median・p95 が必須、p95 > median×2 は判定不能、回帰は median と p95（標本 100 以上のとき）で見る
     pub time_based: bool,
 }
 
@@ -430,7 +433,8 @@ pub fn judge_metric(raw: &RawMetric, base: Option<&BaselineMetric>) -> Metric {
             _ => false,
         };
         let r = if df.time_based {
-            regress(raw.median, b.median) || regress(raw.p95, b.p95)
+            regress(raw.median, b.median)
+                || (raw.n >= P95_REGRESSION_MIN_N && regress(raw.p95, b.p95))
         } else {
             regress(judged, pick(df.value_of, b.median, b.p95, b.max, b.value))
         };
@@ -643,10 +647,20 @@ mod tests {
 
     #[test]
     fn v07_p95_only_regression() {
-        let b = bm(Some(50.0), Some(60.0), None);
-        let m = judge_metric(&time("startup_cold_ms", 50.0, 66.1), Some(&b));
+        // 標本 100 以上：p95 だけの悪化でも回帰
+        let b = bm(Some(5.0), Some(6.0), None);
+        let raw = |n| RawMetric::stat("input_latency_ms", "S2", Some(5.0), Some(6.61), None, n, 0);
+        let m = judge_metric(&raw(100), Some(&b));
         assert_eq!(m.result, Res::Regression);
         assert_eq!(m.delta_pct, Some(0.0));
+        // 標本 100 未満（起動・開くの 20 回）：p95 は回帰に使わない
+        assert_eq!(judge_metric(&raw(99), Some(&b)).result, Res::Pass);
+        let b = bm(Some(50.0), Some(60.0), None);
+        let m = judge_metric(&time("startup_cold_ms", 50.0, 66.1), Some(&b));
+        assert_eq!(m.result, Res::Pass);
+        // 中央値の回帰は標本数によらない
+        let m = judge_metric(&time("startup_cold_ms", 55.1, 60.0), Some(&b));
+        assert_eq!(m.result, Res::Regression);
     }
 
     #[test]

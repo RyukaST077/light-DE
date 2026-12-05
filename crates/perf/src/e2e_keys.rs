@@ -1,4 +1,4 @@
-//! `ulide-perf e2e --only keys`：E300〜E306（AC-076・AC-105 の補い。specs/backlog.md「MVP リリースまでの残り」）。
+//! `ulide-perf e2e --only keys`：E300〜E316（AC-076・AC-105 の補い。specs/backlog.md「MVP リリースまでの残り」）。
 //!
 //! ASM-059 のショートカットのうち、ほかの群の E2E が実際には押していなかったキー（Ctrl+Shift+Z・Ctrl+H・Ctrl+Shift+S・
 //! Shift+F6・Ctrl+Shift+←・Ctrl+@）と、マウスを使わずに 5 つのメニュー・文脈メニューを開けること（AC-105）を実アプリで確かめる。
@@ -13,12 +13,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 use crate::dialog;
 use crate::e2e::Step;
-use crate::e2e_ctx::{Ed, R, WAIT_MS};
+use crate::e2e_ctx::{Ed, R, WAIT_MS, h};
 use crate::input::{self, Mods};
+use crate::probe::Full;
 
-/// この群のステップ（7 個）
+/// この群のステップ（17 個。E307〜E316 は 0.2.0 の VS Code 揃えのキー：specs/017-vscode-keybindings）
 #[allow(dead_code)] // 単体テストが番号を確かめる
-pub const STEP_IDS: [&str; 7] = ["E300", "E301", "E302", "E303", "E304", "E305", "E306"];
+pub const STEP_IDS: [&str; 17] = [
+    "E300", "E301", "E302", "E303", "E304", "E305", "E306", "E307", "E308", "E309", "E310", "E311",
+    "E312", "E313", "E314", "E315", "E316",
+];
 
 /// メニューのアクセスキー（ui の `messages::MENU_ACCESS`：ファイル・編集・ワークスペース・表示・ターミナル）
 const MENU_KEYS: [(char, VIRTUAL_KEY); 5] = [
@@ -172,36 +176,399 @@ fn e305(ed: &mut Ed) -> R {
 }
 
 /// E306：Ctrl+@（ターミナルの開閉）。JIS 配列のときだけ物理キーで確かめる。101 配列＋日本語 IME では VK_OEM_3 が
-/// IME の切り替えに変わって IDE に届かない（M-034 §4.2）ので、代わりのキー Ctrl+Shift+T で同じコマンドを確かめ、
+/// IME の切り替えに変わって IDE に届かない（M-034 §4.2）ので、代わりに同じコマンドをメニュー［表示］→［ターミナル(M)］で確かめ、
 /// Ctrl+@ そのものは表駆動テスト K19 と受入試験（JIS 配列）に任せる
 fn e306(ed: &mut Ed) -> R {
     let jis = input::oem3_is_jis_at();
-    let visible = |f: &crate::probe::Full| f.terminal.as_ref().is_some_and(|t| t.panel_visible);
-    let before = visible(&ed.full()?);
-    ed.fg()?;
-    if jis {
-        input::chord(Mods::CTRL, VK_OEM_3);
-    } else {
-        input::chord(Mods::CTRL_SHIFT, VK_T);
-    }
+    let before = term_visible(&ed.full()?);
+    toggle_term_keys(ed, jis, false)?;
     ed.wait("the terminal panel toggles", WAIT_MS, |f| {
-        visible(f) != before
+        term_visible(f) != before
     })?;
     // 閉じる（パネルを隠すだけ。シェルは動いたまま：FR-052）
-    ed.fg()?;
-    if jis {
-        input::chord(Mods::CTRL, VK_OEM_3);
-    } else {
-        input::chord(Mods::CTRL_SHIFT, VK_T);
-    }
+    toggle_term_keys(ed, jis, false)?;
     ed.wait("the terminal panel toggles back", WAIT_MS, |f| {
-        visible(f) == before
+        term_visible(f) == before
     })?;
     Ok(if jis {
         "Ctrl+@ (JIS layout) opened and hid the terminal panel".into()
     } else {
-        "101 layout: Ctrl+@ cannot be sent (VK_OEM_3 is the IME toggle); the same command by Ctrl+Shift+T opened and hid the panel. Ctrl+@ itself: table test K19 + acceptance on a JIS keyboard".into()
+        "101 layout: Ctrl+@ cannot be sent (VK_OEM_3 is the IME toggle); the same command by the menu View>Terminal opened and hid the panel. Ctrl+@ itself: table test K19 + acceptance on a JIS keyboard".into()
     })
+}
+
+fn term_visible(f: &crate::probe::Full) -> bool {
+    f.terminal.as_ref().is_some_and(|t| t.panel_visible)
+}
+
+/// ターミナルの開閉を 1 回送る。JIS 配列なら物理キー（`shift`＝Ctrl+Shift+@、でなければ Ctrl+@）、
+/// 101 配列ならメニュー経由（VK_OEM_3 を送ると IME の状態まで変わるため）
+fn toggle_term_keys(ed: &Ed, jis: bool, shift: bool) -> Result<(), String> {
+    ed.fg()?;
+    if jis {
+        let m = if shift { Mods::CTRL_SHIFT } else { Mods::CTRL };
+        input::chord(m, VK_OEM_3);
+    } else {
+        input::toggle_terminal();
+    }
+    Ok(())
+}
+
+/// ターミナルにフォーカスがあればエディタへ戻す（新しいキーはターミナルではシェルへ行くため。本文の 1 行目をクリック）
+fn focus_editor(ed: &Ed) -> Result<(), String> {
+    ed.fg()?;
+    if ed
+        .full()?
+        .terminal
+        .as_ref()
+        .is_some_and(|t| t.panel_visible && t.focused)
+    {
+        ed.click_text(0, 4.0, input::Button::Left)?;
+        sleep(Duration::from_millis(150));
+    }
+    Ok(())
+}
+
+/// 新しいタブを作って `text`（ASCII・LF・字下げなし）を入力し、キャレットを 1 行目の先頭に置く。（入力直後の probe, 全体の長さ）
+fn fresh(ed: &Ed, text: &str) -> Result<(crate::probe::Full, u64), String> {
+    let f0 = ed.new_tab()?;
+    focus_editor(ed)?;
+    let want = f0.p.len + text.len() as u64;
+    let typed = ed.type_in(text, |f| f.p.len == want)?;
+    input::chord(Mods::CTRL, VK_HOME);
+    let f = ed.wait("Ctrl+Home goes to line 1", WAIT_MS, |f| f.p.line == 1)?;
+    Ok((f, typed.p.len))
+}
+
+/// 開いたファイルをアクティブにして、エディタにフォーカスがある状態にする
+fn open_focus(ed: &Ed, name: &str) -> Result<Full, String> {
+    ed.open(name)?;
+    focus_editor(ed)?;
+    ed.full()
+}
+
+/// Shift+Alt
+const SHIFT_ALT: Mods = Mods {
+    ctrl: false,
+    shift: true,
+    alt: true,
+};
+
+/// E307：Ctrl+K → Ctrl+O でフォルダ選択が開く（取り消す）。Ctrl+Shift+O は何も開かない（0.2.0：FR-001）
+fn e307(ed: &mut Ed) -> R {
+    ed.new_tab()?;
+    focus_editor(ed)?;
+    let n = ed.full()?.tabs.len();
+    ed.fg()?;
+    input::open_folder_keys();
+    let dlg = dialog::wait_file_dialog(&ed.ide, Duration::from_millis(5000))
+        .ok_or("Ctrl+K, Ctrl+O did not open the folder dialog")?;
+    let class = dialog::class_of(dlg);
+    ensure(dialog::cancel_file_dialog(&ed.ide), || {
+        "could not cancel the folder dialog".into()
+    })?;
+    ed.wait("the dialog closed", WAIT_MS, |f| f.dialog.is_none())?;
+    // 旧キー：何も起きない（フォルダ選択もターミナルの開閉も）
+    let vis = term_visible(&ed.full()?);
+    ed.fg()?;
+    input::chord(Mods::CTRL_SHIFT, VK_O);
+    sleep(Duration::from_millis(500));
+    ensure(dialog::file_dialog(&ed.ide).is_none(), || {
+        "Ctrl+Shift+O still opens a file/folder dialog".into()
+    })?;
+    let f = ed.full()?;
+    ensure(term_visible(&f) == vis && f.tabs.len() == n, || {
+        "Ctrl+Shift+O changed the terminal or the tabs".into()
+    })?;
+    Ok(format!(
+        "Ctrl+K, Ctrl+O opened a dialog ({class}) and it was cancelled; Ctrl+Shift+O opened nothing for 500 ms. (the probe cannot tell the folder picker from the file picker, nor show the pending-key status text)"
+    ))
+}
+
+/// E308：Ctrl+Shift+@（VK_OEM_3）でターミナルの開閉。JIS 配列のときだけ物理キーで確かめる（E306 と同じ理由）
+fn e308(ed: &mut Ed) -> R {
+    let jis = input::oem3_is_jis_at();
+    let before = term_visible(&ed.full()?);
+    toggle_term_keys(ed, jis, true)?;
+    ed.wait("the terminal panel toggles", WAIT_MS, |f| {
+        term_visible(f) != before
+    })?;
+    toggle_term_keys(ed, jis, true)?;
+    ed.wait("the terminal panel toggles back", WAIT_MS, |f| {
+        term_visible(f) == before
+    })?;
+    Ok(if jis {
+        "Ctrl+Shift+@ (JIS layout) opened and hid the terminal panel".into()
+    } else {
+        "101 layout: Ctrl+Shift+@ (Ctrl+Shift+VK_OEM_3) cannot be sent (it is converted to the IME toggle and would change the user's IME state); the same command by the menu View>Terminal opened and hid the panel. Ctrl+Shift+@ itself: table test + acceptance on a JIS keyboard".into()
+    })
+}
+
+/// E309：Alt+↑（行を上へ移動）。1 回の Ctrl+Z で戻る
+fn e309(ed: &mut Ed) -> R {
+    let (t, len0) = fresh(ed, "a\nb\nc")?;
+    let hash0 = t.p.hash;
+    let exact = hash0 == h("a\nb\nc");
+    input::tap(VK_DOWN);
+    ed.wait("caret on line 2", WAIT_MS, |f| f.p.line == 2)?;
+    input::chord(Mods::ALT, VK_UP);
+    let moved = ed.wait("Alt+Up moves the line up", WAIT_MS, |f| {
+        f.p.len == len0 && f.p.hash != hash0 && f.p.line == 1
+    })?;
+    ensure(!exact || moved.p.hash == h("b\na\nc"), || {
+        "the text after Alt+Up is not b/a/c".into()
+    })?;
+    input::chord(Mods::CTRL, VK_Z);
+    ed.wait("one Ctrl+Z restores", WAIT_MS, |f| f.p.hash == hash0)?;
+    Ok(format!(
+        "a/b/c, caret line 2: Alt+Up -> line 1 and text changed ({}), one Ctrl+Z restored the hash",
+        if exact {
+            "hash == b/a/c"
+        } else {
+            "same len; content not hash-verified (buffer hash differs from the LF text)"
+        }
+    ))
+}
+
+/// E310：Shift+Alt+↓（行の複製）→ Ctrl+Shift+K（行の削除）→ Ctrl+Z を 2 回
+fn e310(ed: &mut Ed) -> R {
+    let (t, len0) = fresh(ed, "a\nb\nc")?;
+    let hash0 = t.p.hash;
+    input::chord(SHIFT_ALT, VK_DOWN);
+    ed.wait("Shift+Alt+Down duplicates line 1", WAIT_MS, |f| {
+        f.p.len == len0 + 2 && f.p.line == 2
+    })?;
+    input::chord(Mods::CTRL_SHIFT, VK_K);
+    ed.wait("Ctrl+Shift+K deletes the line", WAIT_MS, |f| {
+        f.p.len == len0 && f.p.hash == hash0
+    })?;
+    input::chord(Mods::CTRL, VK_Z);
+    ed.wait("the first Ctrl+Z undoes the delete", WAIT_MS, |f| {
+        f.p.len == len0 + 2
+    })?;
+    input::chord(Mods::CTRL, VK_Z);
+    ed.wait("the second Ctrl+Z undoes the copy", WAIT_MS, |f| {
+        f.p.len == len0 && f.p.hash == hash0
+    })?;
+    Ok(format!(
+        "len {len0} -> {} (Shift+Alt+Down) -> {len0} (Ctrl+Shift+K, hash restored) -> {} (Ctrl+Z) -> {len0} (Ctrl+Z, hash restored)",
+        len0 + 2,
+        len0 + 2
+    ))
+}
+
+/// E311：Ctrl+L（行の選択）、Ctrl+Enter／Ctrl+Shift+Enter（下／上に行を挿入）
+fn e311(ed: &mut Ed) -> R {
+    let (t, len0) = fresh(ed, "aaa\nbbb\nccc")?;
+    let hash0 = t.p.hash;
+    input::tap(VK_DOWN);
+    ed.wait("caret on line 2", WAIT_MS, |f| f.p.line == 2)?;
+    input::chord(Mods::CTRL, VK_L);
+    ed.wait("Ctrl+L selects line 2 with its newline", WAIT_MS, |f| {
+        f.p.sel.0 != f.p.sel.1 && f.p.line == 3
+    })?;
+    input::type_text("x");
+    ed.wait("typing replaces the selected line", WAIT_MS, |f| {
+        f.p.len == len0 - 4 + 1
+    })?;
+    input::chord(Mods::CTRL, VK_Z);
+    ed.wait("Ctrl+Z restores", WAIT_MS, |f| f.p.hash == hash0)?;
+    // 下に挿入（キャレットは行 2 へ）
+    input::chord(Mods::CTRL, VK_HOME);
+    input::tap(VK_DOWN);
+    ed.wait("caret on line 2", WAIT_MS, |f| f.p.line == 2)?;
+    input::chord(Mods::CTRL, VK_RETURN);
+    ed.wait("Ctrl+Enter inserts a line below", WAIT_MS, |f| {
+        f.p.len == len0 + 1 && f.p.line == 3
+    })?;
+    input::chord(Mods::CTRL, VK_Z);
+    ed.wait("Ctrl+Z restores", WAIT_MS, |f| f.p.hash == hash0)?;
+    // 上に挿入
+    input::chord(Mods::CTRL, VK_HOME);
+    input::tap(VK_DOWN);
+    ed.wait("caret on line 2", WAIT_MS, |f| f.p.line == 2)?;
+    input::chord(Mods::CTRL_SHIFT, VK_RETURN);
+    ed.wait("Ctrl+Shift+Enter inserts a line above", WAIT_MS, |f| {
+        f.p.len == len0 + 1 && f.p.line == 2
+    })?;
+    input::chord(Mods::CTRL, VK_Z);
+    ed.wait("Ctrl+Z restores", WAIT_MS, |f| f.p.hash == hash0)?;
+    Ok(format!(
+        "Ctrl+L selected line 2 (caret line 3), typing x: len {len0} -> {} -> undo; Ctrl+Enter / Ctrl+Shift+Enter: len +1, caret line 3 / 2, one Ctrl+Z each restored the hash",
+        len0 - 3
+    ))
+}
+
+/// E312：Ctrl+]／Ctrl+[（字下げの増減）と、`.rs` での Ctrl+/（行コメントの切り替え）
+fn e312(ed: &mut Ed) -> R {
+    let (t, len0) = fresh(ed, "a\nb\nc")?;
+    let hash0 = t.p.hash;
+    input::chord(Mods::CTRL, VK_OEM_6);
+    ed.wait("Ctrl+] indents by one tab", WAIT_MS, |f| {
+        f.p.len == len0 + 1 && f.p.hash != hash0
+    })?;
+    input::chord(Mods::CTRL, VK_OEM_4);
+    ed.wait("Ctrl+[ outdents back", WAIT_MS, |f| {
+        f.p.len == len0 && f.p.hash == hash0
+    })?;
+    // .rs（準備ファイル build.rs＝`fn main() {}`）
+    let f = open_focus(ed, "build.rs")?;
+    let (rl, rh) = (f.p.len, f.p.hash);
+    input::chord(Mods::CTRL, VK_HOME);
+    ed.wait("caret on line 1", WAIT_MS, |f| f.p.line == 1)?;
+    input::chord(Mods::CTRL, VK_OEM_2);
+    ed.wait("Ctrl+/ adds `// `", WAIT_MS, |f| f.p.len == rl + 3)?;
+    input::chord(Mods::CTRL, VK_OEM_2);
+    ed.wait("Ctrl+/ again removes it", WAIT_MS, |f| {
+        f.p.len == rl && f.p.hash == rh
+    })?;
+    Ok(format!(
+        "Ctrl+] len +1 (tab unit) and Ctrl+[ restored the hash; build.rs: Ctrl+/ len {rl} -> {} -> {rl} (hash restored)",
+        rl + 3
+    ))
+}
+
+/// E313：Ctrl+G → 行番号 → Enter でその行へ。Esc で取り消す（キャレットは動かない）
+fn e313(ed: &mut Ed) -> R {
+    let f = open_focus(ed, "lines100.txt")?;
+    let hash0 = f.p.hash;
+    input::chord(Mods::CTRL, VK_HOME);
+    ed.wait("caret on line 1", WAIT_MS, |f| f.p.line == 1)?;
+    input::chord(Mods::CTRL, VK_G);
+    sleep(Duration::from_millis(300));
+    input::type_text("50");
+    sleep(Duration::from_millis(200));
+    input::tap(VK_RETURN);
+    let at = ed.wait(
+        "Ctrl+G, 50, Enter moves the caret to line 50",
+        WAIT_MS,
+        |f| f.p.line == 50,
+    )?;
+    ensure(at.p.hash == hash0, || {
+        "the digits typed into the box changed the text".into()
+    })?;
+    // Esc：動かない。箱が閉じていれば ↓ でキャレットが動く
+    input::chord(Mods::CTRL, VK_G);
+    sleep(Duration::from_millis(300));
+    input::type_text("7");
+    sleep(Duration::from_millis(200));
+    input::tap(VK_ESCAPE);
+    ed.never("Esc leaves the caret and the text", 500, |f| {
+        f.p.line != 50 || f.p.hash != hash0
+    })?;
+    input::tap(VK_DOWN);
+    ed.wait("the box is closed (Down moves the caret)", WAIT_MS, |f| {
+        f.p.line == 51
+    })?;
+    Ok(format!(
+        "lines100.txt: Ctrl+G 50 Enter -> line {} (1-based probe), text unchanged; Ctrl+G 7 Esc left line 50 and closed the box. (the box itself is not probed)",
+        at.p.line
+    ))
+}
+
+/// E314：Ctrl+PageDown／PageUp（タブの切り替え・端で回る）と Ctrl+↓／↑（カーソルを動かさないスクロール）
+fn e314(ed: &mut Ed) -> R {
+    ed.close_all()?;
+    for n in ["tab_a.txt", "tab_b.txt", "tab_c.txt"] {
+        open_focus(ed, n)?;
+    }
+    let step = |ed: &Ed, vk: VIRTUAL_KEY, to: &str, what: &str| -> Result<(), String> {
+        ed.fg()?;
+        input::chord(Mods::CTRL, vk);
+        ed.wait(what, WAIT_MS, |f| f.is_active(to))?;
+        Ok(())
+    };
+    step(
+        ed,
+        VK_NEXT,
+        "tab_a.txt",
+        "Ctrl+PageDown wraps from the last tab to the first",
+    )?;
+    step(
+        ed,
+        VK_NEXT,
+        "tab_b.txt",
+        "Ctrl+PageDown goes to the next tab",
+    )?;
+    step(
+        ed,
+        VK_PRIOR,
+        "tab_a.txt",
+        "Ctrl+PageUp goes to the previous tab",
+    )?;
+    step(
+        ed,
+        VK_PRIOR,
+        "tab_c.txt",
+        "Ctrl+PageUp wraps from the first tab to the last",
+    )?;
+    // スクロール（100 行：画面に入りきらなければ top が動く）
+    open_focus(ed, "lines100.txt")?;
+    input::chord(Mods::CTRL, VK_HOME);
+    ed.wait("caret on line 1", WAIT_MS, |f| f.p.line == 1)?;
+    input::repeat(VK_DOWN, 9);
+    let f = ed.wait("caret on line 10", WAIT_MS, |f| f.p.line == 10)?;
+    let top0 = f.p.top;
+    input::chord(Mods::CTRL, VK_DOWN);
+    let down = ed.wait("Ctrl+Down scrolls one line", WAIT_MS, |f| {
+        f.p.top == top0 + 1 && f.p.line == 10
+    })?;
+    input::chord(Mods::CTRL, VK_UP);
+    ed.wait("Ctrl+Up scrolls back", WAIT_MS, |f| {
+        f.p.top == top0 && f.p.line == 10
+    })?;
+    Ok(format!(
+        "tabs a>b>c: PageDown wrapped to a, b; PageUp a, wrapped to c; lines100: top {top0} -> {} (Ctrl+Down) -> {top0} (Ctrl+Up), caret stayed on line 10",
+        down.p.top
+    ))
+}
+
+/// E315：Ctrl+, で設定の画面が開く（Esc で閉じる）
+fn e315(ed: &mut Ed) -> R {
+    ed.fg()?;
+    input::chord(Mods::CTRL, VK_OEM_COMMA);
+    let dlg = dialog::wait_settings_dialog(&ed.ide, Duration::from_millis(3000))
+        .ok_or("Ctrl+, did not open the settings dialog")?;
+    input::tap(VK_ESCAPE);
+    let via_esc = dialog::wait_dialog_gone(dlg, Duration::from_millis(3000));
+    if !via_esc {
+        ensure(dialog::click(dlg, dialog::ID_CANCEL), || {
+            "could not close the settings dialog".into()
+        })?;
+        ensure(
+            dialog::wait_dialog_gone(dlg, Duration::from_secs(5)),
+            || "the settings dialog did not close".into(),
+        )?;
+    }
+    Ok(format!(
+        "Ctrl+, opened the settings dialog, closed by {}",
+        if via_esc {
+            "Esc"
+        } else {
+            "the Cancel button (Esc did not close it)"
+        }
+    ))
+}
+
+/// E316：閉じたタブを Ctrl+Shift+T で開き直す
+fn e316(ed: &mut Ed) -> R {
+    ed.close_all()?;
+    open_focus(ed, "tab_a.txt")?;
+    open_focus(ed, "tab_b.txt")?;
+    ed.fg()?;
+    input::chord(Mods::CTRL, VK_W);
+    ed.wait("Ctrl+W closes tab_b", WAIT_MS, |f| {
+        f.tabs.len() == 1 && f.tab("tab_b.txt").is_none()
+    })?;
+    let vis = term_visible(&ed.full()?);
+    input::chord(Mods::CTRL_SHIFT, VK_T);
+    let f = ed.wait("Ctrl+Shift+T reopens tab_b", WAIT_MS, |f| {
+        f.tabs.len() == 2 && f.is_active("tab_b.txt")
+    })?;
+    ensure(term_visible(&f) == vis, || {
+        "Ctrl+Shift+T toggled the terminal".into()
+    })?;
+    Ok("closed tab_b.txt with Ctrl+W, Ctrl+Shift+T reopened it (2 tabs, tab_b active, terminal unchanged). Caret/scroll restore is not checked".into())
 }
 
 /// E303・E304 はツリーが要るので、一時フォルダをワークスペースとして開いた 2 つ目の IDE で行う
@@ -212,14 +579,24 @@ type StepFn = fn(&mut Ed) -> R;
 pub fn run(exe: &Path, shots: Option<&Path>) -> Result<Vec<Step>, String> {
     let mut steps = Vec::with_capacity(STEP_IDS.len());
 
-    // 1 つ目：ワークスペースなし（E300〜E302・E305・E306）
+    // 1 つ目：ワークスペースなし（E300〜E302・E305〜E316）
     let mut ed = Ed::launch(exe, shots)?;
-    let plain: [(&'static str, StepFn); 5] = [
+    let plain: [(&'static str, StepFn); 15] = [
         ("E300", e300),
         ("E301", e301),
         ("E302", e302),
         ("E305", e305),
         ("E306", e306),
+        ("E307", e307),
+        ("E308", e308),
+        ("E309", e309),
+        ("E310", e310),
+        ("E311", e311),
+        ("E312", e312),
+        ("E313", e313),
+        ("E314", e314),
+        ("E315", e315),
+        ("E316", e316),
     ];
     steps.extend(plain.into_iter().map(|(id, f)| ed.step(id, f)));
     // ターミナルのシェルが動いていると終了の確認（C-002）が出るので、閉じてから終える
@@ -277,7 +654,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn step_ids_are_e300_to_e306() {
+    fn step_ids_are_e300_to_e316() {
         for (i, id) in STEP_IDS.iter().enumerate() {
             assert_eq!(*id, format!("E{}", 300 + i));
         }

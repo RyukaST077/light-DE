@@ -681,7 +681,7 @@ fn tm10(exe: &Path) -> Result<InputRegress, String> {
         r.plain.push(p.stats.input_p95);
         // ターミナルを開いてシェルのプロンプトを待ち、Shift+F6 でエディタへ戻す（パネルは表示したまま）
         let open_term: crate::latency::BeforeSamples<'static> = Box::new(|_: &crate::proc::Ide| {
-            input::chord(Mods::CTRL_SHIFT, VK_T);
+            input::toggle_terminal();
             sleep(Duration::from_millis(3000));
             // F6 はターミナルの次（ツリー）へ進むので、Shift+F6 でエディタへ戻す
             input::chord(Mods::SHIFT, VK_F6);

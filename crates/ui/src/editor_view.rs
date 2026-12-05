@@ -704,12 +704,43 @@ impl EditorView {
     // ---- キー・文字 ----
 
     /// キー押下を編集コマンドへ翻訳する（M-030 §4.3）。`Shell` が処理しなかったキーだけを渡す。
-    /// IME 変換中・Alt 付き・割り当てのないキー（Insert、Ctrl+↑↓ など）は `None`。
+    /// IME 変換中・割り当てのないキー（Insert、Ctrl+↑↓ など）は `None`。Alt は Alt+↑↓（行の移動・複製）
+    /// だけ受ける。`Ctrl+]`／`Ctrl+[` は字下げの単位を知らないので `Indent::Tab` を仮に入れて返す
+    /// （アプリ側が文書から決めた単位に差し替える：R-08）。
     pub fn on_key(&self, e: &KeyEvent) -> Option<EditCmd> {
-        if e.composing || e.alt {
+        if e.composing {
             return None;
         }
         let (ctrl, shift) = (e.ctrl, e.shift);
+        if e.alt {
+            if ctrl {
+                return None;
+            }
+            let down = match e.vk {
+                key::UP => false,
+                key::DOWN => true,
+                _ => return None,
+            };
+            return Some(if shift {
+                EditCmd::CopyLines { down }
+            } else {
+                EditCmd::MoveLines { down }
+            });
+        }
+        if ctrl {
+            match e.vk {
+                0x4B if shift => return Some(EditCmd::DeleteLines),
+                0x4C if !shift => return Some(EditCmd::SelectLine),
+                key::RETURN => return Some(EditCmd::InsertLine { above: shift }),
+                0xDD | 0xDB if !shift => {
+                    return Some(EditCmd::Indent {
+                        outdent: e.vk == 0xDB,
+                        unit: ulide_core::editor::lines::Indent::Tab,
+                    });
+                }
+                _ => {}
+            }
+        }
         let mv = |dir| Some(EditCmd::Move { dir, extend: shift });
         match e.vk {
             key::LEFT => mv(if ctrl {
@@ -1061,6 +1092,12 @@ impl EditorView {
                 .trim(self.top_line, self.top_line + vis);
             win.invalidate(Some(self.rect));
         }
+    }
+
+    /// 縦に `delta` 行スクロールする（正＝下へ。Ctrl+↑↓。カーソルは動かさない）。範囲はホイールと同じ。
+    pub fn scroll_lines(&mut self, delta: isize, ed: &EditorState, win: &dyn UiWindow) {
+        let top = self.top_line.saturating_add_signed(delta);
+        self.scroll_to(ed, win, top, self.x_offset);
     }
 
     /// ホイールの量（行数。`delta` と同じ向きが正）。`WHEEL_PAGESCROLL` は 1 画面。

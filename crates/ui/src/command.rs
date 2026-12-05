@@ -89,6 +89,14 @@ pub enum Command {
     EditSelectAll,
     EditFind,
     EditReplace,
+    /// 行へ移動（Ctrl+G：017）。
+    EditGotoLine,
+    /// 行コメントの切り替え（Ctrl+/：017）。
+    EditToggleComment,
+    /// 閉じたタブを開き直す（Ctrl+Shift+T：017）。
+    TabReopenClosed,
+    /// エディタを引数の行数だけスクロール（Ctrl+↑／↓：-1／1。017）。
+    ViewScrollLine(i8),
     ConflictKeep,
     ConflictReload,
     ViewToggleTree,
@@ -113,7 +121,7 @@ pub enum Command {
 
 impl Command {
     /// 全列挙子（`ViewResizePanel`・`Tab*Id` は引数 0 の代表）。表駆動テスト・メニュー定義用。
-    pub const ALL: [Command; 41] = [
+    pub const ALL: [Command; 45] = [
         Command::FileNew,
         Command::FileOpen,
         Command::FileOpenFolder,
@@ -138,6 +146,10 @@ impl Command {
         Command::EditSelectAll,
         Command::EditFind,
         Command::EditReplace,
+        Command::EditGotoLine,
+        Command::EditToggleComment,
+        Command::TabReopenClosed,
+        Command::ViewScrollLine(0),
         Command::ConflictKeep,
         Command::ConflictReload,
         Command::ViewToggleTree,
@@ -184,6 +196,10 @@ impl Command {
             Command::EditSelectAll => "edit.select_all",
             Command::EditFind => "edit.find",
             Command::EditReplace => "edit.replace",
+            Command::EditGotoLine => "edit.goto_line",
+            Command::EditToggleComment => "edit.toggle_comment",
+            Command::TabReopenClosed => "tab.reopen_closed",
+            Command::ViewScrollLine(_) => "view.scroll_line",
             Command::ConflictKeep => "conflict.keep",
             Command::ConflictReload => "conflict.reload",
             Command::ViewToggleTree => "view.toggle_tree",
@@ -242,6 +258,10 @@ impl Command {
                 | Command::EditPaste
                 | Command::EditFind
                 | Command::EditReplace
+                | Command::EditGotoLine
+                | Command::EditToggleComment
+                | Command::TabReopenClosed
+                | Command::ViewScrollLine(_)
                 | Command::ConflictKeep
                 | Command::ConflictReload
                 | Command::TabCopyPath(_)
@@ -282,10 +302,14 @@ impl Command {
             | Command::EditCopy
             | Command::EditSelectAll
             | Command::EditFind
-            | Command::EditReplace => cx.has_tabs,
-            Command::EditUndo | Command::EditRedo | Command::EditCut | Command::EditPaste => {
-                cx.has_tabs && !cx.active_read_only
-            }
+            | Command::EditReplace
+            | Command::EditGotoLine
+            | Command::ViewScrollLine(_) => cx.has_tabs,
+            Command::EditUndo
+            | Command::EditRedo
+            | Command::EditCut
+            | Command::EditPaste
+            | Command::EditToggleComment => cx.has_tabs && !cx.active_read_only,
             Command::TreeNewFile | Command::TreeNewFolder => {
                 cx.workspace_open && cx.tree_selection != TreeSel::None && !cx.tree_busy
             }
@@ -352,6 +376,10 @@ mod tests {
                 Command::EditSelectAll,
                 Command::EditFind,
                 Command::EditReplace,
+                Command::EditGotoLine,
+                Command::EditToggleComment,
+                Command::TabReopenClosed,
+                Command::ViewScrollLine(0),
                 Command::ViewToggleTree,
                 Command::ViewToggleTerminal,
                 Command::ViewFocusNext,
@@ -533,7 +561,7 @@ mod tests {
 
     #[test]
     fn cm09_all_commands_have_unique_names() {
-        assert_eq!(Command::ALL.len(), 41);
+        assert_eq!(Command::ALL.len(), 45);
         let mut names: Vec<&str> = Command::ALL.iter().map(Command::name).collect();
         names.sort_unstable();
         names.dedup();

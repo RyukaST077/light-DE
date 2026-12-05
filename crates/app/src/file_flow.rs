@@ -63,12 +63,17 @@ pub enum OpenFrom {
     Tree,
     /// ファイル名検索（Ctrl+P）の候補
     QuickOpen,
+    /// 閉じたタブを開き直す（Ctrl+Shift+T）
+    Reopen,
 }
 
 impl OpenFrom {
     /// タブを表示した後にエディタへフォーカスを移すか（A-004）。
     fn focuses_editor(self) -> bool {
-        matches!(self, OpenFrom::Tree | OpenFrom::QuickOpen)
+        matches!(
+            self,
+            OpenFrom::Tree | OpenFrom::QuickOpen | OpenFrom::Reopen
+        )
     }
 }
 

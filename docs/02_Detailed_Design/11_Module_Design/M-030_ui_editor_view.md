@@ -78,6 +78,14 @@
 | Tab | `Insert("\t")`（仮置き S-06）。Shift+Tab は何もしない |
 | BackSpace／Delete、Ctrl＋同 | `DeleteBackward(Unit)`／`DeleteForward(Unit)`（Unit＝書記素／単語） |
 | 矢印・Home・End・PageUp・PageDown・Ctrl+Home・Ctrl+End・Ctrl+←→、各＋Shift | `Move { to, extend }`。PageUp／Down の量は表示行数 − 1 |
+| Alt+↑／Alt+↓ | `EditCmd::MoveLines { down }` |
+| Shift+Alt+↑／↓ | `EditCmd::CopyLines { down }` |
+| Ctrl+Shift+K | `EditCmd::DeleteLines` |
+| Ctrl+L | `EditCmd::SelectLine` |
+| Ctrl+Enter／Ctrl+Shift+Enter | `EditCmd::InsertLine { above: false／true }` |
+| Ctrl+]／Ctrl+[（`VK_OEM_6`／`VK_OEM_4`） | `EditCmd::Indent { outdent, unit }`（unit は文書の字下げから決める：M-006） |
+| Ctrl+/（`VK_OEM_2`） | `EditCmd::ToggleComment { token }`（token は app が拡張子から決めて渡す。キーは `edit.toggle_comment` として app へ） |
+| Ctrl+↑／Ctrl+↓ | 表示位置だけ 1 行動かす（`view.scroll_line`）。カーソルは動かさない。範囲は先頭行〜末尾行 |
 | IME の確定文字列（M-023） | `Insert(String)`（`DefWindowProcW` に渡さないのは M-023） |
 
 #### 処理フロー（マウス）

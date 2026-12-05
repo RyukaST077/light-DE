@@ -20,6 +20,7 @@ pub use keymap::{
 pub use overlays::{
     FIND_TIMER, FindHighlights, OWNER_FIND_QUERY, OWNER_FIND_REPLACE,
     find_bar::{FindAction, FindBar, FindInit, FindItem, FindMode, FindOutcome},
+    goto_line::{GotoAction, GotoLine},
     quick_open::{QoRefresh, QuickOpen, QuickOpenAction},
     text_input::{TextInput, TextInputResult},
 };

@@ -96,7 +96,17 @@ pub enum EditCmd {
     Move { dir: MoveDir, extend: bool },
     Mouse { pos: usize, clicks: u8, shift: bool }, MouseDrag { pos: usize },
     SelectAll, Undo, Redo,
+    MoveLines { down: bool }, CopyLines { down: bool }, DeleteLines, SelectLine,
+    InsertLine { above: bool }, Indent { outdent: bool, unit: Indent },
+    ToggleComment { token: &'static str }, GotoLine { line: usize, col: Option<usize> },
 }
+
+// 行の編集（specs/017、2026-12-06）。対象は選択にかかる行（選択が無ければカーソルの行）。改行コードは保つ。
+// MoveLines：行を 1 行上／下へ。先頭・末尾では何もしない。 CopyLines：行を上／下に複製。
+// DeleteLines：行を削除。 SelectLine：行全体を選択（内容は変えない）。
+// InsertLine：行の下／上に空行を挿入しカーソルを置く。 Indent：行頭に unit を足す／外す（unit＝Tab か Spaces(n)）。
+// ToggleComment：全行がコメントなら外し、そうでなければ付ける。 GotoLine：行（と列）へカーソルを移す（内容は変えない）。
+// 取り消し：内容を変える編集は 1 回の置換にして履歴に 1 件だけ記録する（1 操作＝元に戻す 1 回）。
 
 pub enum MoveDir { Left, Right, Up, Down, LineStart, LineEnd, PageUp, PageDown, DocStart, DocEnd, WordLeft, WordRight }
 
@@ -116,3 +126,4 @@ pub enum EditRejected { ReadOnly }
 | 1.1 | 2026-11-28 | 単位 #2 の実装に合わせた注記（`preferred_x`、`ViewMetrics` の絶対位置 A-025、`composition` の送り） | — |
 | 1.2 | 2026-11-29 | 単位 #5（specs/005-clipboard-ime）の実装に合わせた注記（`copy_text` は生の文字列 A-018、変換中の文字列は ui の `EditorView.ime` A-014、貼り付け・切り取りは 1 操作 A-007） | — |
 | 1.3 | 2026-11-30 | 単位 #7（specs/007-find-replace）の実装に合わせた注記（`EditCmd::Select`・`EditCmd::ReplaceRanges` R-04） | — |
+| 1.4 | 2026-12-06 | specs/017-vscode-keybindings：`EditCmd` に行の編集を追加（1 操作は 1 回の置換で履歴に 1 件） | — |

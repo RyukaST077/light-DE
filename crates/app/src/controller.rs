@@ -19,10 +19,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ulide_core::close_flow::{Answer, Step, TabCloseFlow};
+use ulide_core::editor::Selection;
 use ulide_core::errlog::{ErrLog, Level, Record};
 use ulide_core::fileio::{SaveDecision, SaveTarget, plan_save};
 use ulide_core::settings::{LoadResult, Notice as SettingsNotice, Settings};
-use ulide_core::tabs::{TabId, Tabs};
+use ulide_core::tabs::{TabId, TabView, Tabs};
 use ulide_core::{CoreError, EditCmd, EditOutcome, EditRejected, EditorState, Eol};
 use ulide_platform::ErrorKind;
 use ulide_platform::clock::{Clock, UtcClock};
@@ -39,8 +40,8 @@ use ulide_ui::messages::{self, BTN_DISCARD_CLOSE, BTN_SAVE_CLOSE, ConfirmId, Fil
 use ulide_ui::overlays::FIND_TIMER;
 use ulide_ui::overlays::find_bar::{FindBar, FindMode};
 use ulide_ui::{
-    Area, Command, CommandContext, EditorView, InputResult, MenuBarState, NOTICE_MS, NOTICE_TIMER,
-    Notice, QuickOpen, Shell, StatusDoc, TabItem, Theme, TreeView,
+    Area, Command, CommandContext, EditorView, GotoLine, InputResult, MenuBarState, NOTICE_MS,
+    NOTICE_TIMER, Notice, QuickOpen, Shell, StatusDoc, TabItem, Theme, TreeView,
 };
 
 use crate::exit_flow;
@@ -48,6 +49,7 @@ use crate::file_flow::{
     AfterSave, CLOSE_CONFIRM_TAG, DialogTag, Effect, FileFlow, FlowIn, OpenFrom, SaveOutcomeKind,
 };
 use crate::find_flow::{self, FindJob, FindMemory};
+use crate::goto_flow;
 use crate::recovery_flow::{Out, RECOVERY_TAG, RecoveryFlow, TIMER_SNAPSHOT};
 use crate::settings_flow;
 use crate::terminal_flow::{self, NowFn, TerminalState};
@@ -57,6 +59,8 @@ use crate::workspace_flow::{self, WorkspaceState};
 
 /// エディタの表示領域は `Shell` のエディタ領域をこの量だけ内側へ縮める
 /// （`Shell` の 1 DIP のフォーカス枠を残す）。
+/// `Ctrl+]`／`Ctrl+[` が空白字下げの文書で使う幅（設定項目は無い）。
+const INDENT_WIDTH: u8 = 4;
 const VIEW_INSET: f32 = 1.0;
 
 /// `notified` が 1 回に結果を処理する時間の上限（M-16）。超えたら残りは次の通知へ回す。
@@ -175,6 +179,12 @@ pub struct AppState {
     clipboard_path_len: Option<usize>,
     /// ファイル名検索（Ctrl+P、単位 #8）。表示中だけ（起動時は `None`：原則 III）。
     pub quick_open: Option<QuickOpen>,
+    /// 行へ移動（Ctrl+G）。表示中だけ（起動時は `None`：原則 III）。
+    pub(crate) goto: Option<GotoLine>,
+    /// 閉じたタブの履歴（新しいものが末尾。起動時は空で確保なし）。
+    pub(crate) closed_tabs: Vec<ClosedTab>,
+    /// 開き直し中のタブの位置（読み込みが終わってタブを表示したときに戻す。失敗したら捨てる）。
+    pub(crate) pending_restore: Option<ClosedTab>,
     /// ターミナル（単位 #12）。最初に開くまで `None`（起動に新しい処理を足さない：SC-009、TF01）。
     pub(crate) terminal: Option<TerminalState>,
     /// ターミナルの疑似コンソール。`None` なら開かない（テスト・`with_pty` を呼ばない起動）。
@@ -309,6 +319,9 @@ impl AppState {
             tree_popup: None,
             clipboard_path_len: None,
             quick_open: None,
+            goto: None,
+            closed_tabs: Vec::new(),
+            pending_restore: None,
             terminal: None,
             pty: None,
             term_now: terminal_flow::default_now(),
@@ -323,6 +336,19 @@ fn file_name(p: &Path) -> String {
         .to_string_lossy()
         .into_owned()
 }
+
+/// 閉じたタブの履歴 1 件（Ctrl+Shift+T で開き直す：specs/017 R-06）。内容は持たない（パスと位置だけ）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ClosedTab {
+    pub path: PathBuf,
+    /// キャレットのバイト位置
+    pub sel_head: usize,
+    pub top_line: usize,
+    pub scroll_x: f32,
+}
+
+/// 閉じたタブの履歴の最大件数（超えたら古いものから捨てる）。
+pub(crate) const CLOSED_TABS_MAX: usize = 20;
 
 pub struct AppHandler {
     pub(crate) state: AppState,
@@ -879,6 +905,30 @@ impl AppHandler {
                 self.update_status();
                 tree_ops::check_blur(self, win);
             }
+            // 拡張子から行コメントの記号を決める（無題・未対応の種類は何もしない：R-07）
+            Command::EditToggleComment => {
+                let token = self
+                    .state
+                    .tabs
+                    .active()
+                    .and_then(|t| t.path.as_deref())
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .and_then(ulide_core::editor::lines::comment_token);
+                if let Some(token) = token {
+                    self.edit(EditCmd::ToggleComment { token }, win);
+                }
+            }
+            // 上下 1 行ずつスクロール（カーソルは動かさない）
+            Command::ViewScrollLine(d) => {
+                if let Some(tab) = self.state.tabs.active() {
+                    self.state
+                        .view
+                        .scroll_lines(isize::from(d), &tab.editor, win);
+                }
+            }
+            Command::EditGotoLine => goto_flow::toggle(self, win),
+            Command::TabReopenClosed => self.reopen_closed_tab(win),
             Command::TerminalCopy => terminal_flow::copy(&mut self.state, win),
             Command::TerminalPaste => terminal_flow::paste_clipboard(&mut self.state, win),
             _ => {}
@@ -1015,6 +1065,7 @@ impl AppHandler {
             self.state.view.ime_owner_closed(id);
             self.state.ime_orphan = true;
         }
+        self.record_closed_tab(id);
         let Some(closed) = self.state.tabs.close(id) else {
             return;
         };
@@ -1032,6 +1083,51 @@ impl AppHandler {
             self.after_active_changed(win);
         } else {
             self.tabs_changed(win);
+        }
+    }
+
+    /// 閉じるタブの履歴を積む（パスの無いタブは積まない。20 件を超えたら古いものを捨てる：R-06）。
+    fn record_closed_tab(&mut self, id: TabId) {
+        let st = &mut self.state;
+        let Some(tab) = st.tabs.get(id) else {
+            return;
+        };
+        let Some(path) = tab.path.clone() else {
+            return;
+        };
+        let view = if st.tabs.active_id() == Some(id) {
+            st.view.save_view()
+        } else {
+            tab.view
+        };
+        if st.closed_tabs.len() >= CLOSED_TABS_MAX {
+            st.closed_tabs.remove(0);
+        }
+        st.closed_tabs.push(ClosedTab {
+            path,
+            sel_head: tab.editor.sel.head,
+            top_line: view.top_line,
+            scroll_x: view.scroll_x,
+        });
+    }
+
+    /// Ctrl+Shift+T：最後に閉じたタブを開き直す。いま開いている・ディスクに無いものは捨てて次へ（R-06）。
+    pub(crate) fn reopen_closed_tab(&mut self, win: &dyn Window) {
+        while let Some(c) = self.state.closed_tabs.pop() {
+            let open = self
+                .state
+                .tabs
+                .find_by_path(&c.path, &*self.state.paths)
+                .is_some();
+            // ディスクの有無は `FsOps::stat` で見る（1 回だけ・利用者の操作のときだけ。テストでは偽のファイル系）
+            let missing = self.state.fs.stat(&c.path).map_or(true, |s| !s.exists);
+            if open || missing {
+                continue;
+            }
+            let path = c.path.clone();
+            self.state.pending_restore = Some(c);
+            self.flow_in(FlowIn::CmdOpenPath(path, OpenFrom::Reopen), win);
+            return;
         }
     }
 
@@ -1130,7 +1226,18 @@ impl AppHandler {
             }
             Effect::OpenLoadedTab(loaded, path) => {
                 self.save_active_view();
+                // 開き直しなら位置を戻す（`after_active_changed` の `load_view` が表示位置を読む）
+                let restore = self.state.pending_restore.take_if(|c| c.path == path);
                 self.state.tabs.open_loaded(path, *loaded);
+                if let (Some(c), Some(tab)) = (restore, self.state.tabs.active_mut()) {
+                    let buf = &tab.editor.buffer;
+                    let head = buf.grapheme_floor(c.sel_head.min(buf.len()));
+                    tab.editor.sel = Selection::caret(head);
+                    tab.view = TabView {
+                        top_line: c.top_line.min(buf.line_count() - 1),
+                        scroll_x: c.scroll_x.max(0.0),
+                    };
+                }
                 self.sync_watches(win);
                 self.after_active_changed(win);
             }
@@ -1164,7 +1271,12 @@ impl AppHandler {
                 }
             }
             Effect::SaveFinished { tab, outcome } => self.on_save_finished(tab, outcome, win),
-            Effect::ShowError { op, err, name } => self.show_error(win, op, &err, &name),
+            Effect::ShowError { op, err, name } => {
+                if matches!(op, FileOp::Open) {
+                    self.state.pending_restore = None; // 開き直しの読み込みが失敗した
+                }
+                self.show_error(win, op, &err, &name)
+            }
             Effect::SetNotice(n) => {
                 if let Some(r) = self.state.shell.set_notice(n) {
                     win.invalidate(Some(r));
@@ -1317,7 +1429,19 @@ impl AppHandler {
     /// `Shell` にはキャレットの矩形を毎回渡す（メモリへの代入だけ）。
     pub(crate) fn sync_ime(&mut self, win: &dyn Window) {
         let st = &mut self.state;
-        // ファイル名検索の表示中は入力欄（領域・タブの有無によらない：単位 #8）
+        // 行へ移動・ファイル名検索の表示中は入力欄（領域・タブの有無によらない：単位 #8）
+        if let Some(g) = st.goto.as_ref() {
+            if !st.ime_enabled {
+                st.ime_enabled = true;
+                win.ime().enable(true);
+            }
+            let rects = (g.ime_caret_rect(), g.input_rect());
+            if st.last_caret != Some(rects) {
+                st.last_caret = Some(rects);
+                win.ime().set_caret(rects.0, rects.1);
+            }
+            return;
+        }
         if let Some(qo) = st.quick_open.as_ref() {
             if !st.ime_enabled {
                 st.ime_enabled = true;
@@ -1396,10 +1520,26 @@ impl AppHandler {
         });
     }
 
+    /// `Ctrl+]`／`Ctrl+[` の字下げの単位を、アクティブな文書の既存の字下げから決める（R-08）。
+    /// 既定の幅は 4（設定項目は無い）。
+    fn resolve_indent_unit(&self, cmd: EditCmd) -> EditCmd {
+        match (cmd, self.state.tabs.active()) {
+            (EditCmd::Indent { outdent, .. }, Some(tab)) => EditCmd::Indent {
+                outdent,
+                unit: ulide_core::editor::lines::indent_unit(&tab.editor.buffer, INDENT_WIDTH),
+            },
+            (cmd, _) => cmd,
+        }
+    }
+
     /// Shell の入力結果を実行する：コマンド → メニュー表示 → 再描画。キーを消費したかを返す。
     fn apply_input(&mut self, res: InputResult, win: &dyn Window) -> bool {
         for cmd in res.commands {
             self.dispatch(cmd, win);
+        }
+        // 2 打鍵の組み合わせの割り当て無し等：数秒の通知
+        if let Some(n) = res.timed_notice {
+            self.state.shell.show_notice_timed(win, n, NOTICE_MS);
         }
         if let Some(m) = res.open_menu {
             win.popup_menu(m, self.state.shell.menu_style());
@@ -1465,6 +1605,11 @@ impl WindowHandler for AppHandler {
         {
             qo.paint(r, win.shaper(), theme);
         }
+        if let Some(g) = st.goto.as_mut()
+            && g.rect().intersects(&dirty)
+        {
+            g.paint(r, win.shaper(), theme);
+        }
         // 最初の描画が終わってから測定用のフォルダ・ファイルを開く（M-54）
         workspace_flow::fire_perf_workspace(self, win);
         self.fire_perf_open(win);
@@ -1476,6 +1621,7 @@ impl WindowHandler for AppHandler {
     fn resized(&mut self, win: &dyn Window, size: SizeDip) {
         self.state.shell.set_client_size(size);
         self.sync_view_rect();
+        goto_flow::relayout(self, win);
         self.state.view.ensure_metrics(win.shaper());
         if !self.state.tabs_synced {
             self.tabs_sync(win, false); // 起動時のタブを最初に 1 回だけタブバーへ渡す
@@ -1493,6 +1639,11 @@ impl WindowHandler for AppHandler {
         }
         self.dismiss_tooltip(win);
         // ファイル名検索の表示中はこの画面が受ける（検索バーより前。Alt+F4・F6 だけ従来へ：単位 #8 の R-09）
+        if goto_flow::on_key(self, win, &e) {
+            self.state.shell.key_taken(e.vk);
+            self.sync_ime(win);
+            return true;
+        }
         if workspace_flow::qo_key(self, win, &e) {
             self.state.shell.key_taken(e.vk);
             self.sync_status(win);
@@ -1529,6 +1680,7 @@ impl WindowHandler for AppHandler {
             && !self.state.tabs.is_empty()
             && let Some(cmd) = self.state.view.on_key(&e)
         {
+            let cmd = self.resolve_indent_unit(cmd);
             self.edit(cmd, win);
             handled = true;
         }
@@ -1566,6 +1718,10 @@ impl WindowHandler for AppHandler {
             return;
         }
         self.dismiss_tooltip(win);
+        if goto_flow::on_char(self, win, text) {
+            self.sync_ime(win);
+            return;
+        }
         if workspace_flow::qo_char(self, win, text) {
             self.sync_ime(win);
             return;
@@ -1601,6 +1757,10 @@ impl WindowHandler for AppHandler {
             return;
         }
         // ファイル名検索の表示中：画面の上はこの画面。外の押下は閉じてから従来の経路へ（A-010：単位 #8）
+        if goto_flow::on_mouse(self, win, &e) {
+            self.sync_ime(win);
+            return;
+        }
         if workspace_flow::qo_mouse(self, win, &e) {
             self.sync_ime(win);
             return;
@@ -1714,6 +1874,9 @@ impl WindowHandler for AppHandler {
     }
 
     fn cursor_at(&self, p: PointDip) -> CursorShape {
+        if let Some(c) = self.state.goto.as_ref().and_then(|g| g.cursor_at(p)) {
+            return c;
+        }
         if let Some(c) = self.state.quick_open.as_ref().and_then(|q| q.cursor_at(p)) {
             return c;
         }
@@ -1796,6 +1959,10 @@ impl WindowHandler for AppHandler {
             }
         }
         // ファイル名検索の入力欄（タブが無くても使える：単位 #8）
+        if goto_flow::on_ime(self, win, &ev) {
+            self.sync_ime(win);
+            return;
+        }
         if workspace_flow::qo_ime(self, win, &ev) {
             self.sync_ime(win);
             return;
@@ -1823,6 +1990,13 @@ impl WindowHandler for AppHandler {
         let Some(tab) = st.tabs.active() else {
             return;
         };
+        // 変換の開始で、待っている 2 打鍵目は取り消す
+        if let ImeEvent::Composition(_) = ev
+            && !st.view.is_composing()
+            && let Some(r) = st.shell.cancel_chord()
+        {
+            win.invalidate(Some(r));
+        }
         let action = st.view.on_ime(ev, tab.id, &tab.editor, win);
         if let ImeAction::Commit { owner, text } = action {
             self.commit_ime(owner, &text, win);
@@ -1832,6 +2006,9 @@ impl WindowHandler for AppHandler {
 
     fn ime_char_rect(&self, byte: usize) -> Option<RectDip> {
         let st = &self.state;
+        if let Some(g) = st.goto.as_ref() {
+            return g.ime_char_rect(byte);
+        }
         if let Some(qo) = st.quick_open.as_ref() {
             return qo.ime_char_rect(byte);
         }
@@ -1849,6 +2026,9 @@ impl WindowHandler for AppHandler {
 
     fn focus_changed(&mut self, win: &dyn Window, focused: bool) {
         let st = &mut self.state;
+        if !focused && let Some(r) = st.shell.cancel_chord() {
+            win.invalidate(Some(r));
+        }
         st.view
             .focus_changed(focused, st.tabs.active().map(|t| &t.editor), win);
         self.sync_ime(win);
@@ -3627,7 +3807,9 @@ mod tests {
                     "すべて選択(A)",
                     // 単位 #7：タブがあれば［検索］［置換］も有効（contracts/ui-findbar.md K24、tasks T013）
                     "検索(F)",
-                    "置換(H)"
+                    "置換(H)",
+                    "行へ移動(G)…",
+                    "行コメントの切り替え(M)"
                 ]
             );
             match &reqs[0].0.items[6] {
@@ -7030,5 +7212,309 @@ c", 1, 1, false,
         h.perf_fault(&w, 0);
         h.perf_fault(&w, 3);
         h.perf_fault(&w, 1);
+    }
+
+    // ---- VS Code 風キー割り当て（017：行の操作・コメント・スクロール・2 打鍵） ----
+
+    fn alt_up() -> KeyEvent {
+        key(0x26, false, true)
+    }
+
+    #[test]
+    fn alt_up_moves_the_line_up() {
+        let (mut h, w) = ready();
+        h.char_input(
+            &w, "a
+b",
+        );
+        assert!(h.key_down(&w, alt_up()));
+        assert_eq!(
+            text(&h),
+            "b
+a"
+        );
+    }
+
+    #[test]
+    fn ctrl_bracket_indents_with_the_documents_unit() {
+        let (mut h, w) = ready();
+        h.char_input(
+            &w, "x
+    y",
+        );
+        assert!(h.key_down(&w, key(0xDD, true, false)));
+        assert_eq!(
+            text(&h),
+            "x
+        y"
+        );
+        assert!(h.key_down(&w, key(0xDB, true, false)));
+        assert_eq!(
+            text(&h),
+            "x
+    y"
+        );
+    }
+
+    #[test]
+    fn toggle_comment_uses_the_extension_and_ignores_untitled() {
+        let (mut h, w, fs) = setup_fs();
+        h.resized(&w, size());
+        open_text(&mut h, &w, &fs, "C:/t/a.rs", "let a;");
+        h.dispatch(Command::EditToggleComment, &w);
+        assert_eq!(text(&h), "// let a;");
+        h.dispatch(Command::FileNew, &w);
+        h.char_input(&w, "plain");
+        h.dispatch(Command::EditToggleComment, &w);
+        assert_eq!(text(&h), "plain");
+    }
+
+    #[test]
+    fn view_scroll_line_moves_top_not_the_caret() {
+        let (mut h, w) = ready();
+        let big: String = (0..200)
+            .map(|i| {
+                format!(
+                    "line{i}
+"
+                )
+            })
+            .collect();
+        h.char_input(&w, &big);
+        let cur = h.state().tabs.active().unwrap().editor.sel;
+        let top = h.state().view.top_line();
+        assert!(top > 0);
+        h.dispatch(Command::ViewScrollLine(-1), &w);
+        assert_eq!(h.state().view.top_line(), top - 1);
+        h.dispatch(Command::ViewScrollLine(1), &w);
+        assert_eq!(h.state().view.top_line(), top);
+        assert_eq!(h.state().tabs.active().unwrap().editor.sel, cur);
+    }
+
+    #[test]
+    fn unassigned_chord_shows_a_timed_notice() {
+        let (mut h, w) = ready();
+        assert!(h.key_down(&w, key(0x4B, true, false)));
+        assert!(h.key_down(&w, key(0x58, false, false)));
+        assert!(
+            h.state()
+                .shell
+                .notice_text()
+                .is_some_and(|t| t.contains("割り当てられていません"))
+        );
+        assert!(w.timers.borrow().iter().any(|(id, _)| *id == NOTICE_TIMER));
+    }
+
+    // ---- 単位 #17：行へ移動（Ctrl+G）・閉じたタブを開き直す（Ctrl+Shift+T） ----
+
+    fn lines_text(n: usize) -> String {
+        (0..n).map(|i| format!("line{i}\n")).collect()
+    }
+
+    fn head_line(h: &AppHandler) -> usize {
+        let e = &h.state().tabs.active().unwrap().editor;
+        e.buffer.line_of(e.sel.head)
+    }
+
+    fn type_text(h: &mut AppHandler, w: &FakeWindow, s: &str) {
+        h.char_input(w, s);
+    }
+
+    #[test]
+    fn goto_line_is_absent_at_startup_and_opens_on_ctrl_g() {
+        let (mut h, w, fs) = setup_fs();
+        h.resized(&w, size());
+        assert!(h.state.goto.is_none());
+        fs.put("C:/t/g.txt", lines_text(100).into_bytes());
+        open_file(&mut h, &w, "C:/t/g.txt");
+        assert!(h.key_down(&w, key(0x47, true, false)));
+        assert!(h.state.goto.is_some());
+        // Esc で閉じて捨てる
+        assert!(h.key_down(&w, key(0x1B, false, false)));
+        assert!(h.state.goto.is_none());
+    }
+
+    #[test]
+    fn goto_line_enter_moves_the_caret_and_scrolls_it_into_view() {
+        let (mut h, w, fs) = setup_fs();
+        h.resized(&w, size());
+        fs.put("C:/t/g.txt", lines_text(300).into_bytes());
+        open_file(&mut h, &w, "C:/t/g.txt");
+        h.key_down(&w, key(0x47, true, false));
+        type_text(&mut h, &w, "250");
+        assert!(h.key_down(&w, key(0x0D, false, false)));
+        assert!(h.state.goto.is_none());
+        assert_eq!(head_line(&h), 249);
+        assert_eq!(h.state().shell.focus(), Area::Editor);
+        let top = h.state.view.top_line();
+        assert!(top <= 249 && 249 < top + 100 && top > 0, "top {top}");
+        // 行:列、行数を超えた値は最終行へ
+        h.key_down(&w, key(0x47, true, false));
+        type_text(&mut h, &w, "3:4");
+        h.key_down(&w, key(0x0D, false, false));
+        let e = &h.state().tabs.active().unwrap().editor;
+        assert_eq!(
+            (
+                e.buffer.line_of(e.sel.head),
+                e.sel.head - e.buffer.line_start(2)
+            ),
+            (2, 3)
+        );
+        h.key_down(&w, key(0x47, true, false));
+        type_text(&mut h, &w, "99999");
+        h.key_down(&w, key(0x0D, false, false));
+        assert_eq!(head_line(&h), 300); // 末尾の空行（行数は改行の後ろも 1 行）
+    }
+
+    #[test]
+    fn goto_line_invalid_input_stays_open_with_an_error() {
+        let (mut h, w, fs) = setup_fs();
+        h.resized(&w, size());
+        fs.put("C:/t/g.txt", lines_text(10).into_bytes());
+        open_file(&mut h, &w, "C:/t/g.txt");
+        h.key_down(&w, key(0x47, true, false));
+        type_text(&mut h, &w, "0");
+        h.key_down(&w, key(0x0D, false, false));
+        assert!(h.state.goto.as_ref().unwrap().has_error());
+        let r = paint_full(&mut h, &w);
+        assert!(r.ops.iter().any(|o| matches!(o,
+            DrawOp::DrawText { s, .. } if s.starts_with("1〜"))));
+        // 外のクリックで閉じる
+        h.mouse(&w, mouse_at(MouseKind::Down, 5.0, 580.0, 0));
+        assert!(h.state.goto.is_none());
+    }
+
+    fn open_n(h: &mut AppHandler, w: &FakeWindow, fs: &FakeFs, n: usize) -> Vec<String> {
+        let mut paths = Vec::new();
+        for i in 0..n {
+            let p = format!("C:/t/f{i}.txt");
+            fs.put(&p, lines_text(50).into_bytes());
+            open_file(h, w, &p);
+            paths.push(p);
+        }
+        paths
+    }
+
+    fn close_active(h: &mut AppHandler, w: &FakeWindow) {
+        let id = h.state().tabs.active_id().unwrap();
+        h.close_tab(id, w);
+    }
+
+    #[test]
+    fn closed_tabs_are_empty_at_startup_and_untitled_is_never_recorded() {
+        let (mut h, w) = ready();
+        assert!(h.state.closed_tabs.is_empty());
+        assert_eq!(h.state.closed_tabs.capacity(), 0);
+        close_active(&mut h, &w);
+        assert!(h.state.closed_tabs.is_empty());
+    }
+
+    #[test]
+    fn closed_tabs_keep_the_latest_20_and_reopen_in_lifo_order() {
+        let (mut h, w, fs) = setup_fs();
+        h.resized(&w, size());
+        let paths = open_n(&mut h, &w, &fs, 22);
+        let mut order = Vec::new();
+        for _ in 0..22 {
+            order.push(h.state().tabs.active().unwrap().path.clone().unwrap());
+            close_active(&mut h, &w);
+        }
+        assert_eq!(h.state.closed_tabs.len(), CLOSED_TABS_MAX);
+        assert_eq!(paths.len(), 22);
+        // 最初に閉じた 2 つは捨てられ、残りは閉じた順（末尾が最新）
+        let kept: Vec<PathBuf> = h.state.closed_tabs.iter().map(|c| c.path.clone()).collect();
+        assert_eq!(kept, order[2..]);
+        // 最後に閉じたものから開き直す（閉じた順は f21 → f0 の逆：f0 が最後）
+        let last = h.state.closed_tabs.last().unwrap().path.clone();
+        h.dispatch(Command::TabReopenClosed, &w);
+        wait(&mut h, &w, |h| {
+            h.state()
+                .tabs
+                .active()
+                .is_some_and(|t| t.path.as_deref() == Some(last.as_path()))
+        });
+        assert_eq!(h.state.closed_tabs.len(), CLOSED_TABS_MAX - 1);
+        assert_eq!(h.state().shell.focus(), Area::Editor);
+    }
+
+    #[test]
+    fn reopen_skips_open_and_missing_files() {
+        let (mut h, w, fs) = setup_fs();
+        h.resized(&w, size());
+        let paths = open_n(&mut h, &w, &fs, 3);
+        for _ in 0..3 {
+            close_active(&mut h, &w);
+        }
+        // 閉じた順：f2, f1, f0。末尾は f0。f0 は既に開き直してある・f1 は消えた状況にする
+        assert!(h.key_down(&w, key(0x4F, true, false)));
+        let tag = last_dialog_tag(&w);
+        h.dialog_done(&w, tag, DialogResult::Picked(PathBuf::from(&paths[0])));
+        wait(&mut h, &w, |h| {
+            h.state().tabs.len() == 1 && h.state().tabs.active().is_some_and(|t| t.path.is_some())
+        });
+        fs.remove(Path::new(&paths[1]));
+        h.dispatch(Command::TabReopenClosed, &w);
+        wait(&mut h, &w, |h| {
+            h.state()
+                .tabs
+                .active()
+                .is_some_and(|t| t.path.as_deref() == Some(Path::new(&paths[2])))
+        });
+        assert!(h.state.closed_tabs.is_empty());
+        // 履歴が空なら何もしない
+        let n = h.state().tabs.len();
+        h.dispatch(Command::TabReopenClosed, &w);
+        assert_eq!(h.state().tabs.len(), n);
+    }
+
+    #[test]
+    fn reopen_restores_the_caret_and_scroll_position() {
+        let (mut h, w, fs) = setup_fs();
+        h.resized(&w, size());
+        fs.put("C:/t/r.txt", lines_text(300).into_bytes());
+        open_file(&mut h, &w, "C:/t/r.txt");
+        h.key_down(&w, key(0x47, true, false));
+        type_text(&mut h, &w, "200");
+        h.key_down(&w, key(0x0D, false, false));
+        let (head, top) = (
+            h.state().tabs.active().unwrap().editor.sel.head,
+            h.state.view.top_line(),
+        );
+        assert!(top > 0);
+        fs.put("C:/t/other.txt", "x");
+        open_file(&mut h, &w, "C:/t/other.txt");
+        let id = h
+            .state()
+            .tabs
+            .find_by_path(Path::new("C:/t/r.txt"), &*h.state.paths);
+        // 非アクティブなタブを閉じる（保存済みの表示位置を使う）
+        h.close_tab(id.unwrap(), &w);
+        assert_eq!(h.state.closed_tabs.last().unwrap().sel_head, head);
+        h.dispatch(Command::TabReopenClosed, &w);
+        wait(&mut h, &w, |h| {
+            h.state()
+                .tabs
+                .active()
+                .is_some_and(|t| t.path.as_deref() == Some(Path::new("C:/t/r.txt")))
+        });
+        assert_eq!(h.state().tabs.active().unwrap().editor.sel.head, head);
+        assert_eq!(h.state.view.top_line(), top);
+        assert!(h.state.pending_restore.is_none());
+    }
+
+    #[test]
+    fn failed_reopen_drops_the_pending_restore() {
+        let (mut h, w, fs) = setup_fs();
+        h.resized(&w, size());
+        let paths = open_n(&mut h, &w, &fs, 1);
+        close_active(&mut h, &w);
+        h.dispatch(Command::TabReopenClosed, &w);
+        // 読み込みが終わる前に消えたことにする（結果はエラー）
+        fs.remove(Path::new(&paths[0]));
+        for _ in 0..200 {
+            h.notified(&w);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(h.state.pending_restore.is_none());
     }
 }

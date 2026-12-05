@@ -38,7 +38,7 @@
 | SCR-013 | 完全削除の再確認 | C-008 | ROLE-001 | ゴミ箱へ移動できない | OS 標準 | FNC-026 |
 | SCR-014 | 実行中ターミナルを閉じる確認 | C-009 | ROLE-001 | 実行中のターミナルを閉じる | OS 標準 | FNC-032 |
 | SCR-015 | ファイルを開くダイアログ | OS のファイル選択 | ROLE-001 | Ctrl+O | OS 標準 | FNC-013 |
-| SCR-016 | フォルダを開くダイアログ | OS のフォルダ選択 | ROLE-001 | Ctrl+Shift+O | OS 標準 | FNC-009 |
+| SCR-016 | フォルダを開くダイアログ | OS のフォルダ選択 | ROLE-001 | Ctrl+K Ctrl+O | OS 標準 | FNC-009 |
 | SCR-017 | 名前を付けて保存ダイアログ | OS の保存先選択 | ROLE-001 | Ctrl+Shift+S、新規タブの保存 | OS 標準 | FNC-014 |
 | SCR-018 | エラー表示 | 実行できなかった操作の原因の提示 | ROLE-001 | 各操作の失敗 | OS 標準 | FNC-003、009、013、014、025〜027、029、035 |
 
@@ -62,7 +62,7 @@ graph TB
     S001 -->|設定| S004[SCR-004 設定]
     S004 -->|OK / キャンセル| S001
     S001 -->|Ctrl+O| S015[SCR-015 ファイルを開く]
-    S001 -->|Ctrl+Shift+O| S016[SCR-016 フォルダを開く]
+    S001 -->|Ctrl+K Ctrl+O| S016[SCR-016 フォルダを開く]
     S001 -->|新規タブの保存 / Ctrl+Shift+S| S017[SCR-017 名前を付けて保存]
     S017 -->|同名あり| S009[SCR-009 上書き確認]
     S001 -->|保存時に外部変更を検出| S011[SCR-011 外部変更後の上書き確認]
@@ -152,7 +152,7 @@ graph TB
 | I-004 | 一致する箇所はありません | 情報（バー内） | — | FR-028 | SCR-003 |
 | I-005 | ファイル一覧を作成しています…（{n} 件） | 情報（オーバーレイ内） | — | 初回のファイル名検索 | SCR-002 |
 | I-006 | このタブは読み取り専用です。編集した内容を保存するには「名前を付けて保存」を使ってください。 | 情報 | — | 読み取り専用のタブへの編集操作（EX-035） | SCR-001 |
-| I-007 | フォルダが開かれていません。ファイル名で開くには、先にフォルダを開いてください（Ctrl+Shift+O）。 | 情報 | — | ワークスペース未選択で Ctrl+P | SCR-001 |
+| I-007 | フォルダが開かれていません。ファイル名で開くには、先にフォルダを開いてください（Ctrl+K Ctrl+O）。 | 情報 | — | ワークスペース未選択で Ctrl+P | SCR-001 |
 | I-008 | {n} 件を置換しました。 | 情報 | — | すべて置換の完了 | SCR-001 |
 | I-009 | 「{name}」を保存しています… | 情報（保存完了まで表示） | — | 1 MB を超えるファイルの保存 | SCR-001 |
 | I-301 | [プロセスは終了しました（終了コード {code}）] | 情報（ターミナル内の最終行） | — | EX-026 | SCR-001 |
@@ -186,7 +186,7 @@ graph TB
 
 | No | 項目 | 位置 | 表示内容 | 表示条件 |
 | -- | -- | -- | -- | -- |
-| 1 | 通知 | 左 | W-／I- のメッセージ（1 件。W が I より優先） | 通知があるとき |
+| 1 | 通知 | 左 | W-／I- のメッセージ（1 件。W が I より優先）。2 段のキーの待ち中は「(Ctrl+K) が押されました。2 つ目のキーを待っています…」（取り消しまで）、割り当てが無かったときは「(Ctrl+K, {キー}) にコマンドは割り当てられていません」（5 秒） | 通知があるとき |
 | 2 | 読み取り専用 | 右 | `読み取り専用` | アクティブなタブが読み取り専用 |
 | 3 | 未保存 | 右 | `● 未保存` | アクティブなタブが未保存（FR-031） |
 | 4 | 改行コード | 右 | `LF` ／ `CRLF` ／ `混在 (LF)` ／ `混在 (CRLF)`（括弧内は新しい改行に使うコード：BRL-002） | タブがあるとき |
@@ -203,7 +203,7 @@ graph TB
 | -- | -- |
 | Default | 起動直後は空の新規タブ「無題-1」を 1 つ開いた状態（仮置き S-04: 「編集可能状態」＝文字を入力して表示できる状態（01 用語）を起動直後に満たすため。ファイルを開いたとき、無題-1 が未編集なら置き換える） |
 | Loading | 1 MB を超えるファイルの読み込み中は、ステータスバーに I-002。タブは読み込み完了後に表示（読み込み中も他の操作は可：NFR-009） |
-| Empty | タブが 0 個のときはエディタ領域に「Ctrl+N で新規作成、Ctrl+O でファイルを開く、Ctrl+Shift+O でフォルダを開く」を表示。ワークスペース未選択時はツリーに「フォルダが開かれていません（Ctrl+Shift+O）」 |
+| Empty | タブが 0 個のときはエディタ領域に「Ctrl+N で新規作成、Ctrl+O でファイルを開く、Ctrl+K Ctrl+O でフォルダを開く」を表示。ワークスペース未選択時はツリーに「フォルダが開かれていません（Ctrl+K Ctrl+O）」 |
 | Error | §3.2 の方式 |
 
 ### 3.6 キーボード操作
@@ -213,17 +213,18 @@ ASM-059 の基本ショートカット（FR-063）に、NFR-020（全 P0 操作�
 | -- | -- | -- | -- |
 | Ctrl+N | 新規作成（`file.new`） | 全体 | ASM-059 |
 | Ctrl+O | ファイルを開く（`file.open`） | 全体 | ASM-059 |
-| Ctrl+Shift+O | フォルダを開く（`file.open_folder`） | 全体 | ASM-059 |
+| Ctrl+K → Ctrl+O | フォルダを開く（`file.open_folder`）。2 段のキー（M-034 §4.6）。1 つ目の後はステータスバーに「(Ctrl+K) が押されました。2 つ目のキーを待っています…」と表示。第 2 キーに割り当てが無いときはそのキーを捨て、「(Ctrl+K, {キー}) にコマンドは割り当てられていません」を 5 秒表示。Esc・フォーカスの移動・マウス・IME の開始で取り消す | 全体（ターミナル以外） | ASM-059 |
 | Ctrl+P | ファイル名で開く（`file.quick_open`） | 全体 | ASM-059 |
 | Ctrl+S | 保存（`file.save`） | 全体 | ASM-059 |
 | Ctrl+Shift+S | 名前を付けて保存（`file.save_as`） | 全体 | ASM-059 |
 | Ctrl+W | タブを閉じる（`tab.close`） | 全体 | ASM-059 |
-| Ctrl+Tab ／ Ctrl+Shift+Tab | 次／前のタブ（`tab.next` ／ `tab.prev`）。タブバーの並び順（左→右、端で折り返す）（仮置き S-05） | 全体 | ASM-059 |
+| Ctrl+Tab ／ Ctrl+Shift+Tab、Ctrl+PageDown ／ Ctrl+PageUp | 次／前のタブ（`tab.next` ／ `tab.prev`）。タブバーの並び順（左→右、端で折り返す）（仮置き S-05）。Ctrl+PageUp／PageDown は ASM-059 の 2026/12/06 の変更 | 全体（ターミナルでも） | ASM-059 |
+| Ctrl+Shift+T | 閉じたタブを開き直す（`tab.reopen_closed`）。ウィンドウごとに最大 20 件、メモリのみ。開いている・見つからないファイルと無題は飛ばす。カーソルとスクロールを戻す | 全体（ターミナルでも） | ASM-059 |
 | Ctrl+Z ／ Ctrl+Y・Ctrl+Shift+Z | 元に戻す／やり直し（`edit.undo` ／ `edit.redo`） | エディタ | ASM-059 |
 | Ctrl+X ／ C ／ V ／ A | 切り取り／コピー／貼り付け／すべて選択 | エディタ | ASM-059 |
 | Ctrl+F ／ Ctrl+H | 検索／置換（`edit.find` ／ `edit.replace`） | 全体 | ASM-059 |
 | Ctrl+@ | ターミナルパネルの表示切り替え（`view.toggle_terminal`）。仮想キー `VK_OEM_3` に割り当てる（JIS 配列で `@`、US 配列では `` ` `` になる）（仮置き S-05） | 全体 | ASM-059 |
-| Ctrl+Shift+T | Ctrl+@ の代替（`view.toggle_terminal`）。US 配列＋日本語 IME では Ctrl+@ が IME に奪われて届かないため（PO 判断 2026-11-28）。メニューの表示は Ctrl+@ | 全体 | M-034 §4.2 |
+| Ctrl+Shift+@（US 配列では Ctrl+Shift+`） | Ctrl+@ の代替（`view.toggle_terminal`）。US 配列＋日本語 IME では Ctrl+@ が IME に奪われて届かないため（PO 判断 2026-11-28、2026-12-06 に Ctrl+Shift+T から変更）。メニューの表示は Ctrl+@ | 全体（ターミナルでも） | M-034 §4.2 |
 | Ctrl+B | ファイルツリーパネルの表示切り替え（`view.toggle_tree`） | 全体 | ASM-059 |
 | Ctrl+Shift+C ／ Ctrl+Shift+V | ターミナルのコピー／貼り付け | ターミナル | ASM-059 |
 | Ctrl+C（ターミナル） | シェルへ割り込み（0x03）を送る | ターミナル | ASM-059 |
@@ -236,16 +237,26 @@ ASM-059 の基本ショートカット（FR-063）に、NFR-020（全 P0 操作�
 | Ctrl+Alt+N ／ Ctrl+Alt+Shift+N | ツリーで選択中のフォルダに新しいファイル／フォルダ | ツリー | 追加（S-05） |
 | Tab | エディタではタブ文字を挿入（表示幅 4）（仮置き S-06）。ダイアログ・オーバーレイ内では次の項目へ | エディタ／その他 | 追加 |
 | Esc | オーバーレイ・バーを閉じてエディタへフォーカスを戻す。メニューを閉じる | 全体 | 追加 |
+| Ctrl+G | 行へ移動（`edit.goto_line`）。小さな入力欄に「行」か「行:列」を入れる | エディタ・ツリー | ASM-059 |
+| Ctrl+/ | 行コメントの切り替え（`edit.toggle_comment`）。記号は拡張子で決める（.rs は `//`、.toml は `#` など） | エディタ | ASM-059 |
+| Alt+↑ ／ Alt+↓ | 行を上／下へ移動（`EditCmd::MoveLines`） | エディタ | ASM-059 |
+| Shift+Alt+↑ ／ Shift+Alt+↓ | 行を上／下へ複製（`EditCmd::CopyLines`） | エディタ | ASM-059 |
+| Ctrl+Shift+K | 行の削除（`EditCmd::DeleteLines`） | エディタ | ASM-059 |
+| Ctrl+L | 行の選択（`EditCmd::SelectLine`） | エディタ | ASM-059 |
+| Ctrl+Enter ／ Ctrl+Shift+Enter | 下／上に行を挿入（`EditCmd::InsertLine`） | エディタ | ASM-059 |
+| Ctrl+] ／ Ctrl+[ | インデント／アウトデント（`EditCmd::Indent`）。単位は、文書がスペースで字下げしていれば `tab_size` 個のスペース、そうでなければタブ | エディタ | ASM-059 |
+| Ctrl+↑ ／ Ctrl+↓ | カーソルを動かさずに 1 行スクロール（`view.scroll_line`） | エディタ | ASM-059 |
+| Ctrl+, | 設定（`app.settings`） | 全体（ターミナルでも） | ASM-059 |
 | Alt+F4 | 終了（`app.exit`） | 全体 | OS 標準 |
 
 - ショートカットの判定は、フォーカス中の領域のキーマップ → 全体のキーマップの順に行う。IME の変換中（コンポジション中）のキーは IME に渡し、ショートカットとして扱わない。
-- ターミナルにフォーカスがある場合、上表の「全体」のうち Ctrl+C・Ctrl+V・Ctrl+A・Ctrl+Z・Ctrl+Y・Ctrl+X・Ctrl+H・Ctrl+B・Ctrl+F・Ctrl+P・Ctrl+N・Ctrl+O・Ctrl+S・Ctrl+W はシェルへの入力として渡す（制御文字）（仮置き S-07: シェルの操作（Ctrl+C 割り込み、Ctrl+A 等の行編集）を優先する。IDE の操作は F6 でエディタへ戻るか、メニュー（Alt）から行う）。ターミナルにフォーカスがあっても IDE が処理するのは Ctrl+@、Ctrl+Shift+T、Ctrl+Tab／Ctrl+Shift+Tab、Ctrl+Shift+C／V、F6／Shift+F6、Alt・F10・Alt+英字、Alt+F4。
+- ターミナルにフォーカスがある場合、上表の「全体」のうち Ctrl+C・Ctrl+V・Ctrl+A・Ctrl+Z・Ctrl+Y・Ctrl+X・Ctrl+H・Ctrl+B・Ctrl+F・Ctrl+P・Ctrl+N・Ctrl+O・Ctrl+S・Ctrl+W・Ctrl+K・Ctrl+G・Ctrl+L・Ctrl+/ などはシェルへの入力として渡す（制御文字）（仮置き S-07: シェルの操作（Ctrl+C 割り込み、Ctrl+A 等の行編集）を優先する。IDE の操作は F6 でエディタへ戻るか、メニュー（Alt）から行う）。ターミナルにフォーカスがあっても IDE が処理するのは Ctrl+@、Ctrl+Shift+@、Ctrl+Shift+T、Ctrl+Tab／Ctrl+Shift+Tab、Ctrl+PageUp／PageDown、Ctrl+,、Ctrl+Shift+C／V、F6／Shift+F6、Alt・F10・Alt+英字、Alt+F4。
 
 ### 3.7 メニュー構成（自前描画、ADR-018）
 | メニュー | 項目（ショートカット） |
 | -- | -- |
-| ファイル(F) | 新規作成(N) Ctrl+N ／ ファイルを開く(O)… Ctrl+O ／ フォルダを開く(F)… Ctrl+Shift+O ／ ファイル名で開く(P)… Ctrl+P ／ ── ／ 保存(S) Ctrl+S ／ 名前を付けて保存(A)… Ctrl+Shift+S ／ タブを閉じる(C) Ctrl+W ／ ── ／ 設定(T)… ／ ── ／ 終了(X) Alt+F4 |
-| 編集(E) | 元に戻す(U) Ctrl+Z ／ やり直し(R) Ctrl+Y ／ ── ／ 切り取り(T) Ctrl+X ／ コピー(C) Ctrl+C ／ 貼り付け(P) Ctrl+V ／ すべて選択(A) Ctrl+A ／ ── ／ 検索(F) Ctrl+F ／ 置換(H) Ctrl+H |
+| ファイル(F) | 新規作成(N) Ctrl+N ／ ファイルを開く(O)… Ctrl+O ／ フォルダを開く(F)… Ctrl+K Ctrl+O ／ ファイル名で開く(P)… Ctrl+P ／ ── ／ 保存(S) Ctrl+S ／ 名前を付けて保存(A)… Ctrl+Shift+S ／ タブを閉じる(C) Ctrl+W ／ 閉じたタブを開き直す(R) Ctrl+Shift+T ／ ── ／ 設定(T)… Ctrl+, ／ ── ／ 終了(X) Alt+F4 |
+| 編集(E) | 元に戻す(U) Ctrl+Z ／ やり直し(R) Ctrl+Y ／ ── ／ 切り取り(T) Ctrl+X ／ コピー(C) Ctrl+C ／ 貼り付け(P) Ctrl+V ／ すべて選択(A) Ctrl+A ／ ── ／ 検索(F) Ctrl+F ／ 置換(H) Ctrl+H ／ ── ／ 行へ移動(G)… Ctrl+G ／ 行コメントの切り替え(M) Ctrl+/ |
 | ワークスペース(W) | 新しいファイル(N)… Ctrl+Alt+N ／ 新しいフォルダ(D)… Ctrl+Alt+Shift+N ／ 名前の変更(R) F2 ／ 削除(L) Delete（ツリーで選択中の項目が対象。ワークスペース未選択時は無効） |
 | 表示(V) | ファイルツリー(T) Ctrl+B ／ ターミナル(M) Ctrl+@ ／ ── ／ 次のタブ(N) Ctrl+Tab ／ 前のタブ(P) Ctrl+Shift+Tab ／ ── ／ 次の領域へ(F) F6 ／ 前の領域へ(B) Shift+F6 |
 | ターミナル(T) | ターミナルを開く(O) Ctrl+@ ／ ターミナルを閉じる(C)（シェルを終了） ／ ── ／ コピー(Y) Ctrl+Shift+C ／ 貼り付け(P) Ctrl+Shift+V |

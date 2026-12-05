@@ -603,7 +603,7 @@ fn tp5(exe: &Path) -> Result<[f64; 4], String> {
         // （ワークスペースとは無関係。実測：開いた直後 2.4 MB → ダイアログを開いて取り消すと 10.5 MB）。
         // 置き換え後と同じ条件にするため、開いた直後の値はダイアログを一度開いて取り消してから測る
         ed.fg()?;
-        input::chord(Mods::CTRL_SHIFT, VK_O);
+        input::open_folder_keys();
         dialog::wait_file_dialog(&ed.ide, Duration::from_secs(5))
             .ok_or("TP5: the folder dialog did not appear")?;
         sleep(Duration::from_millis(500));
@@ -632,7 +632,7 @@ fn tp5(exe: &Path) -> Result<[f64; 4], String> {
         sleep(SETTLE_STEP);
         let m2 = pws_mb(&ed)?;
         ed.fg()?;
-        input::chord(Mods::CTRL_SHIFT, VK_O);
+        input::open_folder_keys();
         dialog::pick_folder(&ed.ide, &fixtures::tree_dir("ws_b"))?;
         ed.wait("ws_b replaces ws_100k", OPEN_MS, |f| {
             f.tree

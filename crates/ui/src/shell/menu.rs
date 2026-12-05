@@ -751,7 +751,7 @@ mod tests {
         assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 0 });
         assert_eq!(s.focus(), Area::MenuBar);
         let m = r.open_menu.expect("ポップアップ");
-        assert_eq!(m.items.len(), 12);
+        assert_eq!(m.items.len(), 13);
         assert_eq!(m.anchor.x, s.menu_title_ranges()[0].0);
         // Alt を離しても Focused には入らない。
         up(&mut s, vk::MENU, "");
@@ -760,7 +760,7 @@ mod tests {
 
     #[test]
     fn m04_alt_e_w_v_t_open_their_menus() {
-        for (v, index, n) in [(0x45, 1, 10), (0x57, 2, 4), (0x56, 3, 8), (0x54, 4, 5)] {
+        for (v, index, n) in [(0x45, 1, 13), (0x57, 2, 4), (0x56, 3, 8), (0x54, 4, 5)] {
             let mut s = shell();
             let r = down(&mut s, v, "A");
             assert!(r.handled, "vk={v:#X}");
@@ -827,7 +827,7 @@ mod tests {
             let r = down(&mut s, v, "");
             assert!(r.handled && r.repaint);
             assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 1 });
-            assert_eq!(r.open_menu.expect("ポップアップ").items.len(), 10);
+            assert_eq!(r.open_menu.expect("ポップアップ").items.len(), 13);
         }
     }
 
@@ -877,7 +877,7 @@ mod tests {
         down(&mut s, 0x54, "A"); // Alt+T（index 4）
         let r = s.on_menu_result(MenuOutcome::MoveRight, &CX);
         assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 0 });
-        assert_eq!(r.open_menu.expect("次のポップアップ").items.len(), 12);
+        assert_eq!(r.open_menu.expect("次のポップアップ").items.len(), 13);
         let r = s.on_menu_result(MenuOutcome::MoveLeft, &CX);
         assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 4 });
         assert_eq!(r.open_menu.expect("前のポップアップ").items.len(), 5);
@@ -897,9 +897,9 @@ mod tests {
         assert!(r.handled && r.repaint);
         assert_eq!(s.menu_bar_state(), MenuBarState::Inactive);
         assert_eq!(s.focus(), Area::Tree);
-        // 終了（ファイルの 9 番）。
+        // 終了（ファイルの 10 番）。
         down(&mut s, 0x46, "A");
-        let r = s.on_menu_result(MenuOutcome::Selected(9), &CX);
+        let r = s.on_menu_result(MenuOutcome::Selected(10), &CX);
         assert_eq!(r.commands, vec![Command::AppExit]);
     }
 
@@ -918,8 +918,8 @@ mod tests {
     fn selected_disabled_or_unknown_runs_nothing() {
         let mut s = shell();
         down(&mut s, 0x46, "A");
-        // 8＝設定（機能 014 から常に有効）。
-        let r = s.on_menu_result(MenuOutcome::Selected(8), &CX);
+        // 9＝設定（機能 014 から常に有効）。
+        let r = s.on_menu_result(MenuOutcome::Selected(9), &CX);
         assert_eq!(r.commands, vec![Command::AppSettings]);
         assert_eq!(s.menu_bar_state(), MenuBarState::Inactive);
         // Open でないときの結果は無視。

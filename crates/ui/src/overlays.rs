@@ -4,10 +4,13 @@
 //! - [`find_bar::FindBar`]：検索・置換バー（SCR-003）。
 //! - [`quick_open::QuickOpen`]：ファイル名検索（Ctrl+P：SCR-002、単位 #8）。
 //!
+//! - [`goto_line::GotoLine`]：行へ移動（Ctrl+G、単位 #17）。
+//!
 //! 起動時には何も作らない（`AppState.find` は `None`：原則 III）。
 
 pub mod conflict_bar;
 pub mod find_bar;
+pub mod goto_line;
 pub mod quick_open;
 pub mod text_input;
 

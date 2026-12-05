@@ -374,7 +374,7 @@ pub fn pick(ide: &Ide, path: &Path) -> Result<(), String> {
 }
 
 /// フォルダ選択ダイアログ（`IFileOpenDialog`＋`FOS_PICKFOLDERS`：単位 #8）：`pick` と同じに入力して OK を押し、
-/// [`FOLDER_RETRY`] 後もダイアログが残っていれば Enter をもう一度送る（R-14）。呼ぶ前に Ctrl+Shift+O を送っておくこと
+/// [`FOLDER_RETRY`] 後もダイアログが残っていれば Enter をもう一度送る（R-14）。呼ぶ前に Ctrl+K → Ctrl+O（`input::open_folder_keys`）を送っておくこと
 pub fn pick_folder(ide: &Ide, path: &Path) -> Result<(), String> {
     pick_impl(ide, path, true)
 }

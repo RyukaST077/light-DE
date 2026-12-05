@@ -19,7 +19,7 @@ pub fn title(name: &str) -> String {
 }
 
 /// ワークスペース未選択時のツリーの案内（00_Screen_Common §3.5）。
-pub const TREE_HINT: &str = "フォルダが開かれていません（Ctrl+Shift+O）";
+pub const TREE_HINT: &str = "フォルダが開かれていません（Ctrl+K Ctrl+O）";
 
 /// ターミナルパネルの見出し。
 pub const TERMINAL_HEADING: &str = "ターミナル";
@@ -36,7 +36,7 @@ pub fn untitled_tooltip(n: u32) -> String {
 
 /// タブが 0 個のときのエディタ領域の案内（単位 #4：FR-022、00_Screen_Common §3.5 Empty）。
 pub const EMPTY_HINT: &str =
-    "Ctrl+N で新規作成、Ctrl+O でファイルを開く、Ctrl+Shift+O でフォルダを開く";
+    "Ctrl+N で新規作成、Ctrl+O でファイルを開く、Ctrl+K Ctrl+O でフォルダを開く";
 
 /// 読み取り専用のタブの表示名の後ろに付ける印（単位 #4：FR-010、SCR-001 §2.2 No.3）。
 pub const TAB_READ_ONLY: &str = "[読み取り専用]";
@@ -103,6 +103,17 @@ pub const ROOT_MISSING: &str = "（ディスク上に無し）";
 pub const NOTICE_I002: &str = "I-002";
 pub const NOTICE_I006: &str = "I-006";
 pub const NOTICE_I009: &str = "I-009";
+/// 通知の ID：2 段階のキー（Ctrl+K）の待機中（017 R-03）。
+pub const NOTICE_CHORD_PENDING: &str = "CHORD-PENDING";
+/// 通知の ID：2 段階のキーの第 2 キーに割り当てが無い（017 R-03）。
+pub const NOTICE_CHORD_UNASSIGNED: &str = "CHORD-UNASSIGNED";
+/// 2 段階のキーの待機中の表示（017 R-03）。
+pub const CHORD_PENDING_TEXT: &str = "(Ctrl+K) が押されました。2 つ目のキーを待っています…";
+
+/// 第 2 キー `key`（「X」「Ctrl+X」）に割り当てが無いときの表示（017 R-03）。
+pub fn chord_unassigned(key: &str) -> String {
+    format!("(Ctrl+K, {key}) にコマンドは割り当てられていません")
+}
 
 /// 外部変更による再読み込みが完了した通知（M-012、I-001）。
 pub fn i001(name: &str) -> String {
@@ -164,7 +175,7 @@ pub fn count_text(label: ulide_core::search::CountLabel) -> Option<String> {
 /// 通知の ID：I-007（ワークスペースが無いときの Ctrl+P。probe の `notice`）。
 pub const NOTICE_I007: &str = "I-007";
 /// I-007：ステータスバー（5 秒）。
-pub const I007_NO_WORKSPACE: &str = "フォルダが開かれていません。ファイル名で開くには、先にフォルダを開いてください（Ctrl+Shift+O）。";
+pub const I007_NO_WORKSPACE: &str = "フォルダが開かれていません。ファイル名で開くには、先にフォルダを開いてください（Ctrl+K Ctrl+O）。";
 /// I-003：ファイル名検索の候補が 0 件（候補の位置に表示）。
 pub const I003_NO_FILE: &str = "該当するファイルはありません";
 /// フォルダ選択ダイアログのタイトル（SCR-016）。
@@ -190,6 +201,16 @@ pub fn thousands(n: usize) -> String {
 /// I-005：「ファイル一覧を作成しています…（{n} 件）」（n は 3 桁区切り）。
 pub fn i005_building(n: usize) -> String {
     format!("ファイル一覧を作成しています…（{} 件）", thousands(n))
+}
+
+/// 行へ移動の案内（Ctrl+G）。`cur` は現在の行（1 始まり）、`total` は全行数。
+pub fn goto_hint(cur: usize, total: usize) -> String {
+    format!("行番号を入力（現在 {cur} 行目、全 {total} 行）。行:列 も可")
+}
+
+/// 行へ移動で入力が正しくないときの案内（入力欄は閉じない）。
+pub fn goto_error(total: usize) -> String {
+    format!("1〜{total} の行番号を入力してください")
 }
 
 /// ファイル名検索の件数欄：「{n} 件」、200 件を超えたら「200 件以上（上位 200 件を表示）」（S-17）。
@@ -960,7 +981,7 @@ mod tests {
         assert_eq!(untitled_tooltip(2), "無題-2（未保存）");
         assert_eq!(
             EMPTY_HINT,
-            "Ctrl+N で新規作成、Ctrl+O でファイルを開く、Ctrl+Shift+O でフォルダを開く"
+            "Ctrl+N で新規作成、Ctrl+O でファイルを開く、Ctrl+K Ctrl+O でフォルダを開く"
         );
         assert_eq!(TAB_READ_ONLY, "[読み取り専用]");
         assert_eq!(
@@ -1267,7 +1288,7 @@ mod tests {
         assert_eq!(TREE_UNREADABLE, "（読み取り不可）");
         assert_eq!(TREE_LOADING, "読み込み中…");
         assert_eq!(OPEN_FOLDER_TITLE, "フォルダを開く");
-        assert!(I007_NO_WORKSPACE.contains("Ctrl+Shift+O"));
+        assert!(I007_NO_WORKSPACE.contains("Ctrl+K Ctrl+O"));
         assert_eq!(thousands(999), "999");
         assert_eq!(thousands(100_000), "100,000");
     }

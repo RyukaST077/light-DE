@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_B, VK_BACK, VK_DOWN, VK_END, VK_HOME, VK_NEXT, VK_PRIOR, VK_T, VK_TAB,
+    VK_B, VK_BACK, VK_DOWN, VK_END, VK_HOME, VK_NEXT, VK_PRIOR, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
@@ -441,17 +441,17 @@ fn e242(ed: &mut Ed) -> R {
     open_bar(ed, false)?;
     set_query(ed, "n")?;
     wait_query(ed, 1)?;
-    // ツリー（Ctrl+B）とターミナル（Ctrl+Shift+T）の領域を出す
+    // ツリー（Ctrl+B）とターミナル（メニュー 表示→ターミナル）の領域を出す
     ed.fg()?;
     input::chord(Mods::CTRL, VK_B);
     sleep(Duration::from_millis(300));
-    input::chord(Mods::CTRL_SHIFT, VK_T);
+    input::toggle_terminal();
     sleep(Duration::from_millis(300));
     ctrl_tabs(ed, 1)?;
     let f = ed.full()?;
     let (_, d) = same_after_redraw(ed, "E242")?;
     Ok(format!(
-        "{d}; tree {} (Ctrl+B, Ctrl+Shift+T sent)",
+        "{d}; tree {} (Ctrl+B, menu View>Terminal used)",
         if f.tree.is_some() {
             "workspace"
         } else {

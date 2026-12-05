@@ -393,9 +393,7 @@ impl Ctx<'_> {
             input::chord(Mods::CTRL, VK_OEM_3);
             "Ctrl+@"
         } else {
-            input::chord(Mods::ALT, VK_V);
-            sleep(Duration::from_millis(300));
-            input::tap(VK_M);
+            input::toggle_terminal();
             "menu View>Terminal(M) (101 layout: VK_OEM_3 is IME toggle)"
         };
         self.panels.term_visible = visible;
@@ -642,7 +640,7 @@ impl Ctx<'_> {
             return self.fail("E12", "screen capture failed");
         };
         // 単位 #3 で Ctrl+N／Ctrl+S／Ctrl+O は、単位 #4 で Ctrl+W（タブを閉じる：空状態になる）は、単位 #8 で
-        // Ctrl+P（I-007）・Ctrl+Shift+O（フォルダ選択ダイアログ）は実装済み。ワークスペースが無い状態で、まだ中身の無い
+        // Ctrl+P（I-007）・Ctrl+K → Ctrl+O（フォルダ選択ダイアログ。0.2.0 で Ctrl+Shift+O から変更）は実装済み。ワークスペースが無い状態で、まだ中身の無い
         // コマンド（Ctrl+Alt+N＝新しいファイル、Ctrl+Alt+Shift+N＝新しいフォルダ：単位 #9）で「何も起きない」ことを確かめる
         let ctrl_alt = Mods {
             ctrl: true,

@@ -1010,10 +1010,10 @@ fn e281(g: &mut G) -> R {
     }
     let ed = g.ed()?;
     ed.fg()?;
-    // ターミナルにフォーカスがあると Ctrl+Shift+O がシェルへ行くので、先にエディタへ
+    // ターミナルにフォーカスがあると Ctrl+K がシェルへ行く（フォルダを開く＝Ctrl+K Ctrl+O）ので、先にエディタへ
     ed.click_text(0, 4.0, Button::Left)?;
     sleep(Duration::from_millis(150));
-    input::chord(Mods::CTRL_SHIFT, VK_O);
+    input::open_folder_keys();
     dialog::pick_folder(&ed.ide, &ws)?;
     let f = ed.wait("the workspace tree", WAIT_MS, |p| {
         p.tree

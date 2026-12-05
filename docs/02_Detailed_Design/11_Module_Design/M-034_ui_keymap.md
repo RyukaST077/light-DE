@@ -37,16 +37,22 @@
 | -- | -- | -- |
 | Ctrl+N | `FileNew` | 全体 |
 | Ctrl+O | `FileOpen` | 全体 |
-| Ctrl+Shift+O | `FileOpenFolder` | 全体 |
+| Ctrl+K → Ctrl+O（2 段、§4.6） | `FileOpenFolder` | 全体（ターミナル以外） |
+| Ctrl+Shift+T | `TabReopenClosed`（`tab.reopen_closed`） | 全体（ターミナルでも） |
+| Ctrl+G | `EditGotoLine`（`edit.goto_line`） | エディタ・ツリー |
+| Ctrl+/ | `EditToggleComment`（`edit.toggle_comment`。キーは `EditCmd::ToggleComment`） | エディタ |
+| Alt+↑／↓、Shift+Alt+↑／↓、Ctrl+Shift+K、Ctrl+L、Ctrl+Enter／Ctrl+Shift+Enter、Ctrl+]／Ctrl+[ | `EditCmd`（`Command` にしない。M-030 §4.3） | エディタ |
+| Ctrl+↑／↓ | `ViewScrollLine(-1／+1)`（`view.scroll_line`） | エディタ |
+| Ctrl+, | `AppSettings` | 全体（ターミナルでも） |
 | Ctrl+P | `FileQuickOpen` | 全体 |
 | Ctrl+S ／ Ctrl+Shift+S | `FileSave` ／ `FileSaveAs` | 全体 |
 | Ctrl+W | `TabClose` | 全体 |
-| Ctrl+Tab ／ Ctrl+Shift+Tab | `TabNext` ／ `TabPrev` | 全体 |
+| Ctrl+Tab ／ Ctrl+Shift+Tab、Ctrl+PageDown ／ Ctrl+PageUp | `TabNext` ／ `TabPrev` | 全体 |
 | Ctrl+Z ／ Ctrl+Y・Ctrl+Shift+Z | `EditUndo` ／ `EditRedo` | エディタ |
 | Ctrl+X ／ Ctrl+C ／ Ctrl+V ／ Ctrl+A | `EditCut` ／ `EditCopy` ／ `EditPaste` ／ `EditSelectAll` | エディタ |
 | Ctrl+F ／ Ctrl+H | `EditFind` ／ `EditReplace` | 全体 |
 | Ctrl+`VK_OEM_3`（JIS の @） | `ViewToggleTerminal` | 全体（仮置き S-05） |
-| Ctrl+Shift+T（Ctrl+@ の代替） | `ViewToggleTerminal` | 全体（PO 判断 2026-11-28。表示は Ctrl+@ のまま） |
+| Ctrl+Shift+`VK_OEM_3`（Ctrl+Shift+@、Ctrl+@ の代替） | `ViewToggleTerminal` | 全体（PO 判断 2026-11-28、2026-12-06 に Ctrl+Shift+T から変更。表示は Ctrl+@ のまま） |
 | Ctrl+B | `ViewToggleTree` | 全体 |
 | Ctrl+Shift+C ／ Ctrl+Shift+V | `TerminalCopy` ／ `TerminalPaste` | ターミナル |
 | F6 ／ Shift+F6 | `ViewFocusNext` ／ `ViewFocusPrev` | 全体 |
@@ -59,11 +65,18 @@
 
 - 修飾の判定は完全一致（Ctrl+Shift+S は Ctrl+S に一致しない）。Ctrl+Y と Ctrl+Shift+Z は同じコマンド（ASM-059）。
 - 受入（AC-076）のため、§4.2 の全行を表駆動の単体テストで確認する。
-- 実装の注記（単位 #1）：Ctrl+@ は JIS 配列の `VK_OEM_3`（'@' キー）を前提とする。101 配列＋日本語 IME では `VK_OEM_3`（'`' キー）が IME により半角/全角（VK 0xF3／0xF4）に変換されて IDE に届かない（単位 #1 の E2E で確認）。代替キーとして Ctrl+Shift+T を追加する（PO 判断 2026-11-28）。英字キーのため IME に奪われず、配列に依存しない。メニューのショートカット表示は先頭の Ctrl+@ のまま。
+- 実装の注記（単位 #1）：Ctrl+@ は JIS 配列の `VK_OEM_3`（'@' キー）を前提とする。101 配列＋日本語 IME では `VK_OEM_3`（'`' キー）が IME により半角/全角（VK 0xF3／0xF4）に変換されて IDE に届かない（単位 #1 の E2E で確認）。代替キーとして Ctrl+Shift+T を追加した（PO 判断 2026-11-28）が、VS Code では Ctrl+Shift+T が「閉じたタブを開き直す」のため、2026-12-06 に Ctrl+Shift+@（US 配列では Ctrl+Shift+`）へ変更した（specs/017）。メニューのショートカット表示は先頭の Ctrl+@ のまま。
 - 実装の注記（単位 #5：specs/005-clipboard-ime、A-003）：エディタのコンテキストメニューは、フォーカスがエディタで変換中でないとき、Shift+F10 とアプリケーションキー（`VK_APPS`）で開く（項目と有効／無効は SCR-001 §4.4）。エディタの右クリックでも開く（カーソルは動かさない）。
 
 ### 4.3 ターミナルにフォーカスがあるとき IDE が処理するキー
-Ctrl+`VK_OEM_3`、Ctrl+Shift+T、Ctrl+Tab／Ctrl+Shift+Tab、Ctrl+Shift+C／V、F6／Shift+F6、Alt・F10・Alt＋英字、Alt+F4、Ctrl+Shift+←→（07 共通 §3.6）。これ以外はシェルへ渡す。
+Ctrl+`VK_OEM_3`、Ctrl+Shift+`VK_OEM_3`、Ctrl+Shift+T、Ctrl+PageUp／PageDown、Ctrl+,、Ctrl+Tab／Ctrl+Shift+Tab、Ctrl+Shift+C／V、F6／Shift+F6、Alt・F10・Alt＋英字、Alt+F4、Ctrl+Shift+←→（07 共通 §3.6）。これ以外（Ctrl+K、Ctrl+G、Ctrl+L、Ctrl+/ など）はシェルへ渡す。
+
+### 4.3.1 2 段のキー（Ctrl+K → 第 2 キー）
+- 第 2 キーの表 `CHORD2`：`Ctrl+O` → `FileOpenFolder`（現在はこの 1 行だけ）。Ctrl+K を押す側は `Shell.chord_pending: bool` で持つ。
+- Ctrl+K（ターミナル以外、変換中でない）で `chord_pending = true` にし、ステータスバーに待ちの表示を出す。修飾キー単独は待ちを保つ。
+- 第 2 キーが `CHORD2` にあれば `Run`。無ければそのキーを捨て（文字も入れない）、待ちを終えて「割り当てなし」を 5 秒表示する。Ctrl+K をもう一度押した場合も同じ。
+- Esc、フォーカスの移動、マウスの押下、IME の開始、ウィンドウの非アクティブ化で待ちを取り消す（表示を消す）。待つ時間の期限は無い。
+- ターミナルにフォーカスがあるときの Ctrl+K は `PassToShell`（待ちにしない）。
 
 ### 4.4 `menus`
 #### 返り値
@@ -126,3 +139,4 @@ pub enum MenuItem { Item { label: &'static str, shortcut: Option<&'static str>, 
 | -- | -- | -- | -- |
 | 1.1 | 2026-11-28 | 単位 #1（001-app-shell-skeleton）の実装に合わせて具体化を注記（is_enabled の CommandContext A-018、Ctrl+@ の前提） | — |
 | 1.2 | 2026-11-29 | 単位 #5（specs/005-clipboard-ime）の実装に合わせて注記（エディタのコンテキストメニューを Shift+F10・アプリケーションキー・右クリックで開く A-003） | — |
+| 1.3 | 2026-12-06 | specs/017-vscode-keybindings：VS Code に揃える（Ctrl+K Ctrl+O の 2 段のキー §4.3.1、Ctrl+Shift+@、Ctrl+Shift+T、行の編集・Ctrl+G・Ctrl+/・Ctrl+↑↓・Ctrl+PageUp／PageDown・Ctrl+,）。PO 判断 2026-12-06 | — |

@@ -8,7 +8,10 @@ use std::ops::Range;
 use std::time::Instant;
 
 use crate::buffer::{Buffer, Eol, Span};
+use crate::editor::lines::{Indent, line_span};
 use crate::undo::{EditKind, UndoHistory};
+
+pub mod lines;
 
 /// 選択範囲（M-006 §5）。`anchor == head` ならカーソルだけ。`head` がカーソルの位置。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -137,6 +140,44 @@ pub enum EditCmd {
         /// 置換語
         text: String,
     },
+    /// Alt+↑／↓：選択がかかる行を 1 行上／下へ動かす（選択も一緒に動く）。文書の先頭／末尾では何もしない。
+    MoveLines {
+        /// 下へ動かすか
+        down: bool,
+    },
+    /// Shift+Alt+↑／↓：選択がかかる行を複製する（下：選択は複製側へ。上：選択は上側の複製に残る）。
+    CopyLines {
+        /// 下へ複製するか
+        down: bool,
+    },
+    /// Ctrl+Shift+K：選択がかかる行を改行ごと削除する。カーソルは次の行の行頭（最終行なら新しい最終行の行頭）。
+    DeleteLines,
+    /// Ctrl+L：選択を行全体（次の行の行頭まで）に広げる。内容を変えない。
+    SelectLine,
+    /// Ctrl+Enter／Ctrl+Shift+Enter：行を分けずに、行頭の空白を引き継いだ空行を下／上に挿入する。
+    InsertLine {
+        /// 上に挿入するか
+        above: bool,
+    },
+    /// Ctrl+]／Ctrl+[：選択がかかる空でない行の字下げを増やす／減らす。
+    Indent {
+        /// 字下げを減らすか
+        outdent: bool,
+        /// 字下げの単位
+        unit: Indent,
+    },
+    /// Ctrl+/：選択がかかる行の行コメントを切り替える。
+    ToggleComment {
+        /// コメント記号（`lines::comment_token` の値）
+        token: &'static str,
+    },
+    /// 指定の行・列へカーソルを置く。内容を変えない。範囲外は丸める。
+    GotoLine {
+        /// 行（0 始まり）
+        line: usize,
+        /// 列（0 始まり、書記素単位。`None` は 0）
+        col: Option<usize>,
+    },
 }
 
 impl EditCmd {
@@ -149,6 +190,8 @@ impl EditCmd {
                 | EditCmd::MouseDrag { .. }
                 | EditCmd::SelectAll
                 | EditCmd::Select { .. }
+                | EditCmd::SelectLine
+                | EditCmd::GotoLine { .. }
         )
     }
 }
@@ -415,6 +458,27 @@ impl EditorState {
             EditCmd::ReplaceRanges { ranges, text } => {
                 self.replace_ranges(&ranges, &text, now, &mut span);
             }
+            EditCmd::MoveLines { down } => self.move_lines(down, now, &mut span),
+            EditCmd::CopyLines { down } => self.copy_lines(down, now, &mut span),
+            EditCmd::DeleteLines => self.delete_lines(now, &mut span),
+            EditCmd::SelectLine => {
+                self.undo.seal();
+                let (first, last) = line_span(&self.buffer, self.sel);
+                self.sel = Selection {
+                    anchor: self.buffer.line_start(first),
+                    head: self.line_after(last),
+                };
+                self.preferred_x = None;
+            }
+            EditCmd::InsertLine { above } => self.insert_line(above, now, &mut span),
+            EditCmd::Indent { outdent, unit } => self.indent_lines(outdent, unit, now, &mut span),
+            EditCmd::ToggleComment { token } => self.toggle_comment(token, now, &mut span),
+            EditCmd::GotoLine { line, col } => {
+                self.undo.seal();
+                let line = line.min(self.buffer.line_count() - 1);
+                self.sel = Selection::caret(self.buffer.line_col_to_pos(line, col.unwrap_or(0)));
+                self.preferred_x = None;
+            }
             EditCmd::Undo => {
                 from_history = true;
                 if let Some(s) = self.undo.undo(&mut self.buffer) {
@@ -647,6 +711,271 @@ impl EditorState {
         };
         self.sel = Selection::caret(caret.min(self.buffer.len()));
         self.preferred_x = None;
+    }
+
+    /// 行 `line` の次の行の行頭（最終行なら文書の末尾）。
+    fn line_after(&self, line: usize) -> usize {
+        if line + 1 < self.buffer.line_count() {
+            self.buffer.line_start(line + 1)
+        } else {
+            self.buffer.len()
+        }
+    }
+
+    /// 行単位の編集の確定：`range` を `new` に 1 回で置き換え、前後を `seal` した 1 つの Undo の操作にする。
+    /// Undo で `before`（編集前の選択）に戻る。
+    fn commit_lines(
+        &mut self,
+        range: Range<usize>,
+        new: &str,
+        new_sel: Selection,
+        before: Selection,
+        now: Instant,
+        span: &mut Span,
+    ) {
+        self.undo.seal();
+        let e = self.buffer.replace(range, new);
+        span.note(e.at, e.removed.len(), e.inserted.len());
+        self.undo.record(e, EditKind::Other, now, before);
+        self.undo.seal();
+        self.sel = new_sel;
+        self.preferred_x = None;
+    }
+
+    /// `EditCmd::MoveLines`：隣の行と入れ替える。改行は位置ごとに残す（最終行の改行なしも保つ）。
+    fn move_lines(&mut self, down: bool, now: Instant, span: &mut Span) {
+        let before = self.sel;
+        let (first, last) = line_span(&self.buffer, before);
+        let (lo, hi) = if down {
+            if last + 1 >= self.buffer.line_count() {
+                return;
+            }
+            (first, last + 1)
+        } else {
+            if first == 0 {
+                return;
+            }
+            (first - 1, last)
+        };
+        // (行頭, 内容の終端, 次の行の行頭)
+        let info: Vec<(usize, usize, usize)> = (lo..=hi)
+            .map(|i| {
+                (
+                    self.buffer.line_start(i),
+                    self.buffer.line_end(i),
+                    self.line_after(i),
+                )
+            })
+            .collect();
+        let n = info.len();
+        let contents: Vec<String> = info
+            .iter()
+            .map(|l| self.buffer.text_range(l.0..l.1))
+            .collect();
+        let eols: Vec<String> = info
+            .iter()
+            .map(|l| self.buffer.text_range(l.1..l.2))
+            .collect();
+        // 入れ替え後の k 番目に来る元の番号／元の j 番目が行く先
+        let old_of = |k: usize| if down { (k + n - 1) % n } else { (k + 1) % n };
+        let new_of = |j: usize| if down { (j + 1) % n } else { (j + n - 1) % n };
+        let base = info[0].0;
+        let mut new = String::new();
+        let mut new_cs = Vec::with_capacity(n);
+        for k in 0..n {
+            new_cs.push(base + new.len());
+            new.push_str(&contents[old_of(k)]);
+            if k + 1 < n {
+                new.push_str(&eols[k]);
+            }
+        }
+        let block_end = if down {
+            new_cs[n - 1] + contents[old_of(n - 1)].len() + eols[n - 1].len()
+        } else {
+            new_cs[n - 1]
+        };
+        let block = if down { 0..n - 1 } else { 1..n };
+        let map = |p: usize| {
+            for j in block.clone() {
+                if p >= info[j].0 && p <= info[j].1 {
+                    return new_cs[new_of(j)] + (p - info[j].0);
+                }
+            }
+            block_end
+        };
+        let new_sel = Selection {
+            anchor: map(before.anchor),
+            head: map(before.head),
+        };
+        self.commit_lines(base..info[n - 1].1, &new, new_sel, before, now, span);
+    }
+
+    /// `EditCmd::CopyLines`：行を複製する。最終行に改行が無いときは、間に `new_eol` を入れる。
+    fn copy_lines(&mut self, down: bool, now: Instant, span: &mut Span) {
+        let before = self.sel;
+        let (first, last) = line_span(&self.buffer, before);
+        let s = self.buffer.line_start(first);
+        let e = self.line_after(last);
+        let blk = self.buffer.text_range(s..e);
+        let has_eol = last + 1 < self.buffer.line_count();
+        let eol = self.buffer.new_eol().as_str();
+        if down {
+            let text = if has_eol { blk } else { format!("{eol}{blk}") };
+            let shift = text.len();
+            let sel = Selection {
+                anchor: before.anchor + shift,
+                head: before.head + shift,
+            };
+            self.commit_lines(e..e, &text, sel, before, now, span);
+        } else {
+            let text = if has_eol { blk } else { format!("{blk}{eol}") };
+            self.commit_lines(s..s, &text, before, before, now, span);
+        }
+    }
+
+    /// `EditCmd::DeleteLines`：行を改行ごと削除する。最終行を含むときは直前の改行も消す。
+    fn delete_lines(&mut self, now: Instant, span: &mut Span) {
+        let before = self.sel;
+        let (first, last) = line_span(&self.buffer, before);
+        let (range, caret) = if last + 1 < self.buffer.line_count() {
+            let s = self.buffer.line_start(first);
+            (s..self.buffer.line_start(last + 1), s)
+        } else if first > 0 {
+            (
+                self.buffer.line_end(first - 1)..self.buffer.len(),
+                self.buffer.line_start(first - 1),
+            )
+        } else {
+            (0..self.buffer.len(), 0)
+        };
+        if range.is_empty() {
+            return;
+        }
+        self.commit_lines(range, "", Selection::caret(caret), before, now, span);
+    }
+
+    /// `EditCmd::InsertLine`：行を分けずに、行頭の空白を引き継いだ空行を上／下に入れる。
+    fn insert_line(&mut self, above: bool, now: Instant, span: &mut Span) {
+        let before = self.sel;
+        let line = self.buffer.line_of(before.head);
+        let ws = self.buffer.text_range(self.buffer.leading_ws(line));
+        let eol = self.buffer.new_eol().as_str();
+        let (at, text, caret) = if above {
+            let at = self.buffer.line_start(line);
+            (at, format!("{ws}{eol}"), at + ws.len())
+        } else {
+            let at = self.buffer.line_end(line);
+            let text = format!("{eol}{ws}");
+            let caret = at + text.len();
+            (at, text, caret)
+        };
+        self.commit_lines(at..at, &text, Selection::caret(caret), before, now, span);
+    }
+
+    /// `EditCmd::Indent`。
+    fn indent_lines(&mut self, outdent: bool, unit: Indent, now: Instant, span: &mut Span) {
+        let (first, last) = line_span(&self.buffer, self.sel);
+        let unit_text = unit.as_text();
+        let max_spaces = match unit {
+            Indent::Spaces(n) => n as usize,
+            Indent::Tab => 4,
+        };
+        let mut edits = Vec::new();
+        for i in first..=last {
+            let (cs, ce) = (self.buffer.line_start(i), self.buffer.line_end(i));
+            if ce == cs {
+                continue;
+            }
+            if !outdent {
+                edits.push((cs, 0, unit_text.clone()));
+                continue;
+            }
+            let line = self.buffer.line_text(i);
+            let rem = if line.byte(0) == b'\t' {
+                1
+            } else {
+                let mut k = 0;
+                while k < max_spaces && k < ce - cs && line.byte(k) == b' ' {
+                    k += 1;
+                }
+                k
+            };
+            if rem > 0 {
+                edits.push((cs, rem, String::new()));
+            }
+        }
+        self.commit_edits(&edits, now, span);
+    }
+
+    /// `EditCmd::ToggleComment`。
+    fn toggle_comment(&mut self, token: &'static str, now: Instant, span: &mut Span) {
+        let (first, last) = line_span(&self.buffer, self.sel);
+        // (行頭, 先頭の空白のバイト数, 記号で始まるか, 記号の直後が空白か)
+        let mut lines = Vec::new();
+        for i in first..=last {
+            let (cs, ce) = (self.buffer.line_start(i), self.buffer.line_end(i));
+            let content = self.buffer.text_range(cs..ce);
+            let rest = content.trim_start_matches([' ', '\t']);
+            if rest.is_empty() {
+                continue;
+            }
+            let has = rest.starts_with(token);
+            let space = has && rest[token.len()..].starts_with(' ');
+            lines.push((cs, content.len() - rest.len(), has, space));
+        }
+        let edits: Vec<(usize, usize, String)> = if lines.is_empty() {
+            Vec::new()
+        } else if lines.iter().all(|l| l.2) {
+            lines
+                .iter()
+                .map(|l| (l.0 + l.1, token.len() + usize::from(l.3), String::new()))
+                .collect()
+        } else {
+            let min = lines.iter().map(|l| l.1).min().unwrap_or(0);
+            let ins = format!("{token} ");
+            lines.iter().map(|l| (l.0 + min, 0, ins.clone())).collect()
+        };
+        self.commit_edits(&edits, now, span);
+    }
+
+    /// 行ごとの小さな編集 `(位置, 消す長さ, 入れる文字列)`（昇順・重ならない）をまとめて 1 回の置き換えにする。
+    /// 選択は、それぞれの編集の分だけずらす（消された範囲の中は、その位置へ）。
+    fn commit_edits(&mut self, edits: &[(usize, usize, String)], now: Instant, span: &mut Span) {
+        let (Some(head), Some(tail)) = (edits.first(), edits.last()) else {
+            return;
+        };
+        let before = self.sel;
+        let (lo, hi) = (head.0, tail.0 + tail.1);
+        let mut new = String::new();
+        let mut pos = lo;
+        for (at, rem, ins) in edits {
+            new.push_str(&self.buffer.text_range(pos..*at));
+            new.push_str(ins);
+            pos = at + rem;
+        }
+        // 選択（空でない）の始端が挿入位置にあるときは動かさない（挿入した文字も選択に含める）
+        let start = (!before.is_empty()).then(|| before.range().start);
+        let map = |p: usize| {
+            let mut shift = 0isize;
+            for (at, rem, ins) in edits {
+                if *rem == 0 && Some(p) == start && p == *at {
+                    break;
+                }
+                if p >= at + rem {
+                    shift += ins.len() as isize - *rem as isize;
+                } else if p > *at {
+                    return (*at as isize + shift) as usize;
+                } else {
+                    break;
+                }
+            }
+            (p as isize + shift) as usize
+        };
+        let new_sel = Selection {
+            anchor: map(before.anchor),
+            head: map(before.head),
+        };
+        self.commit_lines(lo..hi, &new, new_sel, before, now, span);
     }
 
     /// 選択範囲を削除する（1 操作。Undo で選択が戻る：E04）。
@@ -2356,5 +2685,335 @@ mod tests {
             "replace all 10 MB e->E: {} matches, find {find_ms:.1} ms + replace {replace_ms:.1} ms, undo {undo_ms:.1} ms",
             ranges.len()
         );
+    }
+
+    // ---- 行編集コマンド（MoveLines など） ---------------------------------------------
+
+    /// `st` と同じ表記から、改行を CRLF にした状態も作る。
+    fn stx(s: &str, crlf: bool) -> EditorState {
+        let e = st(s);
+        if !crlf {
+            return e;
+        }
+        let plain = text(&e);
+        let conv = |p: usize| p + plain[..p].matches('\n').count();
+        let mut c =
+            EditorState::from_buffer(Buffer::from_text(&plain.replace('\n', "\r\n"), Eol::CrLf));
+        c.sel = Selection {
+            anchor: conv(e.sel.anchor),
+            head: conv(e.sel.head),
+        };
+        c
+    }
+
+    fn show_lf(e: &EditorState) -> String {
+        show(e).replace("\r\n", "\n")
+    }
+
+    /// LF と CRLF の両方で `before` → `cmd` → `after`。1 回の Undo で元の文字列・選択、Redo で結果に戻る。
+    /// 改行は元のまま（CRLF に単独の LF が混ざらない）。
+    fn chk(before: &str, cmd: EditCmd, after: &str) {
+        for crlf in [false, true] {
+            let mut e = stx(before, crlf);
+            let orig = show(&e);
+            let out = run(&mut e, cmd.clone(), t0());
+            assert_eq!(show_lf(&e), after, "crlf={crlf} cmd={cmd:?}");
+            assert!(out.text_changed, "crlf={crlf} cmd={cmd:?}");
+            let t = text(&e);
+            if crlf {
+                assert_eq!(t.matches('\n').count(), t.matches("\r\n").count());
+            } else {
+                assert!(!t.contains('\r'));
+            }
+            assert_eq!(e.undo_len(), 1);
+            run(&mut e, EditCmd::Undo, t0());
+            assert_eq!(show(&e), orig, "undo crlf={crlf} cmd={cmd:?}");
+            run(&mut e, EditCmd::Redo, t0());
+            assert_eq!(text(&e), t, "redo crlf={crlf}");
+        }
+    }
+
+    /// 内容も履歴も変わらない（`e` の状態はそのまま）。
+    fn chk_noop(before: &str, cmd: EditCmd) {
+        for crlf in [false, true] {
+            let mut e = stx(before, crlf);
+            let orig = show(&e);
+            let out = run(&mut e, cmd.clone(), t0());
+            assert!(!out.text_changed);
+            assert_eq!(show(&e), orig);
+            assert_eq!(e.undo_len(), 0);
+        }
+    }
+
+    fn mvl(down: bool) -> EditCmd {
+        EditCmd::MoveLines { down }
+    }
+    fn cpl(down: bool) -> EditCmd {
+        EditCmd::CopyLines { down }
+    }
+    fn ind(outdent: bool, unit: lines::Indent) -> EditCmd {
+        EditCmd::Indent { outdent, unit }
+    }
+    fn cmt(token: &'static str) -> EditCmd {
+        EditCmd::ToggleComment { token }
+    }
+
+    #[test]
+    fn lines_move() {
+        chk("a\n[b\nc]\nd", mvl(false), "[b\nc]\na\nd");
+        chk("[a\nb]\nc\nd", mvl(true), "c\n[a\nb]\nd");
+        chk("a\nb|\nc", mvl(false), "b|\na\nc");
+        chk("a|\nb\nc", mvl(true), "b\na|\nc");
+        // 最終行（改行なし）
+        chk("a\n|b", mvl(false), "|b\na");
+        chk("|a\nb", mvl(true), "b\n|a");
+        // 逆向きの選択
+        chk("a\n«b\nc»", mvl(false), "«b\nc»\na");
+        // 選択の終端が次の行の行頭：その行は動かさない
+        chk("x\n[a\nb\n]c", mvl(true), "x\nc\n[a\nb]");
+        chk("x\ny\n[a\nb\n]c\n", mvl(false), "x\n[a\nb\n]y\nc\n");
+        // 行の途中のカーソルは同じ列のまま
+        chk("ab\ncd|e", mvl(false), "cd|e\nab");
+    }
+
+    #[test]
+    fn lines_move_edges_are_noop() {
+        chk_noop("a|\nb", mvl(false));
+        chk_noop("[a\nb]", mvl(false));
+        chk_noop("a\nb|", mvl(true));
+        chk_noop("a\n[b\nc]", mvl(true));
+        chk_noop("|", mvl(true));
+    }
+
+    #[test]
+    fn lines_copy() {
+        chk("a\n|b\nc", cpl(true), "a\nb\n|b\nc");
+        chk("a\n|b\nc", cpl(false), "a\n|b\nb\nc");
+        chk("a\nb|", cpl(true), "a\nb\nb|");
+        chk("a\nb|", cpl(false), "a\nb|\nb");
+        chk("[a\nb]\nc", cpl(true), "a\nb\n[a\nb]\nc");
+        chk("[a\nb]\nc", cpl(false), "[a\nb]\na\nb\nc");
+        chk("[a\nb\n]c", cpl(true), "a\nb\n[a\nb\n]c");
+        chk("|", cpl(true), "\n|");
+        chk("a|\n", cpl(true), "a\na|\n");
+    }
+
+    #[test]
+    fn lines_delete() {
+        chk("a\n|b\nc", EditCmd::DeleteLines, "a\n|c");
+        chk("|a\nb", EditCmd::DeleteLines, "|b");
+        chk("a\nb|", EditCmd::DeleteLines, "|a");
+        chk("a\n|", EditCmd::DeleteLines, "|a");
+        chk("[a\nb\n]c\nd", EditCmd::DeleteLines, "|c\nd");
+        chk("a\n[b\nc]", EditCmd::DeleteLines, "|a");
+        chk("a|", EditCmd::DeleteLines, "|");
+        chk("[a\nb]", EditCmd::DeleteLines, "|");
+        chk("a\nb\n|c\n", EditCmd::DeleteLines, "a\nb\n|");
+        chk_noop("|", EditCmd::DeleteLines);
+    }
+
+    #[test]
+    fn lines_select_line() {
+        let cases = [
+            ("a|b\ncd", "[ab\n]cd"),
+            ("ab\nc|d", "ab\n[cd]"),
+            ("a[b\nc]d\ne", "[ab\ncd\n]e"),
+            ("[ab\n]cd", "[ab\n]cd"),
+            ("|", "|"),
+        ];
+        for crlf in [false, true] {
+            for (b, a) in cases {
+                let mut e = stx(b, crlf);
+                let out = run(&mut e, EditCmd::SelectLine, t0());
+                assert_eq!(show_lf(&e), a, "crlf={crlf}");
+                assert!(!out.text_changed);
+                // 読み取り専用でも使える
+                let mut e = stx(b, crlf);
+                e.read_only = true;
+                assert!(run_page(&mut e, EditCmd::SelectLine, 20, t0()).is_ok());
+                assert_eq!(show_lf(&e), a);
+            }
+        }
+    }
+
+    #[test]
+    fn lines_insert_line() {
+        let below = EditCmd::InsertLine { above: false };
+        let above = EditCmd::InsertLine { above: true };
+        chk("  a|b\nc", below.clone(), "  ab\n  |\nc");
+        chk("  a|b\nc", above.clone(), "  |\n  ab\nc");
+        chk("\tx|", below.clone(), "\tx\n\t|");
+        chk("x|", above.clone(), "|\nx");
+        chk("|", below.clone(), "\n|");
+        chk("a\n|b", below, "a\nb\n|");
+        // 選択があっても行は分けない（カーソル側の行）
+        chk(
+            "a
+«b
+c»",
+            above,
+            "a
+|
+b
+c",
+        );
+    }
+
+    #[test]
+    fn lines_indent() {
+        use lines::Indent::{Spaces, Tab};
+        chk("[a\n\nb]", ind(false, Tab), "[\ta\n\n\tb]");
+        chk("|a", ind(false, Tab), "\t|a");
+        chk("a|", ind(false, Spaces(2)), "  a|");
+        chk("[a\nb\n]c", ind(false, Spaces(2)), "[  a\n  b\n]c");
+        chk("«a\nb»", ind(false, Spaces(4)), "«    a\n    b»");
+        // 空行だけなら何もしない
+        chk_noop("|\n", ind(false, Tab));
+        chk("\t\ta|", ind(true, Tab), "\ta|");
+        chk("    a|", ind(true, Tab), "a|");
+        chk("  a|", ind(true, Spaces(4)), "a|");
+        chk("    a|", ind(true, Spaces(2)), "  a|");
+        chk("\ta|", ind(true, Spaces(2)), "a|");
+        chk("  |a", ind(true, Spaces(4)), "|a");
+        chk(" | a", ind(true, Spaces(4)), "|a");
+        chk("[  a\n b\nc]", ind(true, Spaces(4)), "[a\nb\nc]");
+        chk_noop("|a", ind(true, Tab));
+    }
+
+    #[test]
+    fn lines_comment() {
+        chk("[a\n\nb]", cmt("//"), "[// a\n\n// b]");
+        chk("[  a\n    b]", cmt("//"), "[  // a\n  //   b]");
+        chk("[// a\n//b]", cmt("//"), "[a\nb]");
+        chk("[// a\nb]", cmt("//"), "[// // a\n// b]");
+        chk("  // a|", cmt("//"), "  a|");
+        chk("a|", cmt("#"), "# a|");
+        chk("|a", cmt("#"), "# |a");
+        chk("[REM x\n  REM y]", cmt("REM"), "[x\n  y]");
+        chk("[a\n\nb\n]c", cmt("--"), "[-- a\n\n-- b\n]c");
+        chk_noop("[\n\n]", cmt("//"));
+        chk_noop("  |", cmt("//"));
+    }
+
+    #[test]
+    fn lines_goto() {
+        for crlf in [false, true] {
+            let mut e = stx(
+                "ab
+cd
+|", crlf,
+            );
+            e.read_only = true;
+            let r = run_page(
+                &mut e,
+                EditCmd::GotoLine {
+                    line: 1,
+                    col: Some(1),
+                },
+                20,
+                t0(),
+            );
+            assert!(r.is_ok());
+            assert_eq!(
+                show_lf(&e),
+                "ab
+c|d
+"
+            );
+        }
+        let mut e = st("ab\ncd\n|");
+        run(
+            &mut e,
+            EditCmd::GotoLine {
+                line: 1,
+                col: Some(1),
+            },
+            t0(),
+        );
+        assert_eq!(show(&e), "ab\nc|d\n");
+        run(
+            &mut e,
+            EditCmd::GotoLine {
+                line: 1,
+                col: Some(99),
+            },
+            t0(),
+        );
+        assert_eq!(show(&e), "ab\ncd|\n");
+        run(&mut e, EditCmd::GotoLine { line: 0, col: None }, t0());
+        assert_eq!(show(&e), "|ab\ncd\n");
+        run(
+            &mut e,
+            EditCmd::GotoLine {
+                line: 99,
+                col: None,
+            },
+            t0(),
+        );
+        assert_eq!(show(&e), "ab\ncd\n|");
+        assert_eq!(e.undo_len(), 0);
+    }
+
+    #[test]
+    fn lines_commands_reject_when_read_only() {
+        use lines::Indent::Tab;
+        let cmds = vec![
+            mvl(true),
+            mvl(false),
+            cpl(true),
+            cpl(false),
+            EditCmd::DeleteLines,
+            EditCmd::InsertLine { above: true },
+            EditCmd::InsertLine { above: false },
+            ind(false, Tab),
+            ind(true, Tab),
+            cmt("//"),
+        ];
+        for c in cmds {
+            let mut e = st("a\n|b\nc");
+            e.read_only = true;
+            let before = show(&e);
+            assert_eq!(
+                run_page(&mut e, c.clone(), 20, t0()),
+                Err(EditRejected::ReadOnly),
+                "{c:?}"
+            );
+            assert_eq!(show(&e), before);
+            assert_eq!(e.undo_len(), 0);
+        }
+    }
+
+    #[test]
+    fn lines_ops_are_not_merged_with_typing() {
+        let mut e = st("|a\nb");
+        let base = t0();
+        run(&mut e, ins("x"), base);
+        run(&mut e, mvl(true), ms(base, 10));
+        run(&mut e, ins("y"), ms(base, 20));
+        assert_eq!(e.undo_len(), 3);
+    }
+
+    #[test]
+    fn lines_ops_on_100k_lines_are_fast() {
+        let body = "let x = 1;\n".repeat(100_000);
+        let mut e = EditorState::from_buffer(Buffer::from_text(&body, Eol::Lf));
+        e.sel = Selection::caret(e.buffer.line_start(50_000));
+        let start = Instant::now();
+        let cmds = [
+            mvl(true),
+            mvl(false),
+            cpl(true),
+            cpl(false),
+            EditCmd::InsertLine { above: false },
+            ind(false, lines::Indent::Tab),
+            cmt("//"),
+            EditCmd::SelectLine,
+            EditCmd::DeleteLines,
+        ];
+        for c in cmds {
+            run(&mut e, c, t0());
+        }
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(e.buffer.line_count(), 100_003);
     }
 }

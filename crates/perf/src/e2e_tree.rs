@@ -4,7 +4,7 @@
 //! 判定は probe の `tree`・`quick_open`・`marks`（と `tabs`・`doc`・`dialog`・`notice`・`hash`）と画素。
 //!
 //! 各ステップは単独で成り立つ：ステップごとに IDE を起動し直す（`ULIDE_PERF_WORKSPACE`・`ULIDE_PERF_OPEN` で前提の状態にする。
-//! 手順に「ダイアログ」とあるものだけ Ctrl+Shift+O と `dialog::pick_folder` で開く）。パス・検索語・ファイルの内容は出力しない
+//! 手順に「ダイアログ」とあるものだけ Ctrl+K → Ctrl+O と `dialog::pick_folder` で開く）。パス・検索語・ファイルの内容は出力しない
 //! （原則 V）。名前（ツリーの行・候補）と件数・添字だけを detail に書く。
 //!
 //! 期待する行の並び・候補は「準備フォルダの内容 → モデル（`MNode`）→ `visible`」と `expected_quick_open` から求める
@@ -576,9 +576,10 @@ fn focus_editor(ed: &Ed) -> Result<(), String> {
     Err("F6 did not move the focus to the editor".into())
 }
 
-/// Ctrl+Shift+O → フォルダ選択ダイアログ（OS の IFileOpenDialog）で `path` を選ぶ
+/// Ctrl+K → Ctrl+O → フォルダ選択ダイアログ（OS の IFileOpenDialog）で `path` を選ぶ
 fn open_folder_dialog(ed: &Ed, path: &Path) -> Result<(), String> {
-    chord(ed, Mods::CTRL_SHIFT, VK_O)?;
+    ed.fg()?;
+    input::open_folder_keys();
     dialog::pick_folder(&ed.ide, path)
 }
 
@@ -1354,8 +1355,9 @@ fn e150(ed: &mut Ed) -> R {
             && t.row("sub").is_some_and(|r| !r.expanded)
     })?;
     let names = names_of_rows(&f)?;
-    // もう一度 Ctrl+Shift+O → Esc：変化なし
-    chord(ed, Mods::CTRL_SHIFT, VK_O)?;
+    // もう一度 Ctrl+K → Ctrl+O → Esc：変化なし
+    ed.fg()?;
+    input::open_folder_keys();
     dialog::wait_file_dialog(&ed.ide, dialog::DIALOG_WAIT)
         .ok_or("the folder dialog did not open")?;
     if !dialog::cancel_file_dialog(&ed.ide) {

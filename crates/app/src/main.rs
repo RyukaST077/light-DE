@@ -9,6 +9,7 @@ mod external_flow;
 mod file_flow;
 #[allow(dead_code)]
 mod find_flow;
+mod goto_flow;
 mod recovery_flow;
 mod settings_flow;
 mod terminal_flow;

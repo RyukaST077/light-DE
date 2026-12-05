@@ -54,8 +54,8 @@ fn five_menus_with_titles_and_access_keys() {
 fn item_counts_and_separator_positions() {
     // 項目数（区切り線を含む）と区切り線の位置（0 始まり）。
     let want: [(usize, &[usize]); 5] = [
-        (12, &[4, 8, 10]),
-        (10, &[2, 7]),
+        (13, &[4, 9, 11]),
+        (13, &[2, 7, 10]),
         (4, &[]),
         (8, &[2, 5]),
         (5, &[2]),
@@ -81,6 +81,7 @@ fn item_labels_match_design() {
             "保存(S)",
             "名前を付けて保存(A)…",
             "タブを閉じる(C)",
+            "閉じたタブを開き直す(R)",
             "設定(T)…",
             "終了(X)"
         ]
@@ -120,7 +121,7 @@ fn item_labels_match_design() {
     // 編集
     assert_eq!(
         labels(1).iter().flatten().count(),
-        8,
+        10,
         "編集メニューのコマンド数"
     );
 }
@@ -173,7 +174,7 @@ fn shortcuts_match_bindings() {
     );
     assert_eq!(
         shortcut_text(Command::FileOpenFolder).as_deref(),
-        Some("Ctrl+Shift+O")
+        Some("Ctrl+K Ctrl+O")
     );
     assert_eq!(
         shortcut_text(Command::TreeNewFolder).as_deref(),
@@ -190,7 +191,22 @@ fn shortcuts_match_bindings() {
         Some("Delete")
     );
     assert_eq!(shortcut_text(Command::EditRedo).as_deref(), Some("Ctrl+Y"));
-    assert_eq!(shortcut_text(Command::AppSettings), None);
+    assert_eq!(
+        shortcut_text(Command::AppSettings).as_deref(),
+        Some("Ctrl+,")
+    );
+    assert_eq!(
+        shortcut_text(Command::TabReopenClosed).as_deref(),
+        Some("Ctrl+Shift+T")
+    );
+    assert_eq!(
+        shortcut_text(Command::EditGotoLine).as_deref(),
+        Some("Ctrl+G")
+    );
+    assert_eq!(
+        shortcut_text(Command::EditToggleComment).as_deref(),
+        Some("Ctrl+/")
+    );
     assert_eq!(shortcut_text(Command::TerminalClose), None);
     assert!(!BINDINGS.is_empty());
 }
@@ -221,6 +237,7 @@ fn only_twenty_items_enabled_in_this_unit() {
             Command::FileSaveAs,
             // 単位 #4：［タブを閉じる］（タブ 1 個以上）。［次のタブ］［前のタブ］はタブ 2 個以上なのでここでは無効
             Command::TabClose,
+            Command::TabReopenClosed,
             Command::AppSettings,
             Command::AppExit,
             // 単位 #2（FR-018）：［編集］の元に戻す・やり直し・すべて選択
@@ -234,6 +251,9 @@ fn only_twenty_items_enabled_in_this_unit() {
             // 単位 #7：検索・置換
             Command::EditFind,
             Command::EditReplace,
+            // 017：行へ移動・行コメントの切り替え
+            Command::EditGotoLine,
+            Command::EditToggleComment,
             Command::ViewToggleTree,
             Command::ViewToggleTerminal,
             Command::ViewFocusNext,
@@ -358,6 +378,7 @@ fn popup_enabled_set_for_this_unit() {
             "保存(S)",
             "名前を付けて保存(A)…",
             "タブを閉じる(C)",
+            "閉じたタブを開き直す(R)",
             "設定(T)…",
             "終了(X)",
             "元に戻す(U)",
@@ -368,6 +389,8 @@ fn popup_enabled_set_for_this_unit() {
             "すべて選択(A)",
             "検索(F)",
             "置換(H)",
+            "行へ移動(G)…",
+            "行コメントの切り替え(M)",
             "ファイルツリー(T)",
             "ターミナル(M)",
             "次の領域へ(F)",

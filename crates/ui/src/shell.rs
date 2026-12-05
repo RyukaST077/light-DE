@@ -170,6 +170,9 @@ pub struct InputResult {
     pub repaint: bool,
     /// キーを消費したか。`false` なら `DefWindowProc` に渡す（`PassToView`／`PassToShell`・Alt+Space 等）。
     pub handled: bool,
+    /// 5 秒だけ出す通知（2 段階のキーの第 2 キーに割り当てが無いとき：017 R-03）。
+    /// 呼び出し側が `Shell::show_notice_timed(win, n, NOTICE_MS)` で出す（Shell は Window を持たない）。
+    pub timed_notice: Option<Notice>,
 }
 
 fn rect(x: f32, y: f32, w: f32, h: f32) -> RectDip {
@@ -255,6 +258,8 @@ pub struct Shell {
     term_exited: bool,
     /// ターミナルの本文を `TerminalView` が描く（true の間、`paint_chrome` は本文を塗らない）。
     term_attached: bool,
+    /// Ctrl+K を押して第 2 キーを待っている（017 R-03。タイマーは使わない）。
+    chord_pending: bool,
 }
 
 impl Shell {
@@ -287,6 +292,7 @@ impl Shell {
             term_name: None,
             term_exited: false,
             term_attached: false,
+            chord_pending: false,
         }
     }
 
@@ -433,7 +439,81 @@ impl Shell {
 
     /// フォーカスを直接移す（US3 のメニューバーの出入り用）。
     pub fn set_focus(&mut self, area: Area) {
+        if area != self.focus {
+            self.cancel_chord();
+        }
         self.focus = area;
+    }
+
+    /// 2 段階のキー（Ctrl+K）の待機を取り消し、待機中の表示を消す（017 R-03）。
+    /// フォーカスの変更・マウスの押下・IME の変換開始・ウィンドウの非アクティブ化で呼ぶ。
+    /// 表示を消したときだけ、再描画する矩形（ステータスバー）を返す。
+    pub fn cancel_chord(&mut self) -> Option<RectDip> {
+        if !self.chord_pending {
+            return None;
+        }
+        self.chord_pending = false;
+        self.clear_chord_notice()
+    }
+
+    /// 2 段階のキーの待機中か（テスト・確認用）。
+    pub fn chord_pending(&self) -> bool {
+        self.chord_pending
+    }
+
+    /// 待機中の通知だけを消す（別の通知に置き換わっていたら触らない）。
+    fn clear_chord_notice(&mut self) -> Option<RectDip> {
+        if self.notice_id() == Some(messages::NOTICE_CHORD_PENDING) {
+            self.set_notice(None)
+        } else {
+            None
+        }
+    }
+
+    /// 2 段階のキーの処理（`on_key_down` の先頭付近から）。キーを消費したら true。
+    fn chord_key_down(&mut self, e: &KeyEvent, out: &mut InputResult) -> bool {
+        if !self.chord_pending {
+            let lead = KeyChord::from_event(e) == keymap::CHORD_LEAD;
+            if !lead
+                || self.focus == Area::Terminal
+                || self.menu_bar_state() != MenuBarState::Inactive
+            {
+                return false;
+            }
+            self.chord_pending = true;
+            self.set_notice(Some(Notice {
+                id: messages::NOTICE_CHORD_PENDING,
+                text: messages::CHORD_PENDING_TEXT.to_string(),
+                warning: false,
+            }));
+            self.menubar.disarm(e.vk);
+            out.repaint = true;
+            return true;
+        }
+        // 待機中：修飾キー単独は無視して待ち続ける
+        if vk::is_modifier(e.vk) {
+            return true;
+        }
+        self.chord_pending = false;
+        self.clear_chord_notice();
+        out.repaint = true;
+        self.menubar.disarm(e.vk);
+        let chord = KeyChord::from_event(e);
+        if e.vk == vk::ESCAPE && !e.ctrl && !e.shift && !e.alt {
+            return true;
+        }
+        match keymap::chord2_lookup(chord) {
+            Some(cmd) => self.run_or_queue(cmd, out),
+            None => {
+                let key = chord.display().unwrap_or_else(|| "?".to_string());
+                out.timed_notice = Some(Notice {
+                    id: messages::NOTICE_CHORD_UNASSIGNED,
+                    text: messages::chord_unassigned(&key),
+                    warning: false,
+                });
+            }
+        }
+        true
     }
 
     /// メニュー見出しの x 範囲 [左, 右)。最初の `paint` の後に有効。
@@ -944,6 +1024,10 @@ impl Shell {
             out.handled = true;
             return out;
         }
+        if self.chord_key_down(e, &mut out) {
+            out.handled = true;
+            return out;
+        }
         if self.menu_bar_state() == MenuBarState::Inactive
             && let Some(command) = keymap::conflict_shortcut(self.focus, e, ctx)
         {
@@ -1040,6 +1124,9 @@ impl Shell {
         // クリックでツールチップを消す（どの領域でも）
         if matches!(e.kind, MouseKind::Down | MouseKind::DoubleClick) {
             res.invalidate = self.tabs.hide_tooltip();
+            if self.cancel_chord().is_some() {
+                res.repaint = true;
+            }
         }
         if self.drag.is_none()
             && let Some(bar) = self.conflict_bar.as_mut()
@@ -2206,6 +2293,116 @@ mod tests {
             .collect();
         assert!(names.contains(&"main.rs".to_string()));
         assert!(!names.contains(&"無題-1".to_string()));
+    }
+
+    // ---- 2 段階のキー（Ctrl+K → Ctrl+O：017 R-03） ----
+
+    fn kd(s: &mut Shell, v: u16, mods: &str) -> InputResult {
+        s.on_key_down(&key(v, mods), &CommandContext::default())
+    }
+
+    #[test]
+    fn chord_ctrl_k_waits_and_shows_the_notice() {
+        let mut s = shell();
+        let r = kd(&mut s, 0x4B, "C");
+        assert!(r.handled && r.repaint && r.commands.is_empty());
+        assert!(s.chord_pending());
+        assert_eq!(s.notice_id(), Some(messages::NOTICE_CHORD_PENDING));
+        assert_eq!(s.notice_text(), Some(messages::CHORD_PENDING_TEXT));
+    }
+
+    #[test]
+    fn chord_ignores_modifier_only_keys_and_keeps_waiting() {
+        let mut s = shell();
+        kd(&mut s, 0x4B, "C");
+        for v in [vk::CONTROL, vk::LCONTROL, vk::SHIFT, vk::MENU] {
+            let r = kd(&mut s, v, "C");
+            assert!(r.handled && r.commands.is_empty());
+            assert!(s.chord_pending(), "{v:#X}");
+        }
+    }
+
+    #[test]
+    fn chord_ctrl_k_ctrl_o_runs_open_folder() {
+        let mut s = shell();
+        kd(&mut s, 0x4B, "C");
+        let r = kd(&mut s, 0x4F, "C");
+        assert!(r.handled);
+        assert_eq!(r.commands, vec![Command::FileOpenFolder]);
+        assert!(!s.chord_pending());
+        assert_eq!(s.notice_id(), None);
+    }
+
+    #[test]
+    fn chord_unknown_second_key_is_swallowed_with_a_timed_notice() {
+        let mut s = shell();
+        kd(&mut s, 0x4B, "C");
+        let r = kd(&mut s, 0x58, "");
+        assert!(r.handled && r.commands.is_empty());
+        assert!(!s.chord_pending());
+        assert_eq!(s.notice_id(), None, "待機中の表示は消える");
+        let n = r.timed_notice.expect("割り当て無しの通知");
+        assert_eq!(n.text, "(Ctrl+K, X) にコマンドは割り当てられていません");
+        let win = fake_win();
+        s.show_notice_timed(&win, n, NOTICE_MS);
+        assert_eq!(*win.timers.borrow(), vec![(2, 5000)]);
+    }
+
+    #[test]
+    fn chord_esc_cancels_without_a_notice() {
+        let mut s = shell();
+        kd(&mut s, 0x4B, "C");
+        let r = kd(&mut s, vk::ESCAPE, "");
+        assert!(r.handled && r.timed_notice.is_none() && r.commands.is_empty());
+        assert!(!s.chord_pending());
+        assert_eq!(s.notice_id(), None);
+    }
+
+    #[test]
+    fn chord_does_not_start_in_the_terminal() {
+        let mut s = shell();
+        s.apply(&Command::ViewToggleTerminal);
+        assert_eq!(s.focus(), Area::Terminal);
+        let r = kd(&mut s, 0x4B, "C");
+        assert!(!r.handled && !s.chord_pending());
+        assert_eq!(s.notice_id(), None);
+    }
+
+    #[test]
+    fn chord_is_cancelled_by_focus_change_and_mouse_down() {
+        let mut s = shell();
+        kd(&mut s, 0x4B, "C");
+        s.set_focus(Area::Tree);
+        assert!(!s.chord_pending());
+        assert_eq!(s.notice_id(), None);
+        kd(&mut s, 0x4B, "C");
+        let r = s.on_mouse(&ev(MouseKind::Down, 600.0, 300.0));
+        assert!(r.repaint && !s.chord_pending());
+        kd(&mut s, 0x4B, "C");
+        assert!(s.cancel_chord().is_some());
+        assert!(s.cancel_chord().is_none());
+        assert_eq!(s.notice_id(), None);
+    }
+
+    #[test]
+    fn chord_cancel_leaves_other_notices_alone() {
+        let mut s = shell();
+        kd(&mut s, 0x4B, "C");
+        s.set_notice(Some(i006()));
+        s.cancel_chord();
+        assert_eq!(s.notice_id(), Some(messages::NOTICE_I006));
+    }
+
+    #[test]
+    fn alt_arrow_after_alt_does_not_activate_the_menu_bar() {
+        let mut s = shell();
+        kd(&mut s, vk::MENU, "A");
+        let r = kd(&mut s, vk::UP, "A");
+        assert!(!r.handled, "Alt+↑ はエディタへ渡す");
+        let up = s.on_key_up(&key(vk::MENU, ""), &CommandContext::default());
+        assert!(up.open_menu.is_none());
+        assert_eq!(s.menu_bar_state(), MenuBarState::Inactive);
+        assert_eq!(s.focus(), Area::Editor);
     }
 
     fn fake_win() -> ulide_platform::fake::FakeWindow {

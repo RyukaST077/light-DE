@@ -111,7 +111,7 @@ fn invalidate_tree(h: &AppHandler, win: &dyn Window) {
 
 // ---- 開く（R-12、FR-001〜005） ---------------------------------------------------------------
 
-/// Ctrl+Shift+O・メニュー・案内文のクリック：フォルダ選択ダイアログ（tag 9）。表示中・要求中なら何もしない。
+/// Ctrl+K Ctrl+O・メニュー・案内文のクリック：フォルダ選択ダイアログ（tag 9）。表示中・要求中なら何もしない。
 pub(crate) fn open_folder(h: &mut AppHandler, win: &dyn Window) {
     if h.has_dialog(WS_PICK_TAG) {
         return;

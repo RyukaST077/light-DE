@@ -433,6 +433,24 @@ pub fn ensure_foreground(hwnd: HWND) -> bool {
     }
 }
 
+/// 「フォルダを開く」のキー：Ctrl+K に続けて Ctrl+O（0.2.0：2 段階のキー。旧 Ctrl+Shift+O は外れた）。
+/// ターミナルにフォーカスがあると Ctrl+K はシェルへ行くので、呼ぶ前にフォーカスをエディタかツリーへ移しておくこと
+pub fn open_folder_keys() {
+    chord(Mods::CTRL, VK_K);
+    // 1 つ目のキーの処理（待ちの状態の設定）を待ってから 2 つ目を送る
+    sleep(Duration::from_millis(150));
+    chord(Mods::CTRL, VK_O);
+}
+
+/// ターミナルの表示の切り替えをメニュー［表示］→［ターミナル(M)］で行う。
+/// Ctrl+@／Ctrl+Shift+@（VK_OEM_3）は 101 配列＋日本語 IME では IME の切り替えに変わって IDE に届かず、
+/// 送ると利用者の IME の状態まで変えてしまうので、どの配列でも使えるこの経路を共通にする
+pub fn toggle_terminal() {
+    chord(Mods::ALT, VK_V);
+    sleep(Duration::from_millis(300));
+    tap(VK_M);
+}
+
 /// VK_OEM_3 が JIS 配列の '@' キー（走査コード 0x1A）に割り当てられているか。
 /// 101 配列（走査コード 0x29＝「`」）では日本語 IME が「半角/全角」に変換するため false。
 pub fn oem3_is_jis_at() -> bool {

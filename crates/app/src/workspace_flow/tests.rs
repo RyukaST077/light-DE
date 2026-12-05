@@ -77,9 +77,15 @@ fn last_tag(w: &FakeWindow) -> u32 {
     w.dialogs.borrow().last().expect("dialog").tag()
 }
 
-/// Ctrl+Shift+O → 選択 → ルートの列挙の完了まで。
+/// フォルダを開くの 2 打鍵（Ctrl+K → Ctrl+O）を送る。2 打鍵目の処理結果を返す。
+fn open_folder_chord(h: &mut AppHandler, w: &FakeWindow) -> bool {
+    h.key_down(w, key(0x4B, true, false, false));
+    h.key_down(w, key(0x4F, true, false, false))
+}
+
+/// Ctrl+K Ctrl+O → 選択 → ルートの列挙の完了まで。
 fn open_ws(h: &mut AppHandler, w: &FakeWindow, root: &str) {
-    assert!(h.key_down(w, key(0x4F, true, true, false)));
+    assert!(open_folder_chord(h, w));
     assert_eq!(last_tag(w), WS_PICK_TAG);
     h.dialog_done(w, WS_PICK_TAG, DialogResult::Picked(PathBuf::from(root)));
     wait(h, w, |h| {
@@ -138,7 +144,7 @@ fn paint_full(h: &mut AppHandler, w: &FakeWindow) {
 #[test]
 fn aw01_ctrl_shift_o_asks_for_a_folder_once() {
     let (mut h, w, _fs) = setup();
-    assert!(h.key_down(&w, key(0x4F, true, true, false)));
+    assert!(open_folder_chord(&mut h, &w));
     match w.dialogs.borrow().last() {
         Some(DialogRequest::Pick { spec, tag }) => {
             assert_eq!(*tag, WS_PICK_TAG);
@@ -149,14 +155,14 @@ fn aw01_ctrl_shift_o_asks_for_a_folder_once() {
         other => panic!("unexpected {other:?}"),
     }
     // 表示中にもう一度押しても 2 つ目は出さない
-    h.key_down(&w, key(0x4F, true, true, false));
+    open_folder_chord(&mut h, &w);
     assert_eq!(w.dialogs.borrow().len(), 1);
 }
 
 #[test]
 fn aw02_picked_folder_lists_the_root_then_replaces_the_workspace() {
     let (mut h, w, _fs) = setup();
-    assert!(h.key_down(&w, key(0x4F, true, true, false)));
+    assert!(open_folder_chord(&mut h, &w));
     h.dialog_done(
         &w,
         WS_PICK_TAG,
@@ -175,8 +181,8 @@ fn aw02_picked_folder_lists_the_root_then_replaces_the_workspace() {
         "ルートを選択（A-011）"
     );
     assert_eq!(probe_tree(&h).unwrap().index, "none");
-    // 2 回目の Ctrl+Shift+O はルートの親を初期フォルダにする
-    h.key_down(&w, key(0x4F, true, true, false));
+    // 2 回目の Ctrl+K Ctrl+O はルートの親を初期フォルダにする
+    open_folder_chord(&mut h, &w);
     match w.dialogs.borrow().last() {
         Some(DialogRequest::Pick { spec, .. }) => {
             assert_eq!(spec.initial_folder.as_deref(), Some(Path::new(r"C:\")));
@@ -197,7 +203,7 @@ fn aw03_hidden_tree_is_shown_when_a_folder_opens() {
 #[test]
 fn aw08_cancel_changes_nothing() {
     let (mut h, w, _fs) = setup();
-    h.key_down(&w, key(0x4F, true, true, false));
+    open_folder_chord(&mut h, &w);
     h.dialog_done(&w, WS_PICK_TAG, DialogResult::Cancelled);
     assert!(h.state.ws.workspace.is_none());
     assert!(h.state.workers.is_none(), "列挙を出さない");
@@ -468,7 +474,7 @@ fn aw04_unreadable_folder_shows_e201_and_keeps_the_workspace() {
     open_ws(&mut h, &w, r"C:\w");
     fs.put_dir(r"C:\deny");
     fs.deny_dir(r"C:\deny");
-    h.key_down(&w, key(0x4F, true, true, false));
+    open_folder_chord(&mut h, &w);
     h.dialog_done(
         &w,
         WS_PICK_TAG,
@@ -503,7 +509,7 @@ fn aw05_replacing_the_workspace_keeps_the_tabs() {
 #[test]
 fn aw06_results_of_the_previous_open_are_dropped() {
     let (mut h, w, _fs) = setup();
-    h.key_down(&w, key(0x4F, true, true, false));
+    open_folder_chord(&mut h, &w);
     h.dialog_done(
         &w,
         WS_PICK_TAG,

@@ -272,10 +272,10 @@ impl<'a> Term<'a> {
         format!("{} termchild {mode}", self.tc.display())
     }
 
-    /// Ctrl+Shift+T（表示の切り替え。未起動なら開く）
+    /// メニュー［表示］→［ターミナル(M)］（表示の切り替え。未起動なら開く）
     pub(crate) fn toggle(&self) -> Result<(), String> {
         self.ed.fg()?;
-        input::chord(Mods::CTRL_SHIFT, VK_T);
+        input::toggle_terminal();
         Ok(())
     }
 

@@ -90,12 +90,13 @@ macro_rules! k {
 
 k!(k01_ctrl_n_new_file, 0x4E, "C", Editor, run(FileNew));
 k!(k02_ctrl_o_open_file, 0x4F, "C", Editor, run(FileOpen));
+// 017：Ctrl+Shift+O はエディタの「対応する括弧へ」用に空ける（ビューへ渡す）。フォルダを開くは Ctrl+K Ctrl+O。
 k!(
-    k03_ctrl_shift_o_open_folder,
+    k03_ctrl_shift_o_passes_to_view,
     0x4F,
     "CS",
     Editor,
-    run(FileOpenFolder)
+    KeyAction::PassToView
 );
 k!(k04_ctrl_p_quick_open, 0x50, "C", Editor, run(FileQuickOpen));
 k!(k05_ctrl_s_save, 0x53, "C", Editor, run(FileSave));
@@ -325,22 +326,22 @@ k!(
 );
 // Ctrl+@ の代替（101 配列＋日本語 IME で Ctrl+@ が届かないため。M-034 §4.2）
 k!(
-    k48_ctrl_shift_t_toggles_terminal,
-    0x54,
+    k48_ctrl_shift_oem3_toggles_terminal,
+    0xC0,
     "CS",
     Editor,
     run(ViewToggleTerminal)
 );
 k!(
-    k49_ctrl_shift_t_tree_toggles_terminal,
-    0x54,
+    k49_ctrl_shift_oem3_tree_toggles_terminal,
+    0xC0,
     "CS",
     Tree,
     run(ViewToggleTerminal)
 );
 k!(
-    k50_ctrl_shift_t_terminal_toggles_terminal,
-    0x54,
+    k50_ctrl_shift_oem3_terminal_toggles_terminal,
+    0xC0,
     "CS",
     Terminal,
     run(ViewToggleTerminal)
@@ -423,6 +424,185 @@ k!(
     KeyAction::PassToShell
 );
 
+// 017 VS Code 互換のキー
+k!(
+    k72_ctrl_shift_t_editor_reopens_tab,
+    0x54,
+    "CS",
+    Editor,
+    run(TabReopenClosed)
+);
+k!(
+    k73_ctrl_shift_t_tree_reopens_tab,
+    0x54,
+    "CS",
+    Tree,
+    run(TabReopenClosed)
+);
+k!(
+    k74_ctrl_shift_t_terminal_reopens_tab,
+    0x54,
+    "CS",
+    Terminal,
+    run(TabReopenClosed)
+);
+k!(
+    k75_ctrl_pageup_editor_prev_tab,
+    0x21,
+    "C",
+    Editor,
+    run(TabPrev)
+);
+k!(
+    k76_ctrl_pagedown_editor_next_tab,
+    0x22,
+    "C",
+    Editor,
+    run(TabNext)
+);
+k!(
+    k77_ctrl_pageup_terminal_prev_tab,
+    0x21,
+    "C",
+    Terminal,
+    run(TabPrev)
+);
+k!(
+    k78_ctrl_pagedown_terminal_next_tab,
+    0x22,
+    "C",
+    Terminal,
+    run(TabNext)
+);
+k!(
+    k79_ctrl_comma_editor_settings,
+    0xBC,
+    "C",
+    Editor,
+    run(AppSettings)
+);
+k!(
+    k80_ctrl_comma_terminal_settings,
+    0xBC,
+    "C",
+    Terminal,
+    run(AppSettings)
+);
+k!(
+    k81_ctrl_g_editor_goto_line,
+    0x47,
+    "C",
+    Editor,
+    run(EditGotoLine)
+);
+k!(
+    k82_ctrl_g_tree_goto_line,
+    0x47,
+    "C",
+    Tree,
+    run(EditGotoLine)
+);
+k!(
+    k83_ctrl_g_terminal_goes_to_shell,
+    0x47,
+    "C",
+    Terminal,
+    KeyAction::PassToShell
+);
+k!(
+    k84_ctrl_slash_editor_toggles_comment,
+    0xBF,
+    "C",
+    Editor,
+    run(EditToggleComment)
+);
+k!(
+    k85_ctrl_slash_tree_passes_to_view,
+    0xBF,
+    "C",
+    Tree,
+    KeyAction::PassToView
+);
+k!(
+    k86_ctrl_slash_terminal_goes_to_shell,
+    0xBF,
+    "C",
+    Terminal,
+    KeyAction::PassToShell
+);
+k!(
+    k87_ctrl_up_editor_scrolls_up,
+    0x26,
+    "C",
+    Editor,
+    run(ViewScrollLine(-1))
+);
+k!(
+    k88_ctrl_down_editor_scrolls_down,
+    0x28,
+    "C",
+    Editor,
+    run(ViewScrollLine(1))
+);
+k!(
+    k89_ctrl_up_tree_passes_to_view,
+    0x26,
+    "C",
+    Tree,
+    KeyAction::PassToView
+);
+k!(
+    k90_ctrl_k_editor_passes_to_shell_chord,
+    0x4B,
+    "C",
+    Editor,
+    KeyAction::PassToView
+);
+k!(
+    k91_ctrl_k_terminal_goes_to_shell,
+    0x4B,
+    "C",
+    Terminal,
+    KeyAction::PassToShell
+);
+k!(
+    k92_ctrl_l_terminal_goes_to_shell,
+    0x4C,
+    "C",
+    Terminal,
+    KeyAction::PassToShell
+);
+k!(
+    k93_ctrl_shift_oem3_terminal_keeps,
+    0xC0,
+    "CS",
+    Terminal,
+    run(ViewToggleTerminal)
+);
+
+#[test]
+fn k94_chord2_ctrl_k_ctrl_o_is_open_folder() {
+    use ulide_ui::keymap::{CHORD2, chord2_lookup, shortcut_text};
+    assert_eq!(CHORD2.len(), 1);
+    assert_eq!(chord2_lookup(chord(0x4F, "C")), Some(FileOpenFolder));
+    assert_eq!(chord2_lookup(chord(0x4F, "CS")), None);
+    assert_eq!(chord2_lookup(chord(0x4F, "")), None);
+    assert_eq!(
+        shortcut_text(FileOpenFolder).as_deref(),
+        Some("Ctrl+K Ctrl+O")
+    );
+}
+
+#[test]
+fn k95_new_key_names() {
+    assert_eq!(chord(0xBC, "C").display().as_deref(), Some("Ctrl+,"));
+    assert_eq!(chord(0xBF, "C").display().as_deref(), Some("Ctrl+/"));
+    assert_eq!(chord(0xDB, "C").display().as_deref(), Some("Ctrl+["));
+    assert_eq!(chord(0xDD, "C").display().as_deref(), Some("Ctrl+]"));
+    assert_eq!(chord(0x21, "C").display().as_deref(), Some("Ctrl+PageUp"));
+    assert_eq!(chord(0x22, "C").display().as_deref(), Some("Ctrl+PageDown"));
+}
+
 // 単位 #9（specs/009-tree-file-ops/contracts/ui-app-fileops.md §1）：ツリーの操作のキー。表は変えない
 k!(k62_f2_tree_rename, 0x71, "", Tree, run(TreeRename));
 k!(k63_delete_tree_delete, 0x2E, "", Tree, run(TreeDelete));
@@ -472,6 +652,10 @@ fn terminal_passes_other_keys_to_shell() {
         (0x46, "C"),
         (0x48, "C"),
         (0x50, "C"),
+        (0x4B, "C"),
+        (0x47, "C"),
+        (0x4C, "C"),
+        (0xBF, "C"),
         (0x41, ""),
         (0x25, ""),
         (0x2E, ""),

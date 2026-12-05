@@ -35,6 +35,10 @@ pub mod vk {
     pub const UP: u16 = 0x26;
     pub const RIGHT: u16 = 0x27;
     pub const DOWN: u16 = 0x28;
+    /// PageUp（`VK_PRIOR`）。
+    pub const PRIOR: u16 = 0x21;
+    /// PageDown（`VK_NEXT`）。
+    pub const NEXT: u16 = 0x22;
     pub const DELETE: u16 = 0x2E;
     pub const F2: u16 = 0x71;
     pub const F4: u16 = 0x73;
@@ -48,6 +52,14 @@ pub mod vk {
     pub const RMENU: u16 = 0xA5;
     /// JIS 配列の `@`（US 配列では `` ` ``）。
     pub const OEM_3: u16 = 0xC0;
+    /// `/`（`VK_OEM_2`）。
+    pub const OEM_2: u16 = 0xBF;
+    /// `,`（`VK_OEM_COMMA`）。
+    pub const OEM_COMMA: u16 = 0xBC;
+    /// `[`（`VK_OEM_4`）。
+    pub const OEM_4: u16 = 0xDB;
+    /// `]`（`VK_OEM_6`）。
+    pub const OEM_6: u16 = 0xDD;
 
     /// 修飾キー単独（Shift・Ctrl・Alt の左右違いを含む）。
     pub const fn is_modifier(v: u16) -> bool {
@@ -120,6 +132,12 @@ fn key_name(v: u16) -> Option<String> {
         vk::RIGHT => "→".into(),
         vk::DOWN => "↓".into(),
         vk::OEM_3 => "@".into(),
+        vk::OEM_2 => "/".into(),
+        vk::OEM_4 => "[".into(),
+        vk::OEM_6 => "]".into(),
+        vk::OEM_COMMA => ",".into(),
+        vk::PRIOR => "PageUp".into(),
+        vk::NEXT => "PageDown".into(),
         _ => return None,
     })
 }
@@ -132,6 +150,8 @@ pub enum Scope {
     Tree,
     Terminal,
     TreeOrTerminal,
+    /// エディタとツリー（Ctrl+G の行へ移動：ターミナルではシェルへ渡す）。
+    EditorOrTree,
 }
 
 impl Scope {
@@ -143,6 +163,7 @@ impl Scope {
             Scope::Tree => matches!(area, Area::Tree),
             Scope::Terminal => matches!(area, Area::Terminal),
             Scope::TreeOrTerminal => matches!(area, Area::Tree | Area::Terminal),
+            Scope::EditorOrTree => matches!(area, Area::Editor | Area::Tree),
         }
     }
 }
@@ -174,18 +195,10 @@ const fn b(v: u16, ctrl: bool, shift: bool, alt: bool, cmd: Command, scope: Scop
 }
 
 /// キー対応表（M-034 §4.2、contracts/keymap.md §1）。同じコマンドに複数あるときは先頭を表示に使う。
-pub static BINDINGS: [KeyBinding; 32] = [
+pub static BINDINGS: [KeyBinding; 39] = [
     // 全体
     b(0x4E, true, false, false, Command::FileNew, Scope::Global),
     b(0x4F, true, false, false, Command::FileOpen, Scope::Global),
-    b(
-        0x4F,
-        true,
-        true,
-        false,
-        Command::FileOpenFolder,
-        Scope::Global,
-    ),
     b(
         0x50,
         true,
@@ -219,11 +232,44 @@ pub static BINDINGS: [KeyBinding; 32] = [
     // Ctrl+@ の代替（101 配列＋日本語 IME では Ctrl+@ が IME に奪われて届かない：M-034 §4.2、PO 判断 2026-11-28）。
     // 表示は先頭の Ctrl+@ を使う。
     b(
-        0x54,
+        vk::OEM_3,
         true,
         true,
         false,
         Command::ViewToggleTerminal,
+        Scope::Global,
+    ),
+    // VS Code 互換：閉じたタブを開き直す・タブの前後・設定（017）。
+    b(
+        0x54,
+        true,
+        true,
+        false,
+        Command::TabReopenClosed,
+        Scope::Global,
+    ),
+    b(
+        vk::PRIOR,
+        true,
+        false,
+        false,
+        Command::TabPrev,
+        Scope::Global,
+    ),
+    b(
+        vk::NEXT,
+        true,
+        false,
+        false,
+        Command::TabNext,
+        Scope::Global,
+    ),
+    b(
+        vk::OEM_COMMA,
+        true,
+        false,
+        false,
+        Command::AppSettings,
         Scope::Global,
     ),
     b(
@@ -264,6 +310,38 @@ pub static BINDINGS: [KeyBinding; 32] = [
         false,
         false,
         Command::EditSelectAll,
+        Scope::Editor,
+    ),
+    b(
+        0x47,
+        true,
+        false,
+        false,
+        Command::EditGotoLine,
+        Scope::EditorOrTree,
+    ),
+    b(
+        vk::OEM_2,
+        true,
+        false,
+        false,
+        Command::EditToggleComment,
+        Scope::Editor,
+    ),
+    b(
+        vk::UP,
+        true,
+        false,
+        false,
+        Command::ViewScrollLine(-1),
+        Scope::Editor,
+    ),
+    b(
+        vk::DOWN,
+        true,
+        false,
+        false,
+        Command::ViewScrollLine(1),
         Scope::Editor,
     ),
     // ターミナル
@@ -332,7 +410,26 @@ const fn terminal_keeps(cmd: Command) -> bool {
             | Command::ViewFocusNext
             | Command::ViewFocusPrev
             | Command::AppExit
+            | Command::TabReopenClosed
+            | Command::AppSettings
     )
+}
+
+/// 2 段階のキー（Ctrl+K → 第 2 キー）の第 2 キーの表（017 R-03）。今は Ctrl+K Ctrl+O だけ。
+pub static CHORD2: [(KeyChord, Command); 1] = [(
+    KeyChord::new(0x4F, true, false, false),
+    Command::FileOpenFolder,
+)];
+
+/// 2 段階のキーの 1 つ目（Ctrl+K）。
+pub const CHORD_LEAD: KeyChord = KeyChord::new(0x4B, true, false, false);
+
+/// 第 2 キー `chord` に束縛されたコマンド。
+pub fn chord2_lookup(chord: KeyChord) -> Option<Command> {
+    CHORD2
+        .iter()
+        .find(|(c, _)| *c == chord)
+        .map(|(_, cmd)| *cmd)
 }
 
 /// `area` で `chord` に束縛されたコマンド（領域専用 → 全体の順に探す）。
@@ -370,6 +467,9 @@ pub fn lookup(area: Area, chord: KeyChord, composing: bool) -> KeyAction {
 
 /// コマンドのショートカット表示（`BINDINGS` の先頭の束縛。無ければ `None`）。
 pub fn shortcut_text(cmd: Command) -> Option<String> {
+    if CHORD2.iter().any(|(_, c)| *c == cmd) {
+        return Some("Ctrl+K Ctrl+O".to_string());
+    }
     BINDINGS
         .iter()
         .find(|k| k.cmd == cmd)
@@ -427,13 +527,13 @@ const fn it(
 
 const SEP: MenuItem = MenuItem::Separator;
 
-static FILE_ITEMS: [MenuItem; 12] = [
+static FILE_ITEMS: [MenuItem; 13] = [
     it("新規作成(N)", 'N', Some("Ctrl+N"), Command::FileNew),
     it("ファイルを開く(O)…", 'O', Some("Ctrl+O"), Command::FileOpen),
     it(
         "フォルダを開く(F)…",
         'F',
-        Some("Ctrl+Shift+O"),
+        Some("Ctrl+K Ctrl+O"),
         Command::FileOpenFolder,
     ),
     it(
@@ -451,13 +551,19 @@ static FILE_ITEMS: [MenuItem; 12] = [
         Command::FileSaveAs,
     ),
     it("タブを閉じる(C)", 'C', Some("Ctrl+W"), Command::TabClose),
+    it(
+        "閉じたタブを開き直す(R)",
+        'R',
+        Some("Ctrl+Shift+T"),
+        Command::TabReopenClosed,
+    ),
     SEP,
-    it("設定(T)…", 'T', None, Command::AppSettings),
+    it("設定(T)…", 'T', Some("Ctrl+,"), Command::AppSettings),
     SEP,
     it("終了(X)", 'X', Some("Alt+F4"), Command::AppExit),
 ];
 
-static EDIT_ITEMS: [MenuItem; 10] = [
+static EDIT_ITEMS: [MenuItem; 13] = [
     it("元に戻す(U)", 'U', Some("Ctrl+Z"), Command::EditUndo),
     it("やり直し(R)", 'R', Some("Ctrl+Y"), Command::EditRedo),
     SEP,
@@ -468,6 +574,14 @@ static EDIT_ITEMS: [MenuItem; 10] = [
     SEP,
     it("検索(F)", 'F', Some("Ctrl+F"), Command::EditFind),
     it("置換(H)", 'H', Some("Ctrl+H"), Command::EditReplace),
+    SEP,
+    it("行へ移動(G)…", 'G', Some("Ctrl+G"), Command::EditGotoLine),
+    it(
+        "行コメントの切り替え(M)",
+        'M',
+        Some("Ctrl+/"),
+        Command::EditToggleComment,
+    ),
 ];
 
 static WORKSPACE_ITEMS: [MenuItem; 4] = [

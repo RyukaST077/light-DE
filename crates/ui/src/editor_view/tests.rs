@@ -343,6 +343,13 @@ fn ke(vk: u16, mods: &str) -> KeyEvent {
     }
 }
 
+fn indent(outdent: bool) -> EditCmd {
+    EditCmd::Indent {
+        outdent,
+        unit: ulide_core::editor::lines::Indent::Tab,
+    }
+}
+
 #[test]
 fn key_translation_table() {
     let v = EditorView::new();
@@ -373,7 +380,19 @@ fn key_translation_table() {
         (0x2D, "", None), // Insert
         (0x41, "", None),
         (0x25, "A", None),
-        (0x0D, "C", None),
+        (0x4B, "C", None),
+        (0x26, "CA", None),
+        // 行の操作（US3）
+        (0x26, "A", Some(EditCmd::MoveLines { down: false })),
+        (0x28, "A", Some(EditCmd::MoveLines { down: true })),
+        (0x26, "SA", Some(EditCmd::CopyLines { down: false })),
+        (0x28, "SA", Some(EditCmd::CopyLines { down: true })),
+        (0x4B, "CS", Some(EditCmd::DeleteLines)),
+        (0x4C, "C", Some(EditCmd::SelectLine)),
+        (0x0D, "C", Some(EditCmd::InsertLine { above: false })),
+        (0x0D, "CS", Some(EditCmd::InsertLine { above: true })),
+        (0xDD, "C", Some(indent(false))),
+        (0xDB, "C", Some(indent(true))),
     ];
     for (vk, mods, want) in cases {
         assert_eq!(v.on_key(&ke(vk, mods)), want, "vk={vk:#X} {mods}");
@@ -1034,7 +1053,7 @@ fn paint_empty_draws_the_hint_centered_in_the_line_number_colour() {
     assert_eq!(text, crate::messages::EMPTY_HINT);
     assert_eq!(
         text,
-        "Ctrl+N で新規作成、Ctrl+O でファイルを開く、Ctrl+Shift+O でフォルダを開く"
+        "Ctrl+N で新規作成、Ctrl+O でファイルを開く、Ctrl+K Ctrl+O でフォルダを開く"
     );
     assert_eq!(font, FontRole::Ui);
     assert_eq!(c, LIGHT.line_number);

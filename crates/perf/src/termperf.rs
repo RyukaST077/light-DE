@@ -409,6 +409,12 @@ struct Mem {
 fn tm45(exe: &Path, tc: &Path, home: &str) -> Result<Mem, String> {
     let tm = launch(exe, tc, home, None)?;
     let r = (|| {
+        // ターミナルはメニュー［表示］から開く（input::toggle_terminal）。メニューを初めて出すときの
+        // メモリ（ポップアップのウィンドウなど）がターミナルの増分に入らないよう、先に 1 回開いて閉じておく
+        input::chord(Mods::ALT, windows::Win32::UI::Input::KeyboardAndMouse::VK_V);
+        sleep(Duration::from_millis(300));
+        input::tap(windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE);
+        input::tap(windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE);
         sleep(Duration::from_secs(10));
         let before_mb = pws_max(&tm, 60_000);
         open_term(&tm)?;

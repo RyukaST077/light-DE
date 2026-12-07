@@ -10,7 +10,7 @@ Codex 向けのプロジェクトガイド。
 - 完了前: `quality-gate`で関連チェックと検証を確認し、`NOT READY`では完了しない。
 - 記録本体と大規模gateは別Codexセッションへ移し、メインのコンテキストを守る。
 
-手動検索: `node .Codex/skills/consult-knowledge/scripts/search-knowledge.cjs "<語1>" "<語2>"`。詳細は `knowledge/README.md`。
+手動検索: `node .agents/skills/consult-knowledge/scripts/search-knowledge.cjs "<語1>" "<語2>"`。詳細は `knowledge/README.md`。
 <!-- agent-container:knowledge-loop:end -->
 
 # このプロジェクトの目的
@@ -18,17 +18,26 @@ Codex 向けのプロジェクトガイド。
 - すべての判断は軽量にするにはどうするべきかを基準に考える
 
 # 開発のフロー
-1. feature-constitution：プロジェクト全体の原則（憲章）を作成・更新します。以降のすべての工程がこのルールに従います。最初に1回作り、必要に応じて見直します。
-2. feature-specify：docs/ の設計書を読んで機能単位に分け、1回の実行につき1機能の仕様書（spec）を作ります。機能を指定しなければ候補の一覧から選べます。
-3. feature-clarify：仕様書の曖昧な点について最大5問質問し、回答を仕様書に書き戻します。
-4. feature-plan：仕様書と元になった docs/ をもとに実装計画を作ります。技術方針の整理、調査、データモデル、API 契約などが含まれます。
-5. feature-agent-context-update（補助）：CLAUDE.md の中の Spec Kit 管理部分を更新し、現在の機能の計画書を指すようにします。plan を作った後や、扱う機能を切り替えたときに使います。
-6. feature-tasks：計画を、依存関係の順に並べた tasks.md に分解します。
-7. feature-implement：tasks.md のタスクを順に実装します。
+原則は `.specify/memory/constitution.md`（変更は feature-constitution）。進み具合は `specs/backlog.md`。
 
+## 機能の追加・仕様の変更
+1. feature-specify：docs/ をもとに、1 回に 1 機能の仕様書を作る
+2. feature-clarify：省略しない（specify の中で質問した場合も実行する）。質問がなければ「曖昧な点なし」と spec.md の Clarifications に残す
+3. feature-plan：実装計画を作る（現在の機能の参照先も、この中で更新される）
+4. feature-tasks：計画を tasks.md に分解する
+5. quality-preflight → feature-implement → quality-gate（`implement` スキルは使わない）
+
+## 小さな変更（仕様・設計が変わらないバグ修正、CI、文書）
+- spec は作らない。コード・設定の変更は quality-preflight → 修正 → 検証 → quality-gate の順に行う。
+- 仕様・設計・性能予算に影響すると分かったら、上の流れに切り替える。
+
+## 検証
+- コードの変更：`cargo xtask ci`
+- 画面・操作の変更：`cargo run --release -p ulide-perf -- e2e`（先に `cargo build --release -p ulide-app`。Playwright は使わない）。機能の追加では結果を `specs/<機能>/e2e-report.md` に残す
+- 性能に関わる変更：`cargo run --release -p ulide-perf -- run --kind auto --quick`
 
 <!-- SPECKIT START -->
 ## Active Spec Kit Feature
 
-- Implementation plan: `specs/010-external-change/plan.md`
+- Implementation plan: `.specify/feature.json` の `feature_directory` にある `plan.md`
 <!-- SPECKIT END -->

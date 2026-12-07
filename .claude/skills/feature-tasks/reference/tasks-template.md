@@ -164,12 +164,21 @@ Examples of foundational tasks (adjust based on your project):
 
 **Purpose**: Prove every user story works end-to-end through the real UI — the last gate before completion
 
-**⚠️ MANDATORY**: This phase is always generated, even when no other tests are requested. For UI features, use Playwright screen tests that launch the app, drive the real browser, and assert on the rendered screen. Use the project's existing Playwright setup (`playwright.config.ts`, `e2e/`) when present. For non-UI projects (pure CLI/library), substitute an equivalent end-to-end execution check and note why Playwright is not applicable.
+**⚠️ MANDATORY**: This phase is always generated, even when no other tests are requested.
 
-- [ ] TXXX [P] [US1] Playwright E2E test for User Story 1 primary acceptance scenario in e2e/us1-[name].spec.ts
-- [ ] TXXX [P] [US2] Playwright E2E test for User Story 2 primary acceptance scenario in e2e/us2-[name].spec.ts
-- [ ] TXXX [P] [US3] Playwright E2E test for User Story 3 primary acceptance scenario in e2e/us3-[name].spec.ts
-- [ ] TXXX Run the full Playwright suite and confirm all E2E tests pass
+**light-DE override (constitution「開発フローと品質ゲート」)**: Do NOT use Playwright — light-DE is a
+native Win32 app, not a browser app. Each E2E check launches the **Release build** of the real app,
+drives it with `SendInput` (keyboard / mouse), and asserts on what is actually shown (screen capture,
+pixel checks, window state) and on process measurements, following the approach of
+`prototype/phase0/src/bin/latency.rs` and `ime.rs`. Put the E2E tools where plan.md says (e.g. a bin in
+the `perf` crate, which is not shipped). If a story touches a performance budget (NFR-001〜009),
+measure that NFR in the same run on the reference machine (DEP-001) and record the value.
+
+- [ ] TXXX [P] [US1] E2E check (Release build + SendInput + screen capture) for User Story 1 primary acceptance scenario (AC-xxx) in [path from plan.md]
+- [ ] TXXX [P] [US2] E2E check (Release build + SendInput + screen capture) for User Story 2 primary acceptance scenario (AC-xxx) in [path from plan.md]
+- [ ] TXXX [P] [US3] E2E check (Release build + SendInput + screen capture) for User Story 3 primary acceptance scenario (AC-xxx) in [path from plan.md]
+- [ ] TXXX [P] Measure the affected NFR budgets (startup / memory / idle CPU / input latency, as applicable) and record the results
+- [ ] TXXX Run all E2E checks against the Release build and confirm every one passes
 
 **Checkpoint**: All user story acceptance scenarios verified against the running application
 

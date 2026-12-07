@@ -1,6 +1,8 @@
 ---
 name: implement
 description: 実装計画書に基づいて実装を進めるための Skill。引数1 に実装計画書のパス、引数2 に「計画書のどの範囲を今回実装するか」の文章を受け取る。Codex のタスクリストツール（TaskCreate / TaskUpdate / TaskList）で作業を必ずタスク分解・進捗管理し、変更後は必ずシステムを起動して Playwright（スクリーンショット活用）で動作確認するまでを一連で行う。ユーザが「計画書の○○を実装して」「実装を進めて」「この範囲を実装」「/implement」などと言ったら起動する。
+disable-model-invocation: true
+user-invocable: true
 argument-hint: <plan-path> "<今回実装する範囲の説明>"
 ---
 

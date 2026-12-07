@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// consult-on-failure.cjs  —  PostToolUseFailure / legacy PostToolUse hook (matcher: Bash)
+// consult-on-failure.cjs  —  PostToolUseFailure / legacy PostToolUse hook (matcher: Bash|PowerShell)
 //
-//   After a Bash command fails, inspect its result. If it looks like a real failure, inject —
+//   After a shell command fails, inspect its result. If it looks like a real failure, inject —
 //   once per distinct failure pattern in a session — a reminder to search knowledge/ with the
 //   `consult-knowledge` skill before investigating from scratch. Repeated retries stay quiet,
 //   while a later, unrelated trouble in the same session gets its own reminder.
@@ -32,8 +32,8 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-// High-precision failure signatures (Maven / npm / Java / Python / Docker / shell).
-const FAIL = /BUILD FAILURE|BUILD FAILED|npm ERR!|Traceback \(most recent call last\)|Exception in thread|\] ERROR|: error:|fatal:|command not found|No such file or directory|Cannot find|ModuleNotFoundError|ImportError|NoClassDefFoundError|ClassNotFoundException|EADDRINUSE|ECONNREFUSED|ENOENT|Connection refused|Port .* (is )?already in use|Permission denied|Tests run:.*Failures: [1-9]|Tests run:.*Errors: [1-9]|panic:|segmentation fault/i;
+// High-precision failure signatures (Rust / MSVC linker / Maven / npm / Java / Python / Docker / shell).
+const FAIL = /BUILD FAILURE|BUILD FAILED|npm ERR!|Traceback \(most recent call last\)|Exception in thread|\] ERROR|: error:|fatal:|command not found|No such file or directory|Cannot find|ModuleNotFoundError|ImportError|NoClassDefFoundError|ClassNotFoundException|EADDRINUSE|ECONNREFUSED|ENOENT|Connection refused|Port .* (is )?already in use|Permission denied|Tests run:.*Failures: [1-9]|Tests run:.*Errors: [1-9]|panic:|segmentation fault|error\[E\d{4}\]|error: could not compile|error: (?:\d+ targets? failed|test failed)|panicked at|test result: FAILED|fatal error (?:LNK|C)\d+|CommandNotFoundException|^\[fail\] \w+ \(/im;
 const CONSULTED_MAX_FILES = 256;
 const CONSULTED_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 

@@ -94,7 +94,7 @@ You **MUST** consider the user input before proceeding (if not empty).
    - Phase 3+: One phase per user story (in priority order from spec.md)
    - Each phase includes: story goal, independent test criteria, tests (if requested), implementation tasks
    - Polish phase: Polish & cross-cutting concerns
-   - Final Verification Phase (ALWAYS the last phase, after Polish): Playwright E2E screen tests confirming each user story works through the UI (always generated for UI features)
+   - Final Verification Phase (ALWAYS the last phase, after Polish): E2E checks against the real Release build confirming each user story works through the UI (always generated)
    - All tasks must follow the strict checklist format (see Task Generation Rules below)
    - Clear file paths for each task
    - Dependencies section showing story completion order
@@ -158,7 +158,7 @@ The tasks.md should be immediately executable - each task must be specific enoug
 
 **Tests are OPTIONAL (with one exception)**: Unit tests and contract tests are only generated if explicitly requested in the feature specification or if the user requests a TDD approach.
 
-**EXCEPTION — Final verification via Playwright (ALWAYS generated)**: Regardless of whether other tests are requested, you MUST always generate a final verification phase that confirms the implemented feature actually works through the UI. For web/frontend features, this MUST include Playwright-based end-to-end screen tests that drive the real browser and assert on the rendered screen for each user story's primary acceptance scenario. Use the project's existing Playwright setup (e.g. `playwright.config.ts`, `e2e/`) when present. If the project has no UI (pure CLI/library), substitute an equivalent end-to-end execution check and note why Playwright is not applicable.
+**EXCEPTION — Final E2E verification (ALWAYS generated)**: Regardless of whether other tests are requested, you MUST always generate a final verification phase that confirms the implemented feature works in the real app. light-DE is a native Win32 app, so do NOT use Playwright (constitution「開発フローと品質ゲート」): add checks to `ulide-perf e2e` (`crates/perf/src/e2e_*.rs`) that launch the Release build, drive it with `SendInput`, and assert on the screen and process measurements for each user story's primary acceptance scenario. For changes without UI, substitute an equivalent end-to-end execution check.
 
 ### Checklist Format (REQUIRED)
 
@@ -227,14 +227,14 @@ Every task MUST strictly follow this format:
   - Each phase should be a complete, independently testable increment
 - **Polish Phase**: Polish & Cross-Cutting Concerns
 - **Final Verification Phase (ALWAYS the last phase)**: End-to-end verification that the implemented feature works (ALWAYS generated; runs after Polish as the final gate)
-  - For UI features: Playwright screen tests (`e2e/*.spec.ts`) covering each user story's primary acceptance scenario — launch the app, drive the browser, assert on the rendered screen
-  - One verification task per user story acceptance scenario (labeled with that story's [USn]), plus a task to run the full Playwright suite and confirm all pass (no story label)
+  - For UI features: `ulide-perf e2e` checks (`crates/perf/src/e2e_*.rs`) covering each user story's primary acceptance scenario — launch the Release build, drive it with `SendInput`, assert on the screen
+  - One verification task per user story acceptance scenario (labeled with that story's [USn]), plus a task to run all `ulide-perf e2e` groups, confirm all pass, and record the results in `e2e-report.md` (no story label)
   - For non-UI projects: substitute an equivalent end-to-end execution check
 
 ## Done When
 
 - [ ] tasks.md generated with all phases, task IDs, and file paths
-- [ ] A Final Verification Phase is present with Playwright E2E screen-test tasks (for UI features) covering each user story's primary acceptance scenario, or an equivalent end-to-end check for non-UI projects
+- [ ] A Final Verification Phase is present with `ulide-perf e2e` tasks (for UI features) covering each user story's primary acceptance scenario, or an equivalent end-to-end check for non-UI projects
 - [ ] Backlog updated: the unit's **Tasks** column marked done in `specs/backlog.md` (if the backlog exists and has a row for this feature)
 - [ ] Extension hooks dispatched or skipped according to the rules in Mandatory Post-Execution Hooks above
 - [ ] Completion reported to user with task count, story breakdown, and MVP scope

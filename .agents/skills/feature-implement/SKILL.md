@@ -223,7 +223,7 @@ self-contained and include:
    - **Foundational next (Phase 2)**: Blocking prerequisites (schema/migrations, auth framework, routing, base models, error handling) — MUST be complete before any user story work begins
    - **User story phases (Phase 3+)**: Implement each story as an independently testable increment, in priority order (P1 → P2 → P3). Within a story: tests (if requested) → models → services → endpoints/UI → integration
    - **Polish**: Cross-cutting concerns — cleanup, performance, docs, additional unit tests (if requested)
-   - **Final Verification (ALWAYS the last phase)**: Execute the E2E verification tasks from tasks.md. For UI features this means running the Playwright screen tests (`e2e/*.spec.ts`) that cover each user story's primary acceptance scenario against the running app, then running the full suite and confirming all pass. For non-UI projects, run the equivalent end-to-end execution check. Do NOT report completion while any verification task fails
+   - **Final Verification (ALWAYS the last phase)**: Execute the E2E verification tasks from tasks.md. For UI features this means running the `ulide-perf e2e` checks (Release build + `SendInput` + screen capture; never Playwright) that cover each user story's primary acceptance scenario, then running all groups, confirming all pass, and recording the results in `FEATURE_DIR/e2e-report.md`. For non-UI projects, run the equivalent end-to-end execution check. Do NOT report completion while any verification task fails
 
 8. Progress tracking and error handling:
    - Report progress after each completed task
@@ -252,7 +252,7 @@ self-contained and include:
        (rejected deviation).
      - If the deviation log is empty, state so explicitly in the completion report.
    - Validate that tests pass and coverage meets requirements
-   - Confirm the Final Verification phase passed: all Playwright E2E screen tests (or the non-UI equivalent end-to-end check) ran against the real app and succeeded
+   - Confirm the Final Verification phase passed: all `ulide-perf e2e` checks (or the non-UI equivalent end-to-end check) ran against the real app and succeeded
    - Confirm the implementation follows the technical plan
    - Opus performs the final cross-task consistency check before reporting completion
    - If `specs/backlog.md` exists and this feature has a row there, mark the unit's **Implement** column done (only after all tasks are completed and marked `[X]`)
@@ -304,7 +304,7 @@ reconciliation gate.
 
 - [ ] All tasks in tasks.md completed and marked `[X]`, phase by phase (Setup → Foundational → User Stories in priority order → Polish → Final Verification)
 - [ ] Each task was implemented by a Sonnet subagent and reviewed/accepted by Opus (or fixed directly after repeated subagent failure)
-- [ ] Final Verification phase executed and passing: Playwright E2E screen tests for each user story's primary acceptance scenario (or the non-UI equivalent end-to-end check)
+- [ ] Final Verification phase executed and passing and recorded in `e2e-report.md`: `ulide-perf e2e` checks for each user story's primary acceptance scenario (or the non-UI equivalent end-to-end check)
 - [ ] Implementation validated against specification, plan, and test coverage
 - [ ] Deviation reconciliation passed: every accepted deviation is reflected in `spec.md` (and plan.md / data-model.md / contracts/ where affected), and `docs/` design files updated when project-level design was impacted — or the deviation log is empty and reported as such
 - [ ] Backlog updated: the unit's **Implement** column marked done in `specs/backlog.md` (if the backlog exists and has a row for this feature)

@@ -248,7 +248,7 @@ impl GotoLine {
         self.input.char_rect(byte, self.input_rect())
     }
 
-    /// 描く（`QuickOpen` と同じ影・枠・背景）。案内の段はエラーのとき赤系でなく `focus_border` の色にする。
+    /// 描く（`QuickOpen` と同じ影・枠・背景）。案内の段はエラーのとき `theme.error` の色にする（通常は `line_number`）。
     pub fn paint(&mut self, r: &mut dyn Renderer, shaper: &dyn TextShaper, theme: &Theme) {
         let rect = self.rect;
         let lh = shaper.font_metrics(FontRole::Ui).line_h;
@@ -272,7 +272,7 @@ impl GotoLine {
             1.0,
         );
         let (text, color) = if self.error {
-            (goto_error(self.total), theme.focus_border)
+            (goto_error(self.total), theme.error)
         } else {
             (goto_hint(self.cur, self.total), theme.line_number)
         };
@@ -288,7 +288,7 @@ impl GotoLine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ulide_platform::fake::FakeClipboard;
+    use ulide_platform::fake::{DrawOp, FakeClipboard, FakeShaper, RecordingRenderer};
 
     fn key(vk: u16, ctrl: bool) -> KeyEvent {
         KeyEvent {
@@ -306,6 +306,34 @@ mod tests {
         g.layout(SizeDip { w: 800.0, h: 600.0 }, 50.0);
         g.on_char(s);
         g
+    }
+
+    /// 案内の段（`draw_transient_text`）の文字列と色。
+    fn hint_of(g: &mut GotoLine, theme: &Theme) -> (String, ulide_platform::ui::Color) {
+        let mut r = RecordingRenderer::new();
+        g.paint(&mut r, &FakeShaper, theme);
+        r.ops
+            .iter()
+            .find_map(|o| match o {
+                DrawOp::DrawText { s, c, .. } if r.transient.contains(s) => Some((s.clone(), *c)),
+                _ => None,
+            })
+            .expect("案内の段が描かれる")
+    }
+
+    #[test]
+    fn hint_uses_error_colour_only_for_invalid_input() {
+        let clip = FakeClipboard::default();
+        for theme in [&crate::LIGHT, &crate::DARK] {
+            let mut g = typed("x");
+            let (_, c) = hint_of(&mut g, theme);
+            assert_eq!(c, theme.line_number);
+            g.on_key(&key(vk::RETURN, false), &clip);
+            assert!(g.has_error());
+            let (t, c) = hint_of(&mut g, theme);
+            assert_eq!(c, theme.error);
+            assert_eq!(t, goto_error(340));
+        }
     }
 
     #[test]

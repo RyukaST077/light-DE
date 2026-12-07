@@ -2437,6 +2437,23 @@ mod tests {
     }
 
     #[test]
+    fn warning_notice_is_drawn_as_text_in_the_warning_colour() {
+        // FR-006：警告は色だけでなく文言でも分かる
+        use ulide_platform::fake::DrawOp;
+        let mut s = shell();
+        s.set_notice(Some(Notice {
+            id: messages::NOTICE_W201,
+            text: messages::W201_TEXT.to_string(),
+            warning: true,
+        }));
+        let ops = paint_ops_full(&mut s);
+        assert!(ops.iter().any(|o| matches!(
+            o,
+            DrawOp::DrawText { s, c, .. } if s == messages::W201_TEXT && *c == LIGHT.warning
+        )));
+    }
+
+    #[test]
     fn i006_shows_for_five_seconds_then_clears_and_kills_the_timer() {
         let mut s = shell();
         let win = fake_win();

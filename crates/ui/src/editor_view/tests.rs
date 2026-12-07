@@ -611,7 +611,7 @@ fn scrollbars_are_drawn_with_theme_colors_and_min_thumb() {
     assert!(
         thumbs
             .iter()
-            .any(|t| t.x == 690.0 && t.w == 10.0 && t.h == 24.0)
+            .any(|t| t.x == 692.0 && t.w == 8.0 && t.h == 24.0)
     );
 }
 
@@ -2243,7 +2243,7 @@ fn v06_scrollbar_markers_are_proportional_to_the_line() {
     // 目印は溝の描画（つまみ）より後
     let thumb = index_of(
         &r,
-        |o| matches!(o, DrawOp::FillRect { c, r } if *c == LIGHT.line_number && r.x == 690.0),
+        |o| matches!(o, DrawOp::FillRect { c, r } if *c == LIGHT.line_number && r.x == 692.0),
     );
     let mk = index_of(
         &r,
@@ -2252,6 +2252,25 @@ fn v06_scrollbar_markers_are_proportional_to_the_line() {
     assert!(thumb < mk);
     // 検索なしなら目印は無い
     assert!(markers(&paint_all(&mut v, &ed, true)).is_empty());
+}
+
+#[test]
+fn v06b_painted_thumb_leaves_the_marker_band_free_but_vthumb_is_full_width() {
+    let (mut v, ed, _w) = setup(&lines(1000));
+    let at = ed.buffer.line_start(10);
+    let r = paint_find(&mut v, &ed, &[mr(at, at + 1)], None);
+    let full = v.vthumb(1000);
+    assert_eq!((full.x, full.w), (690.0, 10.0), "当たり判定は全幅");
+    let thumb = fills(&r, LIGHT.line_number)
+        .into_iter()
+        .find(|t| t.x >= 690.0 && t.h == full.h)
+        .unwrap();
+    assert_eq!((thumb.x, thumb.w), (692.0, 8.0));
+    let mk = markers(&r);
+    assert!(!mk.is_empty());
+    for m in mk {
+        assert!(m.x + m.w <= thumb.x, "目印とつまみは横に重ならない");
+    }
 }
 
 #[test]

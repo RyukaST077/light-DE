@@ -2059,7 +2059,10 @@ impl EditorView {
         let ht = self.hthumb();
         if g.vbar.intersects(&dirty) {
             r.fill_rect(g.vbar, theme.chrome_bg);
-            r.fill_rect(vt, theme.line_number);
+            // 描くつまみは左の `MARKER_BAND` を空け、検索の目印が常に溝の色の上に載るようにする。
+            // 当たり判定・ドラッグ・`shown_vthumb` は全幅の `vt` のまま。
+            let inset = MARKER_BAND.min(vt.w);
+            fill(r, vt.x + inset, vt.y, vt.w - inset, vt.h, theme.line_number);
             self.shown_vthumb = vt;
             if let Some(f) = find {
                 find_markers(r, g.vbar, &ed.buffer, f.ranges, lines, theme.focus_border);
@@ -2086,6 +2089,9 @@ pub fn notify_highlighter(hl: &mut Highlighter, revision: u64, out: &EditOutcome
     }
 }
 
+/// 検索の目印を描く溝の左端の帯の幅・高さ（DIP）。縦つまみの描画はこの幅だけ左を空ける。
+const MARKER_BAND: f32 = 2.0;
+
 /// 縦スクロールバーの溝の左端に、一致のある 2 DIP の帯ごとに 2×2 DIP の目印を描く（V06・V07）。
 /// 帯は溝の高さに比例して行に割り当てる（`l0..l1` 行＝バイト `line_start(l0)..line_start(l1)`）。
 /// 帯の数は溝の高さ ÷ 2 以下なので、一致が何件あっても描画は有界。
@@ -2097,7 +2103,7 @@ fn find_markers(
     lines: usize,
     c: Color,
 ) {
-    const BAND: f32 = 2.0;
+    const BAND: f32 = MARKER_BAND;
     let n = (groove.h / BAND).ceil() as usize;
     let start_of = |l: usize| {
         if l >= lines {

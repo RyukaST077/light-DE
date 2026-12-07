@@ -22,6 +22,8 @@ pub struct CommandContext {
     pub terminal_running: bool,
     /// ターミナルのシェルが終了済み（Exited）。［貼り付け］を無効にする（TF29）。
     pub terminal_exited: bool,
+    /// 開いているターミナルの数（`TerminalNext`／`TerminalPrev` は 2 個以上で有効：019）。
+    pub terminal_count: usize,
     /// 開いているタブの数（`TabNext`／`TabPrev` はタブ 2 個以上で有効：単位 #4）。
     pub tab_count: usize,
     /// ツリーの操作中（名前入力・確認・実行中）。作成・名前変更・削除を無効にする（単位 #9：A-001、R-11）。
@@ -46,6 +48,7 @@ impl CommandContext {
             tree_selection: TreeSel::None,
             terminal_running: false,
             terminal_exited: false,
+            terminal_count: 0,
             tab_count: 1,
             tree_busy: false,
             tree_selection_is_file: false,
@@ -113,15 +116,21 @@ pub enum Command {
     TreeOpen,
     /// ツリーの選択中の項目のフルパスをコピー（単位 #9、R-10）。
     TreeCopyPath,
-    TerminalOpen,
+    /// ターミナルを新しく開く（旧 `TerminalOpen`：019）。
+    TerminalNew,
     TerminalClose,
+    /// ターミナル ID を指定する版（タブのクリック・×・中クリック用：019）。
+    TerminalActivate(u32),
+    TerminalCloseId(u32),
+    TerminalNext,
+    TerminalPrev,
     TerminalCopy,
     TerminalPaste,
 }
 
 impl Command {
     /// 全列挙子（`ViewResizePanel`・`Tab*Id` は引数 0 の代表）。表駆動テスト・メニュー定義用。
-    pub const ALL: [Command; 45] = [
+    pub const ALL: [Command; 49] = [
         Command::FileNew,
         Command::FileOpen,
         Command::FileOpenFolder,
@@ -163,8 +172,12 @@ impl Command {
         Command::TreeDelete,
         Command::TreeOpen,
         Command::TreeCopyPath,
-        Command::TerminalOpen,
+        Command::TerminalNew,
         Command::TerminalClose,
+        Command::TerminalActivate(0),
+        Command::TerminalCloseId(0),
+        Command::TerminalNext,
+        Command::TerminalPrev,
         Command::TerminalCopy,
         Command::TerminalPaste,
     ];
@@ -213,8 +226,12 @@ impl Command {
             Command::TreeDelete => "tree.delete",
             Command::TreeOpen => "tree.open",
             Command::TreeCopyPath => "tree.copy_path",
-            Command::TerminalOpen => "terminal.open",
+            Command::TerminalNew => "terminal.new",
             Command::TerminalClose => "terminal.close",
+            Command::TerminalActivate(_) => "terminal.activate",
+            Command::TerminalCloseId(_) => "terminal.close_id",
+            Command::TerminalNext => "terminal.next",
+            Command::TerminalPrev => "terminal.prev",
             Command::TerminalCopy => "terminal.copy",
             Command::TerminalPaste => "terminal.paste",
         }
@@ -226,7 +243,7 @@ impl Command {
     /// 単位 #5 で `EditCut`／`EditCopy`／`EditPaste`／`TabCopyPath`、
     /// 単位 #7 で `EditFind`／`EditReplace`、
     /// 単位 #9 で `TreeNewFile`／`TreeNewFolder`／`TreeRename`／`TreeDelete`／`TreeOpen`／`TreeCopyPath`、
-    /// 単位 #12 で `TerminalOpen`／`TerminalClose`／`TerminalCopy`／`TerminalPaste` が加わった。ない場合のメニュー項目はグレー、実行は何もしない。
+    /// 単位 #12 で `TerminalNew`／`TerminalClose`／`TerminalCopy`／`TerminalPaste` が、019 で `TerminalActivate`／`TerminalCloseId`／`TerminalNext`／`TerminalPrev` が加わった。ない場合のメニュー項目はグレー、実行は何もしない。
     pub const fn is_available(&self) -> bool {
         matches!(
             self,
@@ -265,8 +282,12 @@ impl Command {
                 | Command::ConflictKeep
                 | Command::ConflictReload
                 | Command::TabCopyPath(_)
-                | Command::TerminalOpen
+                | Command::TerminalNew
                 | Command::TerminalClose
+                | Command::TerminalActivate(_)
+                | Command::TerminalCloseId(_)
+                | Command::TerminalNext
+                | Command::TerminalPrev
                 | Command::TerminalCopy
                 | Command::TerminalPaste
         ) || (TREE_OPS_WIRED
@@ -319,7 +340,11 @@ impl Command {
             Command::TreeOpen => cx.tree_selection == TreeSel::Item && cx.tree_selection_is_file,
             Command::TreeCopyPath => cx.tree_selection != TreeSel::None,
             // TF29：未起動は［ターミナルを開く］だけ。Exited は［閉じる］［コピー］まで（貼り付けても送れない）
-            Command::TerminalClose | Command::TerminalCopy => cx.terminal_running,
+            Command::TerminalNext | Command::TerminalPrev => cx.terminal_count >= 2,
+            // 前面が起動中でも、閉じる・ほかのタブへの操作はできる（数で決める：019）
+            Command::TerminalActivate(_) | Command::TerminalCloseId(_) => cx.terminal_count >= 1,
+            Command::TerminalClose => cx.terminal_running || cx.terminal_count >= 1,
+            Command::TerminalCopy => cx.terminal_running,
             Command::TerminalPaste => cx.terminal_running && !cx.terminal_exited,
             _ => true,
         }
@@ -385,7 +410,7 @@ mod tests {
                 Command::ViewFocusNext,
                 Command::ViewFocusPrev,
                 Command::ViewResizePanel(0),
-                Command::TerminalOpen,
+                Command::TerminalNew,
             ]
         );
         assert!(enabled.iter().all(Command::is_available));
@@ -561,7 +586,7 @@ mod tests {
 
     #[test]
     fn cm09_all_commands_have_unique_names() {
-        assert_eq!(Command::ALL.len(), 45);
+        assert_eq!(Command::ALL.len(), 49);
         let mut names: Vec<&str> = Command::ALL.iter().map(Command::name).collect();
         names.sort_unstable();
         names.dedup();
@@ -579,25 +604,61 @@ mod tests {
             Command::TerminalCopy,
             Command::TerminalPaste,
         ];
-        assert!(SESSION.iter().all(Command::is_available) && Command::TerminalOpen.is_available());
+        assert!(SESSION.iter().all(Command::is_available) && Command::TerminalNew.is_available());
         let none = CommandContext::for_this_unit();
-        assert!(Command::TerminalOpen.is_enabled(&none));
+        assert!(Command::TerminalNew.is_enabled(&none));
         assert!(SESSION.iter().all(|c| !c.is_enabled(&none)), "未起動");
         let running = CommandContext {
             terminal_running: true,
             ..none
         };
-        assert!(Command::TerminalOpen.is_enabled(&running));
+        assert!(Command::TerminalNew.is_enabled(&running));
         assert!(SESSION.iter().all(|c| c.is_enabled(&running)), "Running");
         let exited = CommandContext {
             terminal_running: true,
             terminal_exited: true,
             ..none
         };
-        assert!(Command::TerminalOpen.is_enabled(&exited));
+        assert!(Command::TerminalNew.is_enabled(&exited));
         assert!(Command::TerminalClose.is_enabled(&exited));
         assert!(Command::TerminalCopy.is_enabled(&exited));
         assert!(!Command::TerminalPaste.is_enabled(&exited), "Exited");
+    }
+
+    #[test]
+    fn terminal_tabs_commands_follow_the_terminal_count() {
+        // 019：新規は常に、閉じる・切り替えはターミナルがあるとき、次・前は 2 個以上
+        let none = CommandContext::for_this_unit();
+        let one = CommandContext {
+            terminal_running: true,
+            terminal_count: 1,
+            ..none
+        };
+        let two = CommandContext {
+            terminal_count: 2,
+            ..one
+        };
+        assert_eq!(Command::TerminalNew.name(), "terminal.new");
+        assert!(Command::TerminalNew.is_enabled(&none));
+        for c in [Command::TerminalActivate(1), Command::TerminalCloseId(1)] {
+            assert!(!c.is_enabled(&none) && c.is_enabled(&one), "{}", c.name());
+        }
+        // 前面が起動中（Running でも Exited でもない）
+        let starting = CommandContext {
+            terminal_running: false,
+            ..two
+        };
+        for c in [
+            Command::TerminalClose,
+            Command::TerminalActivate(1),
+            Command::TerminalCloseId(1),
+        ] {
+            assert!(c.is_enabled(&starting), "{}", c.name());
+        }
+        for c in [Command::TerminalNext, Command::TerminalPrev] {
+            assert!(c.is_available() && !c.is_enabled(&none), "{}", c.name());
+            assert!(!c.is_enabled(&one) && c.is_enabled(&two), "{}", c.name());
+        }
     }
 
     #[test]
@@ -615,6 +676,7 @@ mod tests {
             tree_selection: TreeSel::Item,
             terminal_running: true,
             terminal_exited: false,
+            terminal_count: 2,
             tab_count: 2,
             tree_busy: false,
             tree_selection_is_file: true,

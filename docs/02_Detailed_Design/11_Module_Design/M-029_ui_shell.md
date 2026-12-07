@@ -7,7 +7,7 @@
 
 ## 2. パッケージ/配置
 - **Package**: `ulide-ui`
-- **File**: `crates/ui/src/shell.rs`（メニューは `crates/ui/src/shell/menu.rs`、タブバーは `shell/tabbar.rs`、ステータスバーは `shell/statusbar.rs`）
+- **File**: `crates/ui/src/shell.rs`（メニューは `crates/ui/src/shell/menu.rs`、タブバーは `shell/tabbar.rs`、ターミナルの見出しのタブは `shell/termbar.rs`、ステータスバーは `shell/statusbar.rs`）
 
 ## 3. 依存関係
 - `ulide_platform::{Renderer, Window}`（M-020）：描画、無効化、タイマー、ポップアップメニュー、カーソル形状
@@ -38,7 +38,7 @@
 #### 処理フロー
 1. 上端からメニューバー 26、下端からステータスバー 24 を取る。
 2. ツリー表示中なら左から幅 `clamp(tree_width, 120, client.w × 0.6)`、続けて分割線 4。
-3. ターミナル表示中なら残りの下側に高さ `clamp(term_height, 80, client_h × 0.8)`（初回は 30%）、その上に分割線 4、見出し 22 はターミナル領域の先頭。
+3. ターミナル表示中なら残りの下側に高さ `clamp(term_height, 80, client_h × 0.8)`（初回は 30%）、その上に分割線 4、見出し 22 はターミナル領域の先頭（見出しの右端 24 DIP は追加ボタン、残りがタブの並び：§4.2）。
 4. 残りの上端にタブバー 30、競合時は競合バー 32、残りをエディタ。
 5. パネルの大きさはウィンドウのリサイズで比率ではなく DIP の絶対値を保ち、範囲外になったら範囲内に収める（07 共通 §3.4）。
 
@@ -65,6 +65,9 @@
 4. ステータスバー（§4.5）。
 
 - 実装の注記（単位 #4：specs/004-tab-management R-10）：タブバーは `shell/tabbar.rs`（純粋な配置・当たり判定・`ensure_visible`・`step`）。タブ幅は `clamp(表示名の幅 + 40, 80, 240)`、はみ出すときだけ左右の矢印（各 20 DIP）、閉じる位置は `●`／`×`。ツールチップは OS のホバー（タイマー無し）でタブの 4 DIP 下に、クライアント領域内へ自前で描く。`popup_owner { MenuBar, Tab(id) }` でタブの右クリックメニュー（閉じる／保存／名前を付けて保存／─／パスのコピー）を振り分ける。パスのコピーは単位 #5 まで無効。
+
+- 単位 #19 の注記（specs/019-terminal-tabs、R-08、data-model §5、contracts/ui-app.md §2）：ターミナルの見出しのタブは `shell/termbar.rs` の `TermBar`（`Shell` が 1 つ持つ）が描く・当たり判定する。配置・当たり判定・`ensure_visible`・`step`・`close_rect` は `tabbar` の純関数を使う（`TabBar` を 2 つ持たない：未保存・読み取り専用・ツールチップなど、使わないものが付いてくるため）。右端 24 DIP は追加ボタン（＋）で固定し、残りにタブを並べる。合計が残りの幅を超えたときだけ両端に矢印を出し、前面のタブと追加ボタンは常に見える。タブの表示は「{番号}: {シェルのファイル名}」、終了済みは末尾に「[終了済み]」（文字の色を変える）、前面は背景の色で見分ける。見出しに渡す値は `TermTabItem { id, label, exited }` で、フォルダ・出力の内容は含めない。ツールチップ・右クリックメニュー・タイマーは持たない。並びが空のときは「ターミナル」の見出しだけを出す。
+- 単位 #19 のマウス：タブの本体の左クリックは `Command::TerminalActivate(id)`（フォーカスはターミナルへ）、× の左クリックと中クリックは `Command::TerminalCloseId(id)`、追加ボタンは `Command::TerminalNew`。× と中クリックは、押した対象と離した対象が同じときだけ閉じる（外で離せば何もしない）。後ろのタブの × の押下は、前面もフォーカスも変えない。後ろのタブの表示だけが変わるときは、見出しだけを無効化し、本文は描き直さない。
 
 ### 4.3 `Shell::on_input`
 #### 概要
@@ -114,6 +117,7 @@ pub struct Shell {
     focus: Area,                 // Tree | Editor | Terminal | MenuBar | Overlay
     menu_focus: Option<usize>,   // メニューバーの選択位置
     tab_scroll: f32,             // タブバーの横スクロール（DIP）
+    termbar: TermBar,            // ターミナルの見出しのタブ（単位 #19）
     status: StatusSlot,          // 左端の通知
     drag: Option<SplitterDrag>,
 }
@@ -134,3 +138,4 @@ enum StatusSlot { Empty, Warning(Message), Info { msg: Message, sticky: bool } }
 | バージョン | 日付 | 変更内容 | 承認者 |
 | -- | -- | -- | -- |
 | 1.1 | 2026-11-28 | 単位 #1（001-app-shell-skeleton）の実装に合わせて具体化を注記（InputResult、Alt 押下状態の解除） | — |
+| 1.2 | 2026-12-07 | 単位 #19（specs/019-terminal-tabs）：ターミナルの見出しのタブ（`shell/termbar.rs`、追加ボタン、× ・中クリック）を注記 | — |

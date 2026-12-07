@@ -56,6 +56,7 @@ const SOURCES: &[(&str, &str)] = sources![
     "ui/src/shell.rs",
     "ui/src/shell/menu.rs",
     "ui/src/shell/tabbar.rs",
+    "ui/src/shell/termbar.rs",
     "ui/src/terminal_view.rs",
     "ui/src/theme.rs",
     "ui/src/tree_view.rs",

@@ -104,7 +104,7 @@ fn ensure(cond: bool, msg: impl FnOnce() -> String) -> Result<(), String> {
 
 /// 試験が起動した子（記録した PID と名前）を、失敗しても残さない
 #[derive(Default)]
-struct Sweep(Vec<(u32, String)>);
+pub(crate) struct Sweep(pub(crate) Vec<(u32, String)>);
 
 impl Drop for Sweep {
     fn drop(&mut self) {

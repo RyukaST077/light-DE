@@ -132,7 +132,8 @@ pub enum State {
     Starting,
     Running,
     Exited(i64),
-    Closing { reopen: bool },
+    /// 閉じている途中（終了を待つ）。終わると `Closed` を返し、app が捨てる。
+    Closing,
 }
 
 /// `open` の指定。
@@ -153,10 +154,8 @@ pub enum SessionOut {
     SpawnFailed(PlatformError),
     /// シェルが終了した（見出しに「[終了済み]」）。I-301 は `set_exit_notice` の関数で最終行に追記済み。
     Exited(i64),
-    /// 閉じ終えた（Closing → NotStarted）。
+    /// 閉じ終えた（Closing → NotStarted）。app がこのセッションを捨てる（R-07）。
     Closed,
-    /// `forget_owner(TERMINAL)` の要求（FR-032）。`Closed` と一緒に出る。
-    ForgetLayouts,
     /// 強制終了した（WARN `terminal.force_kill`：A-018）。
     LogForceKill,
     /// ワーカーの異常（ERROR `worker_panic`）。`Panic` か `ReadError`。
@@ -177,7 +176,6 @@ pub struct Session {
     events: Option<Inbox>,
     shell_name: String,
     shell_pid: Option<u32>,
-    pending: Option<OpenRequest>,
     exit_notice: Option<ExitNotice>,
 }
 
@@ -200,7 +198,6 @@ impl Session {
             events: None,
             shell_name: String::new(),
             shell_pid: None,
-            pending: None,
             exit_notice: None,
         }
     }
@@ -237,21 +234,12 @@ impl Session {
     // ------------------------------------------------------------------
     // 操作
 
-    /// ターミナルを開く（［ターミナルを開く］・Ctrl+@）。
+    /// シェルを起動する。1 つのセッションは 1 回だけ起動し、`NotStarted` のときだけ動く
+    /// （開き直しは新しいセッションで行う：R-07）。
     pub fn open(&mut self, req: OpenRequest) -> Vec<SessionOut> {
         let mut out = Vec::new();
-        match self.state {
-            State::NotStarted => self.start(req, &mut out),
-            State::Exited(_) => {
-                // 終了済みからの開き直し：前の実行の行のレイアウトをキャッシュに残さない（TM7）
-                out.push(SessionOut::ForgetLayouts);
-                self.start(req, &mut out);
-            }
-            State::Closing { .. } => {
-                self.pending = Some(req);
-                self.state = State::Closing { reopen: true };
-            }
-            State::Starting | State::Running => {}
+        if self.state == State::NotStarted {
+            self.start(req, &mut out);
         }
         out
     }
@@ -281,7 +269,7 @@ impl Session {
         let mut out = Vec::new();
         match self.state {
             State::Starting | State::Running => {
-                self.state = State::Closing { reopen: false };
+                self.state = State::Closing;
                 if let Some(c) = &self.ctl {
                     c.close();
                 }
@@ -290,7 +278,7 @@ impl Session {
                 // 終了済み：ctl は join 済み。待つものが無いので直ちに閉じる。
                 self.finish_closing(&mut out);
             }
-            State::NotStarted | State::Closing { .. } => {}
+            State::NotStarted | State::Closing => {}
         }
         out
     }
@@ -325,6 +313,18 @@ impl Session {
         match &self.ctl {
             Some(c) => c.process_count().map(|n| n >= 2),
             None => Some(false),
+        }
+    }
+
+    /// 実行中の子プロセスの数（プロセス数 − 1。C-002 の「ほか n 件」の総数）。Running 以外は `Some(0)`。
+    /// 数が取れなければ `None`（`is_running` が「実行中」とみなす判定は変えない）。
+    pub fn running_count(&self) -> Option<usize> {
+        if self.state != State::Running {
+            return Some(0);
+        }
+        match &self.ctl {
+            Some(c) => c.process_count().map(|n| n.saturating_sub(1)),
+            None => Some(0),
         }
     }
 
@@ -416,15 +416,8 @@ impl Session {
     // 内部
 
     fn start(&mut self, req: OpenRequest, out: &mut Vec<SessionOut>) {
-        // 古い内容・パーサ・モードを捨てる（行番号は続きから：GR19）。
-        {
-            let mut m = self.shared.lock();
-            let mut fresh = Model::new(req.cols, req.rows);
-            std::mem::swap(fresh.grid_mut(), m.grid_mut());
-            *m = fresh;
-            m.grid_mut().clear();
-            m.grid_mut().resize(req.cols, req.rows);
-        }
+        // 作ったときの大きさと違えば合わせる（内容は空のまま）。
+        self.shared.lock().grid_mut().resize(req.cols, req.rows);
         self.shared.dirty.store(true, Ordering::Release);
         self.shell_name.clear();
         self.shell_pid = None;
@@ -477,7 +470,7 @@ impl Session {
                 self.state = State::NotStarted;
                 out.push(SessionOut::SpawnFailed(e));
             }
-            (State::Closing { .. }, Err(_)) => {
+            (State::Closing, Err(_)) => {
                 // 閉じている最中の失敗：`ended` は来ないので、ここで閉じ終える。
                 self.join();
                 self.finish_closing(out);
@@ -504,7 +497,7 @@ impl Session {
                 self.shared.dirty.store(true, Ordering::Release);
                 out.push(SessionOut::Exited(code));
             }
-            State::Closing { .. } => {
+            State::Closing => {
                 self.join();
                 if e.reason == EndReason::ForceKilled {
                     out.push(SessionOut::LogForceKill);
@@ -518,9 +511,8 @@ impl Session {
         }
     }
 
-    /// Closing（または Exited からの閉じる）の完了：モデルを空にして NotStarted、`reopen` なら続けて起動。
+    /// Closing（または Exited からの閉じる）の完了：モデルを空にして NotStarted（app が捨てる）。
     fn finish_closing(&mut self, out: &mut Vec<SessionOut>) {
-        let reopen = matches!(self.state, State::Closing { reopen: true });
         self.ctl = None;
         self.events = None;
         {
@@ -532,13 +524,5 @@ impl Session {
         self.shell_pid = None;
         self.state = State::NotStarted;
         out.push(SessionOut::Closed);
-        out.push(SessionOut::ForgetLayouts);
-        if reopen {
-            if let Some(req) = self.pending.take() {
-                self.start(req, out);
-            }
-        } else {
-            self.pending = None;
-        }
     }
 }

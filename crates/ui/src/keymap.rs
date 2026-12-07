@@ -195,7 +195,7 @@ const fn b(v: u16, ctrl: bool, shift: bool, alt: bool, cmd: Command, scope: Scop
 }
 
 /// キー対応表（M-034 §4.2、contracts/keymap.md §1）。同じコマンドに複数あるときは先頭を表示に使う。
-pub static BINDINGS: [KeyBinding; 39] = [
+pub static BINDINGS: [KeyBinding; 42] = [
     // 全体
     b(0x4E, true, false, false, Command::FileNew, Scope::Global),
     b(0x4F, true, false, false, Command::FileOpen, Scope::Global),
@@ -230,13 +230,22 @@ pub static BINDINGS: [KeyBinding; 39] = [
         Scope::Global,
     ),
     // Ctrl+@ の代替（101 配列＋日本語 IME では Ctrl+@ が IME に奪われて届かない：M-034 §4.2、PO 判断 2026-11-28）。
-    // 表示は先頭の Ctrl+@ を使う。
+    // VS Code と同じ Ctrl+J。表示は先頭の Ctrl+@ を使う。ターミナルでも IDE が処理する（019 R-09）。
+    b(
+        0x4A,
+        true,
+        false,
+        false,
+        Command::ViewToggleTerminal,
+        Scope::Global,
+    ),
+    // 新しいターミナル（019 R-09：旧 Ctrl+Shift+@ の開閉は Ctrl+J に移した）。
     b(
         vk::OEM_3,
         true,
         true,
         false,
-        Command::ViewToggleTerminal,
+        Command::TerminalNew,
         Scope::Global,
     ),
     // VS Code 互換：閉じたタブを開き直す・タブの前後・設定（017）。
@@ -361,6 +370,24 @@ pub static BINDINGS: [KeyBinding; 39] = [
         Command::TerminalPaste,
         Scope::Terminal,
     ),
+    // 前後のターミナル（019 R-09）。ターミナル以外の Ctrl+PageUp／PageDown はエディタのタブ（全体）のまま。
+    // 1 つだけのときは無効なコマンドなので何も起きず、シェルにも渡らない。
+    b(
+        vk::PRIOR,
+        true,
+        false,
+        false,
+        Command::TerminalPrev,
+        Scope::Terminal,
+    ),
+    b(
+        vk::NEXT,
+        true,
+        false,
+        false,
+        Command::TerminalNext,
+        Scope::Terminal,
+    ),
     // ツリー・ターミナル（Ctrl+Shift+←→ はエディタでは単語選択なので束縛しない）
     b(
         vk::LEFT,
@@ -405,6 +432,7 @@ const fn terminal_keeps(cmd: Command) -> bool {
     matches!(
         cmd,
         Command::ViewToggleTerminal
+            | Command::TerminalNew
             | Command::TabNext
             | Command::TabPrev
             | Command::ViewFocusNext
@@ -628,12 +656,11 @@ static VIEW_ITEMS: [MenuItem; 8] = [
 ];
 
 static TERMINAL_ITEMS: [MenuItem; 5] = [
-    // 専用の束縛は無く、表示は ViewToggleTerminal と同じ Ctrl+@。
     it(
-        "ターミナルを開く(O)",
-        'O',
-        Some("Ctrl+@"),
-        Command::TerminalOpen,
+        "新しいターミナル(N)",
+        'N',
+        Some("Ctrl+Shift+@"),
+        Command::TerminalNew,
     ),
     it("ターミナルを閉じる(C)", 'C', None, Command::TerminalClose),
     SEP,

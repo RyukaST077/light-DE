@@ -1479,6 +1479,8 @@ thread_local! {
     static FONT_CONFIG: RefCell<FontConfig> = RefCell::new(FontConfig::default());
     /// `FakeShaper` は値のない型（`Copy`）なので、記録はスレッドごとに持つ（試験は 1 スレッドで動く）。
     static GRID_CALLS: RefCell<Vec<GridCall>> = const { RefCell::new(Vec::new()) };
+    /// `forget_owner` に渡された持ち主（古い順）。
+    static FORGOTTEN: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
 }
 
 /// テスト用の偽の `Display`（ライト設定とフォント一覧）。
@@ -1539,6 +1541,10 @@ impl FakeShaper {
     /// `grid_calls` の記録を空にする。
     pub fn clear_grid_calls() {
         GRID_CALLS.with(|c| c.borrow_mut().clear());
+    }
+    /// このスレッドで `forget_owner` に渡された持ち主（古い順）。
+    pub fn forgotten_owners() -> Vec<u32> {
+        FORGOTTEN.with(|c| c.borrow().clone())
     }
 
     /// 前の文字に付く（書記素を切らない）文字か。
@@ -1632,6 +1638,9 @@ impl TextShaper for FakeShaper {
             h: 20.0 * Self::scale(font),
         }
     }
+    fn forget_owner(&self, owner: u32) {
+        FORGOTTEN.with(|c| c.borrow_mut().push(owner));
+    }
 }
 
 // ---- 単位 #12：疑似コンソールの偽実装（contracts/platform-pty.md §1.1） ----
@@ -1639,9 +1648,6 @@ impl TextShaper for FakeShaper {
 #[derive(Default)]
 struct PtyState {
     sink: Option<Box<dyn PtySink>>,
-    starts: usize,
-    last_spec: Option<PtySpec>,
-    fail_start: Option<PlatformError>,
     /// `spawn_err` を流した（以後 end・output を捨てる：P2）。
     spawn_failed: bool,
     /// `end` を流した（以後 output・write を捨てる：P3・P4）。
@@ -1656,6 +1662,32 @@ struct PtyState {
 }
 
 type PtyShared = Arc<Mutex<PtyState>>;
+
+/// `start` の全体の記録と、起動に成功した順のセッションごとの状態（019：複数のセッション）。
+#[derive(Default)]
+struct PtyRoot {
+    sessions: Vec<PtyShared>,
+    /// 起動に成功した数（次の `sessions` の添字）。
+    spawned: usize,
+    starts: usize,
+    last_spec: Option<PtySpec>,
+    fail_start: Option<PlatformError>,
+}
+
+type PtyRootShared = Arc<Mutex<PtyRoot>>;
+
+fn root_lock(r: &PtyRootShared) -> MutexGuard<'_, PtyRoot> {
+    r.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `i` 番目のセッションの状態（まだ起動していなくても先に作る）。
+fn session_at(root: &PtyRootShared, i: usize) -> PtyShared {
+    let mut r = root_lock(root);
+    while r.sessions.len() <= i {
+        r.sessions.push(PtyShared::default());
+    }
+    r.sessions[i].clone()
+}
 
 fn pty_lock(s: &PtyShared) -> MutexGuard<'_, PtyState> {
     s.lock().unwrap_or_else(|e| e.into_inner())
@@ -1675,23 +1707,24 @@ fn with_sink<R>(s: &PtyShared, f: impl FnOnce(&mut dyn PtySink) -> R) -> Option<
 /// `Pty` の偽実装。`start` は記録するだけで、通知は `FakePtyHandle` から同じスレッドで流す。
 #[derive(Clone)]
 pub struct FakePty {
-    state: PtyShared,
+    root: PtyRootShared,
 }
 
-/// `FakePty` の試験側の操作・記録の取り出し。
+/// `FakePty` の試験側の操作・記録の取り出し。`FakePty::new` の返す値は 1 つ目に起動したセッション
+/// （添字 0）を操作する。複数あるときは [`FakePtyHandle::session`] で n 番目を取る。
 #[derive(Clone)]
 pub struct FakePtyHandle {
+    root: PtyRootShared,
     state: PtyShared,
 }
 
 impl FakePty {
     pub fn new() -> (FakePty, FakePtyHandle) {
-        let state: PtyShared = Arc::default();
+        let root: PtyRootShared = Arc::default();
+        let state = session_at(&root, 0);
         (
-            FakePty {
-                state: state.clone(),
-            },
-            FakePtyHandle { state },
+            FakePty { root: root.clone() },
+            FakePtyHandle { root, state },
         )
     }
 }
@@ -1702,33 +1735,49 @@ impl Pty for FakePty {
         spec: PtySpec,
         sink: Box<dyn PtySink>,
     ) -> Result<Box<dyn PtyControl>, PlatformError> {
-        let mut st = pty_lock(&self.state);
-        st.starts += 1;
-        st.last_spec = Some(spec);
-        if let Some(e) = st.fail_start.clone() {
-            return Err(e);
-        }
+        let index = {
+            let mut r = root_lock(&self.root);
+            r.starts += 1;
+            r.last_spec = Some(spec);
+            if let Some(e) = r.fail_start.clone() {
+                return Err(e);
+            }
+            r.spawned += 1;
+            r.spawned - 1
+        };
+        let state = session_at(&self.root, index);
+        let mut st = pty_lock(&state);
         st.sink = Some(sink);
         st.spawn_failed = false;
         st.ended = false;
-        Ok(Box::new(FakePtyControl {
-            state: self.state.clone(),
-        }))
+        drop(st);
+        Ok(Box::new(FakePtyControl { state }))
     }
 }
 
 impl FakePtyHandle {
-    /// `start` の呼び出し回数（失敗させたものも数える）。
+    /// 起動に成功した順で `i` 番目のセッションを操作する handle（起動の前でも取れる）。
+    pub fn session(&self, i: usize) -> FakePtyHandle {
+        FakePtyHandle {
+            root: self.root.clone(),
+            state: session_at(&self.root, i),
+        }
+    }
+    /// 起動に成功したセッションの数。
+    pub fn spawned(&self) -> usize {
+        root_lock(&self.root).spawned
+    }
+    /// `start` の呼び出し回数（失敗させたものも数える。全セッションの合計）。
     pub fn starts(&self) -> usize {
-        pty_lock(&self.state).starts
+        root_lock(&self.root).starts
     }
     /// 最後の `start` に渡された `PtySpec`。
     pub fn last_spec(&self) -> Option<PtySpec> {
-        pty_lock(&self.state).last_spec.clone()
+        root_lock(&self.root).last_spec.clone()
     }
     /// `Some` なら `start` 自体が `Err` を返す。`None` で戻す。
     pub fn fail_start(&self, e: Option<PlatformError>) {
-        pty_lock(&self.state).fail_start = e;
+        root_lock(&self.root).fail_start = e;
     }
     /// `sink.spawned(Ok(..))` を呼ぶ。
     pub fn spawn_ok(&self, pid: u32, name: &str) {

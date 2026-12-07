@@ -195,7 +195,7 @@ pub fn layout(widths: &[f32], bar: RectDip, scroll: f32) -> TabBarLayout {
 }
 
 /// `a` と `b` の共通部分（面積があるときだけ）。
-fn clip(a: RectDip, b: RectDip) -> Option<RectDip> {
+pub(super) fn clip(a: RectDip, b: RectDip) -> Option<RectDip> {
     let x = a.x.max(b.x);
     let y = a.y.max(b.y);
     let r = a.right().min(b.right());
@@ -304,7 +304,7 @@ impl TabBarLayout {
 }
 
 /// 名前を `avail` DIP に収めた末尾「…」付きの文字列とその幅（二分探索）。
-fn fit_name(name: &str, avail: f32, m: &mut dyn FnMut(&str) -> f32) -> (String, f32) {
+pub(super) fn fit_name(name: &str, avail: f32, m: &mut dyn FnMut(&str) -> f32) -> (String, f32) {
     let chars: Vec<char> = name.chars().collect();
     let cand = |k: usize| -> String { chars[..k].iter().collect::<String>() + "…" };
     let (mut lo, mut hi) = (0usize, chars.len());

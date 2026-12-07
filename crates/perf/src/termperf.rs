@@ -10,8 +10,16 @@
 //! - TM4・TM5：起動 → 10 秒 → 60 秒の PWS の最大、ターミナルを開いて同じ。続く 60 秒のアイドル（CPU・描き直し・タイマー）。
 //! - TM6：色付きの 10,000 行（1 行ごと・1 文字ごと）の後の PWS の増加、閉じた 10 秒後の PWS。
 //! - TM7：開く → プロンプト → `TerminateProcess` → exited → エディタに 1 文字、を 100 回（対照：エディタに 1 文字だけを 100 回）。
-//! - TM8：閉じる（`ping` 中）・IDE の終了（`ignore-close` 中）・IDE の強制終了（`ping` 中）の 4 秒後の子孫。
+//! - TM8：3 つのターミナルで、閉じる（`ping` 中）・IDE の終了（`ignore-close` 中）・IDE の強制終了（`ping` 中）の 4 秒後の子孫
+//!   （019：閉じるときは対象の木だけが消え、ほかは残ること）。
 //! - TM10：文字入力の遅延 p95 を「ターミナルなし」「プロンプトで待機中」と前のビルドで交互に 2 回ずつ（`--warm` なしの A/B）。
+//! - TM11〜TM15（019 複数ターミナルのタブ：specs/019-terminal-tabs/contracts/perf-cli.md §2）：
+//!   TM11 ＝ 1 つ目を基準に 2・3・5・10 個の待機中の IDE の PWS（1 つあたり ≤ 1 MB、10 個で合計 ≤ 10 MB）。
+//!   TM12 ＝ 2 つの間を Ctrl+PageDown で 100 回切り替えた入力から表示まで（p95 ≤ 16.7 ms。`--warm` で CPU を温める）。
+//!   TM13 ＝ 後ろで大量出力している間の、エディタと前面のターミナルの入力（p95 ≤ 100 ms・応答なし 0。届かなかった標本があれば無効）。
+//!   TM14 ＝ 10 個で 60 秒待機（CPU ≤ 0.1%、描き直し・タイマーの発火 0）。
+//!   TM15 ＝ 2 つ目に色付き 1 万行 → 閉じる（増加 ≤ 3 MB、閉じた後に残る分 ≤ 0.5 MB）。
+//!   どれも、標本が実際に届いたこと（個数・内容・出力が流れていること）を確かめ、足りなければ「無効」として失敗にする。
 //!
 //! ターミナルの入出力の文字列は出さない（SC-015）。測定中はマウス・キーボードに触らないこと。
 
@@ -33,9 +41,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::capture::LIGHT;
 use crate::e2e_ctx::{Ed, WAIT_MS, h};
-use crate::e2e_term::{self, THEME_ENV, Term, count_named, kill_pid, wait_gone};
+use crate::e2e_term::{
+    self, THEME_ENV, Term, count_named, kill_pid, prompt, still_alive, wait_gone,
+};
+use crate::e2e_termtabs::{
+    activate, add_terminal, open_terminals, run_in_each, tree_of, wait_tree_has,
+};
 use crate::input::{self, Button, Mods};
-use crate::latency::parse_input_log;
+use crate::latency::{parse_input_log, select_samples};
 use crate::paintprof::{Warm, Warmer};
 use crate::probe::TermInfo;
 use crate::proc;
@@ -175,6 +188,13 @@ impl HangWatch {
             let _ = t.join();
         }
         self.hangs.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for HangWatch {
+    /// 途中で失敗して `finish` に来なかったときも、見張りのスレッドを止める
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
     }
 }
 
@@ -453,22 +473,28 @@ fn tm45(exe: &Path, tc: &Path, home: &str) -> Result<Mem, String> {
 // ---------------------------------------------------------------------------------------------
 // TM6
 
+/// 閉じる・足すのに使う［ターミナル］メニューを先に 1 回開いて閉じておく：メニューの初回の表示は
+/// ターミナルと関係なく約 0.3 MB を残す（開く前の値に含めて、ターミナルの分だけを比べる。e2e-report §4）
+fn prime_terminal_menu(tm: &Term) -> Result<(), String> {
+    tm.ed.fg()?;
+    input::chord(Mods::ALT, VK_T);
+    if !tm.ed.wait_popup(true, 2000) {
+        return Err("the Terminal menu did not open".into());
+    }
+    input::tap(VK_ESCAPE);
+    input::tap(VK_ESCAPE);
+    if !tm.ed.wait_popup(false, 2000) {
+        return Err("the Terminal menu did not close".into());
+    }
+    Ok(())
+}
+
 /// （色付き 1 行ごとの増加、閉じた後の差）MB。`per_char` なら 1 文字ごとの色
 fn tm6(exe: &Path, tc: &Path, home: &str, per_char: bool) -> Result<(f64, f64), String> {
     let tm = launch(exe, tc, home, None)?;
     let r = (|| {
-        // 閉じるのに使う［ターミナル］メニューを先に 1 回開いて閉じておく：メニューの初回の表示は
-        // ターミナルと関係なく約 0.3 MB を残す（開く前の値に含めて、ターミナルの分だけを比べる。e2e-report §4）
-        tm.ed.fg()?;
-        input::chord(Mods::ALT, VK_T);
-        if !tm.ed.wait_popup(true, 2000) {
-            return Err("the Terminal menu did not open".into());
-        }
-        input::tap(VK_ESCAPE);
-        input::tap(VK_ESCAPE);
-        if !tm.ed.wait_popup(false, 2000) {
-            return Err("the Terminal menu did not close".into());
-        }
+        // 閉じるのに使う［ターミナル］メニューを先に 1 回開いて閉じておく（理由は `prime_terminal_menu`）
+        prime_terminal_menu(&tm)?;
         sleep(Duration::from_secs(5));
         let closed0 = pws_mb(&tm);
         open_term(&tm)?;
@@ -538,7 +564,8 @@ fn pws_growth_over_100(
     Ok((last - first.unwrap_or(last), crashes))
 }
 
-/// 開く（終了済みなら開き直す）→ プロンプト → `TerminateProcess` → exited → エディタに 1 文字、を 100 回。
+/// 開く → プロンプト → `TerminateProcess` → exited → エディタに 1 文字 → 閉じる、を 100 回。
+/// 019：終了済みからの開き直しは無いので、1 周ごとに終了済みのタブを閉じて並びを空に戻す（タブがたまって PWS が増えないように）。
 /// 対照として、同じ IDE の起動で「エディタに 1 文字」だけを先に 100 回測る（行末に 1 文字ずつ足す入力は、
 /// ターミナルと関係なくエディタの側で PWS が増える：単位 #12 より前のビルドでも同じ。e2e-report §4）。
 /// 判定はターミナルの分（全体 − 対照）≤ 1 MB（SC-010）。
@@ -549,19 +576,21 @@ fn tm7(exe: &Path, tc: &Path, home: &str) -> Result<Kill100, String> {
             pws_growth_over_100(&tm, "editor only", |tm| tm.editor_types().map(|_| ()))?;
         let mut missed = 0u32;
         let (growth, crashes) = pws_growth_over_100(&tm, "kill", |tm| {
-            let f = tm.ed.full()?;
-            let visible = f.terminal.as_ref().is_some_and(|t| t.panel_visible);
-            if visible {
-                tm.menu(VK_O)?;
-            } else {
-                tm.toggle()?;
-            }
+            // 並びが空なので、パネルの開閉（メニュー経由）で 1 つ起動する
+            tm.toggle()?;
             let t = tm.wait_prompt(&tm.home, 10_000)?;
             kill_pid(t.shell_pid)?;
             tm.wait_t("exited", 5_000, |t| t.state == "exited")?;
             if tm.editor_types().is_err() {
                 missed += 1;
             }
+            // 終了済みのタブを閉じる（確認なし。最後の 1 つなのでパネルも隠れる）
+            tm.menu(VK_C)?;
+            tm.ed.wait("the exited tab is closed", 5_000, |f| {
+                f.terminal
+                    .as_ref()
+                    .is_none_or(|t| t.tabs.is_empty() && !t.panel_visible)
+            })?;
             Ok(())
         })?;
         Ok(Kill100 {
@@ -578,31 +607,86 @@ fn tm7(exe: &Path, tc: &Path, home: &str) -> Result<Kill100, String> {
 // ---------------------------------------------------------------------------------------------
 // TM8
 
+/// 3 つのターミナルを開き、それぞれで `cmd` を実行する（`ready` は各タブで実行の後に待つ条件）。最後の probe を返す
+fn three_with(
+    tm: &Term,
+    cmd: &str,
+    ready: impl Fn(&Term, &TermInfo) -> Result<(), String>,
+) -> Result<TermInfo, String> {
+    let t = open_terminals(tm, 3)?;
+    run_in_each(tm, &t, cmd, ready)?;
+    tm.t()
+}
+
+fn ping_started(_: &Term, cur: &TermInfo) -> Result<(), String> {
+    wait_tree_has(cur.shell_pid, "PING.EXE", WAIT_MS).map(|_| ())
+}
+
+fn tab_pid(t: &TermInfo, number: u64) -> Result<u32, String> {
+    t.tabs
+        .iter()
+        .find(|x| x.number == number)
+        .map(|x| x.shell_pid)
+        .filter(|&p| p != 0)
+        .ok_or_else(|| format!("tab {number} has no shell ({})", e2e_term::tabs_brief(t)))
+}
+
+/// TM8（019 の拡張）：3 つのターミナルで、(a) 真ん中を個別に閉じる、(b) IDE を終了する、(c) IDE を強制終了する。
+/// それぞれの 4 秒後に残るべきでないプロセスの数（SC-007）。(a) は対象の木だけが消え、ほかは残ることも確かめる
 fn tm8(exe: &Path, tc: &Path, home: &str) -> Result<(usize, String), String> {
     let mut orphans = 0;
     let mut d = String::new();
-    // (a) ping 中に閉じる → C-009 → 閉じる(C)
+    // (a) 3 つで ping 中、真ん中を閉じる → C-009 → 閉じる(C)。そのあと IDE を閉じて、残りも 4 秒後に 0
     {
         let tm = launch(exe, tc, home, None)?;
-        open_term(&tm)?;
-        tm.run("ping -n 60 127.0.0.1")?;
-        sleep(Duration::from_millis(1500));
-        let rec = tm.descendants();
-        tm.menu(VK_C)?;
-        tm.ed.wait("C-009", WAIT_MS, |f| f.dialog_is("C-009"))?;
-        sleep(Duration::from_millis(150));
-        crate::dialog::Answer::Alt(VK_C).send(&tm.ed.ide);
-        let left = wait_gone(&rec, Instant::now());
-        d.push_str(&format!("close: {} of {} left; ", left.len(), rec.len()));
-        orphans += left.len();
+        let r = (|| {
+            let t = three_with(&tm, "ping -n 60 127.0.0.1", ping_started)?;
+            let nums: Vec<u64> = t.tabs.iter().map(|x| x.number).collect();
+            let trees: Vec<_> = nums
+                .iter()
+                .map(|&n| tab_pid(&t, n).map(tree_of))
+                .collect::<Result<_, _>>()?;
+            if trees.iter().any(|x| count_named(x, "PING.EXE") != 1) {
+                return Err("each shell should run one ping".to_string());
+            }
+            activate(&tm, nums[1])?;
+            tm.menu(VK_C)?;
+            tm.ed.wait("C-009", WAIT_MS, |f| f.dialog_is("C-009"))?;
+            sleep(Duration::from_millis(150));
+            crate::dialog::Answer::Alt(VK_C).send(&tm.ed.ide);
+            let t0 = Instant::now();
+            let left = wait_gone(&trees[1], t0);
+            let others = still_alive(&trees[0]).len() == trees[0].len()
+                && still_alive(&trees[2]).len() == trees[2].len();
+            Ok((
+                left.len(),
+                trees[1].len(),
+                others,
+                [trees[0].clone(), trees[2].clone()].concat(),
+            ))
+        })();
         close(tm);
+        let (left, total, others, rest) = r?;
+        if !others {
+            return Err("closing the middle terminal also ended the other terminals".into());
+        }
+        // IDE を閉じたあと、残りの 2 つの木も 4 秒後には 0
+        let left_rest = wait_gone(&rest, Instant::now());
+        d.push_str(&format!(
+            "close one of 3: {left} of {total} left, others stayed; then IDE closed: {} of {} left; ",
+            left_rest.len(),
+            rest.len()
+        ));
+        orphans += left + left_rest.len();
     }
-    // (b) ignore-close 中に IDE を閉じる
+    // (b) 3 つで ignore-close 中に IDE を閉じる
     {
         let tm = launch(exe, tc, home, None)?;
-        open_term(&tm)?;
-        tm.run(&tm.tc_cmd("ignore-close"))?;
-        tm.wait_t("READY", WAIT_MS, |t| t.row_hash.contains(&h("READY")))?;
+        let cmd = tm.tc_cmd("ignore-close");
+        three_with(&tm, &cmd, |tm, _| {
+            tm.wait_t("READY", WAIT_MS, |t| t.row_hash.contains(&h("READY")))
+                .map(|_| ())
+        })?;
         let rec = tm.descendants();
         tm.ed.fg()?;
         input::chord(Mods::ALT, VK_F4);
@@ -624,30 +708,421 @@ fn tm8(exe: &Path, tc: &Path, home: &str) -> Result<(usize, String), String> {
         }
         let t0 = t0.ok_or("C-002 did not appear after C-001")?;
         let left = wait_gone(&rec, t0);
-        d.push_str(&format!("ide exit: {} of {} left; ", left.len(), rec.len()));
-        orphans += left.len();
-        drop(tm);
-    }
-    // (c) ping 中に IDE を強制終了（ジョブの KILL_ON_JOB_CLOSE）
-    {
-        let tm = launch(exe, tc, home, None)?;
-        open_term(&tm)?;
-        tm.run("ping -n 60 127.0.0.1")?;
-        sleep(Duration::from_millis(1500));
-        let rec = tm.descendants();
-        let pinging = count_named(&rec, "PING.EXE");
-        let t0 = Instant::now();
-        tm.ed.ide.terminate();
-        let left = wait_gone(&rec, t0);
         d.push_str(&format!(
-            "ide kill: {} of {} left (ping {pinging})",
+            "ide exit with 3 terminals: {} of {} left; ",
             left.len(),
             rec.len()
         ));
         orphans += left.len();
         drop(tm);
     }
+    // (c) 3 つで ping 中に IDE を強制終了（ジョブの KILL_ON_JOB_CLOSE）
+    {
+        let tm = launch(exe, tc, home, None)?;
+        three_with(&tm, "ping -n 60 127.0.0.1", ping_started)?;
+        let rec = tm.descendants();
+        let pinging = count_named(&rec, "PING.EXE");
+        let t0 = Instant::now();
+        tm.ed.ide.terminate();
+        let left = wait_gone(&rec, t0);
+        d.push_str(&format!(
+            "ide kill with 3 terminals: {} of {} left (ping {pinging})",
+            left.len(),
+            rec.len()
+        ));
+        orphans += left.len();
+        if pinging != 3 {
+            return Err(format!("expected 3 pings before the kill, found {pinging}"));
+        }
+        drop(tm);
+    }
     Ok((orphans, d))
+}
+
+// ---------------------------------------------------------------------------------------------
+// TM11（019）
+
+/// 個数ごとの PWS（MB）の列 `pts`（先頭が基準の 1 つ）から、1 つ加えたあたりの増加の最大（基準との差 ÷ 加えた数）
+pub(crate) fn per_added_max(pts: &[(usize, f64)]) -> f64 {
+    let Some(&(k0, base)) = pts.first() else {
+        return f64::NAN;
+    };
+    pts.iter()
+        .skip(1)
+        .map(|&(k, mb)| (mb - base) / (k - k0) as f64)
+        .fold(f64::NEG_INFINITY, f64::max)
+}
+
+/// TM11 の合否（SC-002）：1 つあたり ≤ 1 MB、最後（10 個）の合計 ≤ 10 MB。NaN は不合格
+pub(crate) fn tm11_ok(per_max: f64, total: f64) -> bool {
+    per_max <= 1.0 && total <= 10.0
+}
+
+/// 1 つ目を基準に、2・3・5・10 個にしたときの IDE の PWS（MB）。（個数, PWS）の列
+fn tm11(exe: &Path, tc: &Path, home: &str) -> Result<Vec<(usize, f64)>, String> {
+    let tm = launch(exe, tc, home, None)?;
+    let r = (|| {
+        prime_terminal_menu(&tm)?;
+        sleep(Duration::from_secs(5));
+        open_term(&tm)?;
+        let mut pts = Vec::new();
+        for k in [1usize, 2, 3, 5, 10] {
+            loop {
+                let t = tm.t()?;
+                if t.tabs.len() >= k {
+                    if t.tabs.len() != k || t.tabs.iter().any(|x| x.state != "running") {
+                        return Err(format!(
+                            "expected {k} running terminals: {}",
+                            e2e_term::tabs_brief(&t)
+                        ));
+                    }
+                    break;
+                }
+                add_terminal(&tm)?;
+            }
+            // フォーカスをエディタへ（カーソルの点滅などの影響を同じにする）
+            tm.ed.click_text(0, 4.0, Button::Left)?;
+            sleep(Duration::from_secs(5));
+            let mb = pws_max(&tm, 5_000);
+            if !mb.is_finite() || mb <= 0.0 {
+                return Err("the IDE's PWS could not be read".into());
+            }
+            eprintln!("TM11 {k} terminals: PWS max {mb:.2} MB");
+            pts.push((k, mb));
+        }
+        Ok(pts)
+    })();
+    close(tm);
+    r
+}
+
+// ---------------------------------------------------------------------------------------------
+// TM12（019）
+
+/// 押している間 Ctrl を保つ（`Drop` で必ず離す）。Ctrl+PageDown の PageDown だけが入力ログの標本になるようにする
+struct CtrlHeld;
+
+impl CtrlHeld {
+    fn new() -> CtrlHeld {
+        input::key_down(VK_CONTROL);
+        CtrlHeld
+    }
+}
+
+impl Drop for CtrlHeld {
+    fn drop(&mut self) {
+        input::key_up(VK_CONTROL);
+    }
+}
+
+/// 入力ログの標本が送った数の 95% 以上か（`latency` の判定と同じ割合）
+pub(crate) fn logged_enough(logged: usize, sent: usize) -> bool {
+    sent > 0 && logged * 100 >= sent * 95
+}
+
+struct Switch {
+    sent: usize,
+    /// 切り替わらなかった（前面の番号が変わらなかった）回数
+    failed: usize,
+    samples: Vec<f64>,
+}
+
+/// 2 つのターミナルの間を Ctrl+PageDown で 100 回切り替え、入力ログの「受信から表示の転送完了まで」を取る
+fn tm12(exe: &Path, tc: &Path, home: &str, warm: Warm) -> Result<Switch, String> {
+    let log = std::env::temp_dir().join(format!("ulide-termperf-sw-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&log);
+    let log_s = log.to_string_lossy().into_owned();
+    let tm = launch(exe, tc, home, Some(&log_s))?;
+    let r = (|| -> Result<(i64, i64, usize), String> {
+        open_term(&tm)?;
+        add_terminal(&tm)?;
+        // フォーカスは前面のターミナルにある（足したときに移る）。ターミナルの Ctrl+PageDown は 2 つの間を行き来する
+        let mut front = tm.t()?.active_number;
+        let mut warmer = Warmer::new(warm)?;
+        warmer.before(tm.ed.ide.process_handle());
+        let mut failed = 0;
+        let (from, to);
+        {
+            let _ctrl = CtrlHeld::new();
+            sleep(Duration::from_millis(100));
+            from = proc::qpc();
+            for _ in 0..100 {
+                sleep(Duration::from_millis(120));
+                input::tap_now(VK_NEXT);
+                // 切り替わったことを確かめる（切り替わらなかった標本は無効）
+                match tm.wait_t("the front terminal changes", 1_000, move |t| {
+                    t.active_number != front
+                }) {
+                    Ok(t) => front = t.active_number,
+                    Err(_) => failed += 1,
+                }
+            }
+            to = proc::qpc();
+        }
+        warmer.after(tm.ed.ide.process_handle());
+        Ok((from, to, failed))
+    })();
+    // 入力ログは終了時に書かれる
+    tm.ed.finish();
+    let (from, to, failed) = r?;
+    let text = std::fs::read_to_string(&log).map_err(|e| format!("input log: {e}"))?;
+    let _ = std::fs::remove_file(&log);
+    let (freq, samples) = parse_input_log(&text).ok_or("input log: parse failed")?;
+    Ok(Switch {
+        sent: 100,
+        failed,
+        samples: select_samples(freq, &samples, from, to),
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// TM13（019）
+
+/// 後ろで流す量（バイト）：10 万行を十分に超え、測定の間は終わらない量。測定のあとに止める
+const BG_FLOOD_BYTES: u64 = 4_000_000_000;
+/// エディタに打つ文字数・前面のターミナルに打つ文字数（30 ms 間隔）
+const BG_EDITOR_CHARS: usize = 100;
+const BG_TERM_CHARS: usize = 60;
+
+struct BgFlood {
+    editor: Vec<f64>,
+    term: Vec<f64>,
+    hangs: u32,
+    /// 打った文字がすべて届いた（エディタの長さ・ターミナルのプロンプトの行）
+    delivered: bool,
+    /// 後ろの出力が測定の間じゅう流れていた
+    flowing: bool,
+    detail: String,
+}
+
+/// 入力ログ（標本）の数が、打った数の 95% 以上か。届かなかった標本があれば無効
+pub(crate) fn bg_valid(
+    delivered: bool,
+    flowing: bool,
+    logged: [usize; 2],
+    sent: [usize; 2],
+) -> bool {
+    delivered && flowing && logged_enough(logged[0], sent[0]) && logged_enough(logged[1], sent[1])
+}
+
+/// 後ろのターミナルが大量に出力している間の、エディタと前面のターミナルの入力の遅延（SC-005）
+fn tm13(exe: &Path, tc: &Path, home: &str) -> Result<BgFlood, String> {
+    let log = std::env::temp_dir().join(format!("ulide-termperf-bg-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&log);
+    let log_s = log.to_string_lossy().into_owned();
+    let tm = launch(exe, tc, home, Some(&log_s))?;
+    let r = (|| -> Result<(BgFlood, [(i64, i64); 2]), String> {
+        let t1 = open_term(&tm)?;
+        let pid1 = t1.shell_pid;
+        // 1 つ目で大量に出力させ、2 つ目を足して前面にする（1 つ目は後ろで出力を続ける）
+        tm.run(&tm.tc_cmd(&format!("flood {BG_FLOOD_BYTES}")))?;
+        wait_tree_has(pid1, "tc.exe", WAIT_MS)?;
+        add_terminal(&tm)?;
+        let back_alive = |what: &str| -> Result<(), String> {
+            if count_named(&tree_of(pid1), "tc.exe") == 1 {
+                Ok(())
+            } else {
+                Err(format!("the background flood ended {what}"))
+            }
+        };
+        let watch = HangWatch::start(tm.ed.ide.hwnd);
+        // (a) エディタ：クリックして 100 文字
+        tm.ed.click_text(0, 4.0, Button::Left)?;
+        let len0 = tm.ed.full()?.p.len;
+        let from_a = proc::qpc();
+        for _ in 0..BG_EDITOR_CHARS {
+            input::type_text("x");
+            sleep(Duration::from_millis(30));
+        }
+        let to_a = proc::qpc();
+        let editor_ok = tm
+            .ed
+            .wait("the typed characters reach the editor", WAIT_MS, |f| {
+                f.p.len == len0 + BG_EDITOR_CHARS as u64
+            })
+            .is_ok();
+        back_alive("during the editor typing")?;
+        // (b) 前面のターミナル：クリックして 60 文字（プロンプトの行に並ぶ）
+        tm.click_body(0, 0)?;
+        let want = h(&format!(
+            "{}{}",
+            prompt(&tm.home),
+            "a".repeat(BG_TERM_CHARS)
+        ));
+        let from_b = proc::qpc();
+        for _ in 0..BG_TERM_CHARS {
+            input::type_text("a");
+            sleep(Duration::from_millis(30));
+        }
+        let to_b = proc::qpc();
+        let term_ok = tm
+            .wait_t("the typed characters reach the prompt", WAIT_MS, move |t| {
+                t.row_hash.contains(&want)
+            })
+            .is_ok();
+        back_alive("during the terminal typing")?;
+        let hangs = watch.finish();
+        // 後ろの出力が最後まで流れていた：1 に戻して、出力の時刻が進み続けていることを見る
+        let t1a = activate(&tm, t1.active_number)?;
+        sleep(Duration::from_millis(300));
+        let t1b = tm.t()?;
+        let flowing = t1b.last_output_qpc > t1a.last_output_qpc;
+        // 流しているものを止める（自分が起動した木だけ）
+        for (pid, name) in tree_of(pid1) {
+            if name.eq_ignore_ascii_case("tc.exe") {
+                let _ = kill_pid(pid);
+            }
+        }
+        let detail = format!(
+            "editor typed {editor_ok}, terminal typed {term_ok}, background flood alive at both ends, output times advance {flowing}"
+        );
+        Ok((
+            BgFlood {
+                editor: Vec::new(),
+                term: Vec::new(),
+                hangs,
+                delivered: editor_ok && term_ok,
+                flowing,
+                detail,
+            },
+            [(from_a, to_a), (from_b, to_b)],
+        ))
+    })();
+    // 入力ログは終了時に書かれる
+    tm.ed.finish();
+    let (mut b, wins) = r?;
+    let text = std::fs::read_to_string(&log).map_err(|e| format!("input log: {e}"))?;
+    let _ = std::fs::remove_file(&log);
+    let (freq, samples) = parse_input_log(&text).ok_or("input log: parse failed")?;
+    b.editor = select_samples(freq, &samples, wins[0].0, wins[0].1);
+    b.term = select_samples(freq, &samples, wins[1].0, wins[1].1);
+    if !bg_valid(
+        b.delivered,
+        b.flowing,
+        [b.editor.len(), b.term.len()],
+        [BG_EDITOR_CHARS, BG_TERM_CHARS],
+    ) {
+        return Err(format!(
+            "TM13 is invalid (samples missing or the flood was not flowing): {}; log samples editor {}/{BG_EDITOR_CHARS}, terminal {}/{BG_TERM_CHARS}",
+            b.detail,
+            b.editor.len(),
+            b.term.len()
+        ));
+    }
+    Ok(b)
+}
+
+// ---------------------------------------------------------------------------------------------
+// TM14（019）
+
+struct Idle10 {
+    cpu: f64,
+    paints: u64,
+    timer_fires: u64,
+    wall_s: f64,
+}
+
+/// TM14 の合否（SC-006）：CPU ≤ 0.1%、描き直し（paints + notifies）・タイマーの発火 0。NaN は不合格
+pub(crate) fn tm14_ok(cpu: f64, paints: u64, fires: u64) -> bool {
+    cpu <= 0.1 && paints == 0 && fires == 0
+}
+
+/// 10 個のターミナルが待機している間の 60 秒（エディタにフォーカス）
+fn tm14(exe: &Path, tc: &Path, home: &str) -> Result<Idle10, String> {
+    let tm = launch(exe, tc, home, None)?;
+    let r = (|| {
+        prime_terminal_menu(&tm)?;
+        let t = open_terminals(&tm, 10)?;
+        if t.tabs.iter().any(|x| x.state != "running") {
+            return Err(format!(
+                "expected 10 running terminals: {}",
+                e2e_term::tabs_brief(&t)
+            ));
+        }
+        tm.ed.click_text(0, 4.0, Button::Left)?;
+        sleep(Duration::from_secs(10));
+        let t0 = tm.t()?;
+        let cpu0 = tm.ed.ide.cpu_100ns().ok_or("cpu")?;
+        let w0 = Instant::now();
+        sleep(Duration::from_secs(60));
+        let cpu1 = tm.ed.ide.cpu_100ns().ok_or("cpu")?;
+        let wall = w0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = tm.t()?;
+        if t1.tabs.len() != 10 || t1.tabs.iter().any(|x| x.state != "running") {
+            return Err(format!(
+                "the terminals changed during the wait: {}",
+                e2e_term::tabs_brief(&t1)
+            ));
+        }
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        Ok(Idle10 {
+            cpu: cpu_pct(cpu1 - cpu0, wall, cpus),
+            paints: (t1.paints - t0.paints) + (t1.notifies - t0.notifies),
+            timer_fires: t1.frame_timer_fires - t0.frame_timer_fires,
+            wall_s: wall / 1000.0,
+        })
+    })();
+    close(tm);
+    let v = r?;
+    if v.wall_s < 59.0 {
+        return Err(format!("the window was only {:.1} s", v.wall_s));
+    }
+    Ok(v)
+}
+
+// ---------------------------------------------------------------------------------------------
+// TM15（019）
+
+/// TM15 の合否（SC-003）：1 つあたり ≤ 3 MB、閉じた後に残る分 ≤ 0.5 MB。NaN は不合格
+pub(crate) fn tm15_ok(grow: f64, remain: f64) -> bool {
+    grow <= 3.0 && remain <= 0.5
+}
+
+/// 2 つ目に色付き 1 万行 → 閉じる。（増加, 閉じた後に残る分）MB。基準は 1 つ目だけが待機している状態
+fn tm15(exe: &Path, tc: &Path, home: &str) -> Result<(f64, f64), String> {
+    let tm = launch(exe, tc, home, None)?;
+    let r = (|| {
+        prime_terminal_menu(&tm)?;
+        open_term(&tm)?;
+        tm.ed.click_text(0, 4.0, Button::Left)?;
+        sleep(Duration::from_secs(10));
+        let one = pws_mb(&tm);
+        // 2 つ目を足して待機 → 色付きの 1 万行
+        add_terminal(&tm)?;
+        sleep(Duration::from_secs(10));
+        let prompt_only = pws_mb(&tm);
+        let mut line = Vec::new();
+        termchild::flood_line(0, false, &mut line);
+        let bytes = line.len() * 10_100;
+        tm.run(&tm.tc_cmd(&format!("flood {bytes}")))?;
+        let end = h(termchild::flood_end_line(bytes).trim_end());
+        let home = tm.home.clone();
+        let t = tm.wait_t("flood ends", 60_000, move |t| {
+            t.row_hash.contains(&end) && e2e_term::at_prompt(t, &home)
+        })?;
+        if t.scrollback < 10_000 || t.tabs.len() != 2 {
+            return Err(format!(
+                "scrollback {} < 10000 or tabs {}",
+                t.scrollback,
+                t.tabs.len()
+            ));
+        }
+        sleep(Duration::from_secs(10));
+        let full = pws_mb(&tm);
+        // 2 つ目を閉じる（確認なし：何も実行していない）
+        tm.menu(VK_C)?;
+        tm.wait_t("the second terminal is closed", WAIT_MS, |t| {
+            t.tabs.len() == 1
+        })?;
+        sleep(Duration::from_secs(10));
+        let after = pws_mb(&tm);
+        eprintln!(
+            "TM15: one {one:.2} MB, second at prompt {prompt_only:.2} MB, with 10,000 lines {full:.2} MB, after closing {after:.2} MB"
+        );
+        Ok((full - prompt_only, after - one))
+    })();
+    close(tm);
+    r
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -887,6 +1362,101 @@ pub fn run(exe: &Path, a: &Args) -> i32 {
             Err(e) => fail("TM8", e, &mut pass),
         }
     }
+    if want(a, "tm11") {
+        match tm11(exe, &tc, &home) {
+            Ok(pts) => {
+                let per = per_added_max(&pts);
+                let total = match (pts.first(), pts.last()) {
+                    (Some(f), Some(l)) => l.1 - f.1,
+                    _ => f64::NAN,
+                };
+                eprintln!(
+                    "TM11 terminals: per added max {per:.2} MB, total for {} terminals {total:.2} MB",
+                    pts.last().map_or(0, |p| p.0)
+                );
+                fields.push(format!("\"tm11_per_added_max_mb\":{}", json_num(per)));
+                fields.push(format!("\"tm11_total_mb\":{}", json_num(total)));
+                for (k, mb) in pts.iter().skip(1) {
+                    fields.push(format!("\"tm11_d{k}_mb\":{}", json_num(mb - pts[0].1)));
+                }
+                pass &= pts.len() == 5 && tm11_ok(per, total);
+            }
+            Err(e) => fail("TM11", e, &mut pass),
+        }
+    }
+    if want(a, "tm12") {
+        match tm12(exe, &tc, &home, a.warm) {
+            Ok(sw) => {
+                let p = percentile(&sw.samples, 95);
+                eprintln!(
+                    "TM12 switch: samples {}/{} (failed {}), input p95 {p:?} ms",
+                    sw.samples.len(),
+                    sw.sent,
+                    sw.failed
+                );
+                fields.push(format!("\"tab_switch_p95_ms\":{}", ms(p)));
+                fields.push(format!("\"tab_switch_p50_ms\":{}", ms(median(&sw.samples))));
+                fields.push(format!("\"tab_switch_samples\":{}", sw.samples.len()));
+                fields.push(format!("\"tab_switch_failed\":{}", sw.failed));
+                // 標本が届いていないものは、温めたかどうかに関わらず無効
+                pass &= logged_enough(sw.samples.len(), sw.sent) && sw.failed == 0;
+                if a.warm != Warm::None {
+                    pass &= p.is_some_and(|v| v <= 16.7);
+                }
+            }
+            Err(e) => fail("TM12", e, &mut pass),
+        }
+    }
+    if want(a, "tm13") {
+        match tm13(exe, &tc, &home) {
+            Ok(b) => {
+                let (pe, pt) = (percentile(&b.editor, 95), percentile(&b.term, 95));
+                eprintln!(
+                    "TM13 background flood: editor p95 {pe:?} ms ({} samples), terminal p95 {pt:?} ms ({} samples), hangs {} ({})",
+                    b.editor.len(),
+                    b.term.len(),
+                    b.hangs,
+                    b.detail
+                );
+                fields.push(format!("\"bg_editor_p95_ms\":{}", ms(pe)));
+                fields.push(format!("\"bg_term_p95_ms\":{}", ms(pt)));
+                fields.push(format!("\"bg_samples\":{}", b.editor.len() + b.term.len()));
+                fields.push(format!("\"bg_hangs\":{}", b.hangs));
+                pass &= b.hangs == 0
+                    && pe.is_some_and(|v| v <= 100.0)
+                    && pt.is_some_and(|v| v <= 100.0);
+            }
+            Err(e) => fail("TM13", e, &mut pass),
+        }
+    }
+    if want(a, "tm14") {
+        match tm14(exe, &tc, &home) {
+            Ok(m) => {
+                eprintln!(
+                    "TM14 10 terminals idle {:.1} s: cpu {:.3}%, paints+notifies {}, timer fires {}",
+                    m.wall_s, m.cpu, m.paints, m.timer_fires
+                );
+                fields.push(format!("\"idle10_cpu_pct\":{}", json_num(m.cpu)));
+                fields.push(format!("\"idle10_paints\":{}", m.paints));
+                fields.push(format!("\"idle10_timer_fires\":{}", m.timer_fires));
+                pass &= tm14_ok(m.cpu, m.paints, m.timer_fires);
+            }
+            Err(e) => fail("TM14", e, &mut pass),
+        }
+    }
+    if want(a, "tm15") {
+        match tm15(exe, &tc, &home) {
+            Ok((grow, remain)) => {
+                eprintln!(
+                    "TM15 second terminal: +{grow:.2} MB with 10,000 colored lines, {remain:+.2} MB left after closing"
+                );
+                fields.push(format!("\"second_term_mb\":{}", json_num(grow)));
+                fields.push(format!("\"second_close_remain_mb\":{}", json_num(remain)));
+                pass &= tm15_ok(grow, remain);
+            }
+            Err(e) => fail("TM15", e, &mut pass),
+        }
+    }
     if want(a, "tm10") {
         match tm10(exe) {
             Ok(r) => {
@@ -930,5 +1500,51 @@ mod tests {
         assert!(want(&p, "tm1") && !want(&p, "tm2"));
         let q = parse_args(&a(&["--exe", "u.exe"])).unwrap().unwrap();
         assert_eq!(q.exe, Some("u.exe".into()));
+        let r = parse_args(&a(&["--only", "tm8,TM11,tm15"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.only, vec!["tm8", "tm11", "tm15"]);
+        assert!(want(&r, "tm11") && want(&r, "tm15") && !want(&r, "tm12"));
+    }
+
+    #[test]
+    fn tm11_per_added_and_verdict() {
+        // 1 つ目 20 MB。2 個で +0.4、3 個で +0.9、5 個で +2.0、10 個で +6.0
+        let pts = [(1, 20.0), (2, 20.4), (3, 20.9), (5, 22.0), (10, 26.0)];
+        let per = per_added_max(&pts);
+        assert!((per - 0.6666).abs() < 0.01, "{per}");
+        assert!(tm11_ok(per, 6.0));
+        // 1 つあたりが 1 MB を超える
+        assert!(!tm11_ok(per_added_max(&[(1, 20.0), (2, 21.2)]), 1.2));
+        // 1 つあたりは小さくても、合計が 10 MB を超える
+        assert!(!tm11_ok(0.9, 10.5));
+        assert!(per_added_max(&[]).is_nan());
+        assert!(!tm11_ok(f64::NAN, 1.0));
+    }
+
+    #[test]
+    fn samples_must_arrive() {
+        assert!(logged_enough(95, 100));
+        assert!(!logged_enough(94, 100));
+        assert!(!logged_enough(0, 0));
+        // 内容が届き、後ろの出力が流れていて、標本が足りているときだけ有効
+        assert!(bg_valid(true, true, [100, 60], [100, 60]));
+        assert!(!bg_valid(false, true, [100, 60], [100, 60]));
+        assert!(!bg_valid(true, false, [100, 60], [100, 60]));
+        assert!(!bg_valid(true, true, [90, 60], [100, 60]));
+        assert!(!bg_valid(true, true, [100, 0], [100, 60]));
+    }
+
+    #[test]
+    fn idle_and_scrollback_verdicts() {
+        assert!(tm14_ok(0.1, 0, 0));
+        assert!(!tm14_ok(0.11, 0, 0));
+        assert!(!tm14_ok(0.0, 1, 0));
+        assert!(!tm14_ok(0.0, 0, 1));
+        assert!(!tm14_ok(f64::NAN, 0, 0));
+        assert!(tm15_ok(3.0, 0.5));
+        assert!(!tm15_ok(3.01, 0.0));
+        assert!(!tm15_ok(1.0, 0.51));
+        assert!(!tm15_ok(f64::NAN, 0.0));
     }
 }

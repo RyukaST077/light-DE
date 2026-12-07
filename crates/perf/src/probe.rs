@@ -272,6 +272,26 @@ pub struct TermInfo {
     pub cell: (f64, f64),
     /// フォーカスがターミナルにある
     pub focused: bool,
+    /// 019：並びの全タブ（並びの順）。古い IDE の応答では空
+    pub tabs: Vec<TermTabInfo>,
+    /// 019：前面の番号。無ければ 0（古い IDE の応答も 0）
+    pub active_number: u64,
+    /// 019：終了待ちの数（古い IDE の応答は 0）
+    pub closing: u64,
+    /// 019：追加ボタンの矩形（古い IDE の応答は 0）
+    pub add_rect: RectF,
+}
+
+/// 019：`terminal.tabs` の 1 件。画面の文字・フォルダ・コマンドは含まない。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TermTabInfo {
+    /// 表示の番号
+    pub number: u64,
+    /// `none`・`starting`・`running`・`exited`・`closing`
+    pub state: String,
+    pub shell_pid: u32,
+    /// タブの矩形（DIP）
+    pub rect: RectF,
 }
 
 impl TermInfo {
@@ -1353,6 +1373,24 @@ fn parse_terminal(json: &str) -> Option<TermInfo> {
             (w.trim().parse().ok()?, h.trim().parse().ok()?)
         },
         focused: json_bool(b, "focused")?,
+        // 019 の項目：欠けていれば既定（古い IDE の応答を読めるように。`load_us` と同じ作法）。
+        // 本体の先頭部分のキーと混ざらないよう、タブの列は `"tabs":` 以降だけから読む
+        tabs: array_objects(b, "tabs")
+            .into_iter()
+            .filter_map(parse_term_tab)
+            .collect(),
+        active_number: json_u64(b, "active_number").unwrap_or(0),
+        closing: json_u64(b, "closing").unwrap_or(0),
+        add_rect: json_rectf(b, "add_rect").unwrap_or_default(),
+    })
+}
+
+fn parse_term_tab(o: &str) -> Option<TermTabInfo> {
+    Some(TermTabInfo {
+        number: json_u64(o, "n")?,
+        state: json_string(o, "state")?,
+        shell_pid: json_u64(o, "pid")? as u32,
+        rect: json_rectf(o, "rect")?,
     })
 }
 
@@ -2177,7 +2215,10 @@ mod tests {
         "\"cursor_visible\":false,\"row_hash\":[12638153115695167455,1,12638153115695167455],",
         "\"scrollback\":9,\"view_offset\":0,\"top_line_hash\":77,\"exit_code\":-1,\"paints\":5,\"notifies\":6,",
         "\"frame_timer_fires\":7,\"last_output_qpc\":8,\"last_paint_qpc\":9,\"header_exited\":true,",
-        "\"panel_visible\":true,\"body\":[10.00,500.00,956.00,203.00],\"cell\":[8.000,17.000],\"focused\":true},\"marks\":{\"tree\":0}}"
+        "\"panel_visible\":true,\"body\":[10.00,500.00,956.00,203.00],\"cell\":[8.000,17.000],\"focused\":true,",
+        "\"tabs\":[{\"n\":1,\"state\":\"exited\",\"pid\":4242,\"rect\":[1.00,2.00,80.00,22.00]},",
+        "{\"n\":3,\"state\":\"running\",\"pid\":77,\"rect\":[81.00,2.00,80.00,22.00]}],",
+        "\"active_number\":3,\"closing\":1,\"add_rect\":[170.00,2.00,22.00,22.00]},\"marks\":{\"tree\":0}}"
     );
 
     #[test]
@@ -2198,6 +2239,41 @@ mod tests {
         assert_eq!(t.body, [10.0, 500.0, 956.0, 203.0]);
         assert_eq!(t.cell, (8.0, 17.0));
         assert!(t.focused);
+        // 019：タブの要約
+        assert_eq!(t.tabs.len(), 2);
+        assert_eq!(
+            t.tabs[1],
+            TermTabInfo {
+                number: 3,
+                state: "running".into(),
+                shell_pid: 77,
+                rect: [81.0, 2.0, 80.0, 22.0],
+            }
+        );
+        assert_eq!((t.active_number, t.closing), (3, 1));
+        assert_eq!(t.add_rect, [170.0, 2.0, 22.0, 22.0]);
+    }
+
+    /// 019 の項目が無い古い応答でも `terminal` は読め、新しい項目は既定になる。
+    #[test]
+    fn old_terminal_without_the_tab_fields_still_parses() {
+        let from = TERM_JSON.find(",\"tabs\"").unwrap();
+        let to = TERM_JSON.find("},\"marks\"").unwrap();
+        let old = format!("{}{}", &TERM_JSON[..from], &TERM_JSON[to..]);
+        let t = parse_full(&old).expect("parse").terminal.expect("terminal");
+        assert_eq!((t.state.as_str(), t.shell_pid), ("exited", 4242));
+        assert!(t.tabs.is_empty());
+        assert_eq!((t.active_number, t.closing, t.add_rect), (0, 0, [0.0; 4]));
+        // 並びが空の応答（state none）
+        let none = TERM_JSON
+            .replace(
+                "\"state\":\"exited\",\"shell_pid\":4242",
+                "\"state\":\"none\",\"shell_pid\":0",
+            )
+            .replace("\"tabs\":[{", "\"tabs\":[],\"x\":[{");
+        let t = parse_full(&none).unwrap().terminal.unwrap();
+        assert_eq!(t.state, "none");
+        assert!(t.tabs.is_empty());
     }
 
     #[test]

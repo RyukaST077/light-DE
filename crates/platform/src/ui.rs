@@ -1137,6 +1137,26 @@ pub struct TerminalProbe {
     pub cell: (f32, f32),
     /// キーボードのフォーカスがターミナルにある。
     pub focused: bool,
+    /// 並びの全タブ（並びの順。019：画面の文字・フォルダ・コマンドは含めない）。
+    pub tabs: Vec<TermTabProbe>,
+    /// 前面の番号。無ければ 0。
+    pub active_number: u32,
+    /// 終了待ちの数。
+    pub closing: u32,
+    /// 追加ボタンの矩形（DIP）。
+    pub add_rect: (f32, f32, f32, f32),
+}
+
+/// `TerminalProbe::tabs` の 1 件。
+#[derive(Clone, Debug, PartialEq)]
+pub struct TermTabProbe {
+    /// 表示の番号。
+    pub number: u32,
+    /// `TerminalProbe::state` と同じ種類。
+    pub state: &'static str,
+    pub shell_pid: u32,
+    /// タブの矩形（DIP。幅を超えて表示域の外にあるものも計算上の位置）。
+    pub rect: (f32, f32, f32, f32),
 }
 
 impl Default for TerminalProbe {
@@ -1163,6 +1183,10 @@ impl Default for TerminalProbe {
             body: (0.0, 0.0, 0.0, 0.0),
             cell: (0.0, 0.0),
             focused: false,
+            tabs: Vec::new(),
+            active_number: 0,
+            closing: 0,
+            add_rect: (0.0, 0.0, 0.0, 0.0),
         }
     }
 }

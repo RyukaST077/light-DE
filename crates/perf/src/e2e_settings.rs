@@ -938,8 +938,18 @@ fn e280(g: &mut G) -> R {
         s.shell_hash == h("powershell.exe")
     })?;
     g.with_term(|tm| {
-        tm.menu(VK_O)?;
-        tm.wait_t("the new shell is running", 15_000, |t| t.state == "running")?;
+        // 019：終了済みからの開き直しは無い。［新しいターミナル(N)］で新しいタブ（新しい設定のシェル）が加わり、前面になる
+        let n0 = tm.t()?.tabs.len();
+        tm.menu(VK_N)?;
+        let t = tm.wait_t("the new shell is running", 15_000, |t| {
+            t.state == "running" && t.tabs.len() == n0 + 1
+        })?;
+        if !t.tabs.iter().any(|x| x.state == "exited") {
+            return Err(format!(
+                "the exited tab did not stay: {}",
+                crate::e2e_term::tabs_brief(&t)
+            ));
+        }
         let end = Instant::now() + Duration::from_secs(10);
         loop {
             let kids = tm.descendants();

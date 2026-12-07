@@ -105,6 +105,6 @@ fn main() {
     win.show_and_first_paint();
     let code = win.run_message_loop();
     // 実行中のターミナルがあれば終わるのを待つ（`close` は後のタスク。最大 3.5 秒：A-006）
-    pty.wait_active(3_500);
+    pty.wait_all(3_500);
     std::process::exit(code);
 }

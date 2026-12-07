@@ -23,8 +23,10 @@ use ulide_platform::ui::{
 
 mod menu;
 pub mod tabbar;
+pub mod termbar;
 pub use menu::{MenuBarState, popup_probe, tree_context_menu};
 pub use tabbar::{PopupOwner, TabBarProbe, TabItem};
+pub use termbar::{TermBarProbe, TermTabItem};
 
 // 寸法（00_Screen_Common §3.1、data-model §2）。
 const MENU_H: f32 = 26.0;
@@ -252,10 +254,8 @@ pub struct Shell {
     caret_rect: Option<RectDip>,
     /// ツリー領域に背景と案内文を描くか（ワークスペースがあるときは `TreeView` が描くので false：単位 #8 の R-09）。
     tree_hint: bool,
-    /// ターミナルの見出しのシェル名（None＝既定の「ターミナル」。単位 #12：SCR-001 §2.4）。
-    term_name: Option<String>,
-    /// シェルが終了済み（見出しの右端に「[終了済み]」）。
-    term_exited: bool,
+    /// ターミナルの見出しのタブ（`shell/termbar.rs`：019）。パネルが非表示の間は大きさ 0 の矩形を持つ。
+    termbar: termbar::TermBar,
     /// ターミナルの本文を `TerminalView` が描く（true の間、`paint_chrome` は本文を塗らない）。
     term_attached: bool,
     /// Ctrl+K を押して第 2 キーを待っている（017 R-03。タイマーは使わない）。
@@ -289,8 +289,7 @@ impl Shell {
             notice_timed: false,
             caret_rect: None,
             tree_hint: true,
-            term_name: None,
-            term_exited: false,
+            termbar: termbar::TermBar::new(layout.term_header.unwrap_or_default()),
             term_attached: false,
             chord_pending: false,
         }
@@ -374,6 +373,9 @@ impl Shell {
             }
         }
         self.tabs.set_bar(self.layout.tabbar, self.client.w);
+        // パネルが非表示なら大きさ 0 の矩形にして、前の位置を当たり判定に使わない
+        self.termbar
+            .set_bar(self.layout.term_header.unwrap_or_default());
     }
 
     pub fn conflict_bar(&self) -> Option<&crate::overlays::conflict_bar::ConflictBar> {
@@ -413,11 +415,23 @@ impl Shell {
         self.focus
     }
 
-    /// ターミナルの見出し：`name`＝シェル名（None なら既定の「ターミナル」）、`exited`＝終了済み（右端に「[終了済み]」）。
-    /// 呼び出し側が見出しの矩形（`Layout::term_header`）を無効化する（単位 #12：TV02）。
-    pub fn set_terminal_header(&mut self, name: Option<String>, exited: bool) {
-        self.term_name = name;
-        self.term_exited = exited;
+    /// ターミナルの見出しのタブの並びと前面のタブを置き換える（019：`set_tabs` と同じ形）。表示が変わった
+    /// タブだけ幅を測り直す。見た目が変わり、かつパネルが表示中のときだけ、無効化する矩形を返す。
+    pub fn set_terminal_tabs(
+        &mut self,
+        shaper: &dyn TextShaper,
+        items: Vec<TermTabItem>,
+        active: Option<u32>,
+    ) -> Option<RectDip> {
+        let r = self
+            .termbar
+            .set_items(items, active, &mut |s| shaper.measure(s, FontRole::Ui).w);
+        self.layout.term_header.and(r)
+    }
+
+    /// 測定用：ターミナルの見出しのタブの要約（DIP）。
+    pub fn termbar_probe(&self) -> TermBarProbe {
+        self.termbar.probe()
     }
 
     /// ターミナルの本文を `TerminalView` が描くか。true の間、`paint_chrome` は本文を塗らない
@@ -693,6 +707,7 @@ impl Shell {
         self.menu_ranges = [(0.0, 0.0); 5];
         self.line_h = 0.0;
         self.tabs.dpi_changed();
+        self.termbar.dpi_changed();
     }
 
     /// ウィンドウのタイトル：「無題-1 — Ultra Lightweight IDE」。タブが 0 個のときは製品名だけ（FR-022）。
@@ -727,6 +742,10 @@ impl Shell {
         self.measure_menu(r);
         self.tabs
             .ensure_measured(&mut |s| r.measure_text(s, FontRole::Ui).w);
+        if self.layout.term_header.is_some() {
+            self.termbar
+                .ensure_measured(&mut |s| r.measure_text(s, FontRole::Ui).w);
+        }
         let t = self.theme;
         let l = self.layout;
 
@@ -760,20 +779,7 @@ impl Shell {
         if let Some(hd) = l.term_header
             && hd.intersects(&dirty)
         {
-            r.fill_rect(hd, t.chrome_bg);
-            let title = match &self.term_name {
-                Some(name) => messages::terminal_heading(name),
-                None => messages::TERMINAL_HEADING.to_string(),
-            };
-            let o = self.centered_text_origin(r, &title, hd, TEXT_PAD);
-            r.draw_text(&title, FontRole::Ui, o, t.chrome_fg);
-            if self.term_exited {
-                let tag = messages::TERMINAL_EXITED_TAG;
-                let w = r.measure_text(tag, FontRole::Ui).w;
-                let mut o = self.centered_text_origin(r, tag, hd, TEXT_PAD);
-                o.x = (hd.right() - TEXT_PAD - w).max(hd.x);
-                r.draw_text(tag, FontRole::Ui, o, t.chrome_fg);
-            }
+            self.termbar.paint(r, t, dirty, self.line_h);
         }
         // 本文：`TerminalView` が描く間（attached）は塗らない。未起動は背景だけ（案内文は出さない：A-004）
         if let Some(body) = l.terminal
@@ -1177,11 +1183,19 @@ impl Shell {
                 } else if let Some(i) = self.menu_title_at(e.pos) {
                     res.open_menu = Some(i);
                 } else {
+                    let mut keep_focus = false;
                     if self.layout.tabbar.contains(e.pos) {
                         let m = self.tabs.down(e, e.kind == MouseKind::DoubleClick);
                         self.merge_tab(&mut res, m, e.pos);
+                    } else if self.in_term_header(e.pos) {
+                        // ＋ と × の押下ではフォーカスを動かさない（＋は app が移す。TB06・TB10）
+                        let m = self.termbar.down(e);
+                        keep_focus =
+                            m.command == Some(Command::TerminalNew) || self.termbar.has_press();
+                        self.merge_term(&mut res, m);
                     }
-                    if let Some(a) = self.area_at(e.pos)
+                    if !keep_focus
+                        && let Some(a) = self.area_at(e.pos)
                         && a != self.focus
                     {
                         self.focus = a;
@@ -1194,12 +1208,19 @@ impl Shell {
                 let m = self.tabs.down(e, false);
                 self.merge_tab(&mut res, m, e.pos);
             }
+            MouseKind::Down if self.in_term_header(e.pos) => {
+                // 中・右ボタン：フォーカスは変えない（TB10）
+                let m = self.termbar.down(e);
+                self.merge_term(&mut res, m);
+            }
             MouseKind::Move => {
                 if let Some(d) = self.drag {
                     res.repaint = self.drag_to(d, e.pos);
                 } else {
                     let m = self.tabs.moved(e.pos);
                     self.merge_tab(&mut res, m, e.pos);
+                    let m = self.termbar.moved(e.pos);
+                    self.merge_term(&mut res, m);
                 }
             }
             MouseKind::Up if e.button == MouseButton::Left && self.drag.is_some() => {
@@ -1209,6 +1230,9 @@ impl Shell {
             MouseKind::Up if matches!(e.button, MouseButton::Left | MouseButton::Middle) => {
                 let m = self.tabs.up(e);
                 self.merge_tab(&mut res, m, e.pos);
+                // 見出しの外で離しても `pressed` を残さない
+                let m = self.termbar.up(e);
+                self.merge_term(&mut res, m);
             }
             MouseKind::Hover if self.drag.is_none() => {
                 let m = self.tabs.hover_event(e.pos);
@@ -1217,6 +1241,8 @@ impl Shell {
             MouseKind::Leave => {
                 let m = self.tabs.leave();
                 self.merge_tab(&mut res, m, e.pos);
+                let m = self.termbar.leave();
+                self.merge_term(&mut res, m);
             }
             _ => {}
         }
@@ -1234,6 +1260,20 @@ impl Shell {
             self.popup_owner = PopupOwner::Tab(id);
             res.tab_menu = Some(tabbar::tab_menu(pos, self.tabs.has_path(id)));
         }
+    }
+
+    /// ターミナルの見出しの結果を `MouseResult` に写す。
+    fn merge_term(&mut self, res: &mut MouseResult, m: termbar::TermMouse) {
+        if m.command.is_some() {
+            res.command = m.command;
+        }
+        res.invalidate = tabbar::union_opt(res.invalidate, m.invalidate);
+        res.track_hover |= m.track_hover;
+    }
+
+    /// `p` がターミナルの見出し（パネル表示中のみ）の中か。
+    fn in_term_header(&self, p: PointDip) -> bool {
+        self.layout.term_header.is_some_and(|r| r.contains(p))
     }
 
     /// ドラッグ位置に合わせてパネルの大きさを更新する。変わったら true。
@@ -1904,7 +1944,7 @@ mod tests {
         assert!(r.handled);
         assert!(s.panels().tree_visible, "on_key_down 自身は適用しない");
         // PassToView（未定義キー・エディタの Delete）は OS に任せる。
-        for (v, mods) in [(0x4A, "C"), (0x2E, ""), (0x41, ""), (0x25, "CS")] {
+        for (v, mods) in [(0x4D, "C"), (0x2E, ""), (0x41, ""), (0x25, "CS")] {
             let r = s.on_key_down(&key(v, mods), &CX);
             assert_eq!(r, InputResult::default(), "vk={v:#X}");
         }
@@ -2723,5 +2763,206 @@ mod tests {
             assert_eq!(s.on_key_down(&e, &CX), InputResult::default());
         }
         assert_eq!(s.popup_owner, PopupOwner::MenuBar);
+    }
+
+    // ---- 019：ターミナルの見出しのタブ（TB03・TB06・TB10） ----
+
+    use ulide_platform::fake::FakeShaper;
+
+    fn term_items(n: u32) -> Vec<TermTabItem> {
+        (1..=n)
+            .map(|id| TermTabItem {
+                id,
+                label: format!("{id}: cmd.exe"),
+                exited: false,
+            })
+            .collect()
+    }
+
+    /// ターミナルを表示し、タブを `n` 個（前面は 1）にして、フォーカスをエディタに戻す。
+    fn term_shell(n: u32) -> Shell {
+        let mut s = shell();
+        s.apply(&Command::ViewToggleTerminal);
+        s.set_terminal_tabs(&FakeShaper, term_items(n), Some(1));
+        s.set_focus(Area::Editor);
+        s
+    }
+
+    fn mev(kind: MouseKind, button: MouseButton, p: PointDip) -> MouseEvent {
+        MouseEvent {
+            kind,
+            button,
+            pos: p,
+            ctrl: false,
+            shift: false,
+            time_ms: 0,
+        }
+    }
+
+    fn mid_of(r: RectDip) -> PointDip {
+        pt(r.x + r.w / 2.0, r.y + r.h / 2.0)
+    }
+
+    fn tab_body(s: &Shell, id: u32) -> PointDip {
+        let r = s.termbar_probe().tabs.iter().find(|t| t.0 == id).unwrap().1;
+        pt(r.x + 20.0, r.y + r.h / 2.0)
+    }
+
+    #[test]
+    fn tb03_left_press_on_a_tab_body_activates_and_focuses_the_terminal() {
+        let mut s = term_shell(2);
+        let res = s.on_mouse(&mev(MouseKind::Down, MouseButton::Left, tab_body(&s, 2)));
+        assert_eq!(res.command, Some(Command::TerminalActivate(2)));
+        assert_eq!(s.focus(), Area::Terminal);
+        // 速い連打（DoubleClick）も同じ
+        s.set_focus(Area::Editor);
+        let res = s.on_mouse(&mev(
+            MouseKind::DoubleClick,
+            MouseButton::Left,
+            tab_body(&s, 1),
+        ));
+        assert_eq!(res.command, Some(Command::TerminalActivate(1)));
+        assert_eq!(s.focus(), Area::Terminal);
+    }
+
+    #[test]
+    fn tb06_add_button_emits_new_without_moving_focus() {
+        let mut s = term_shell(1);
+        let p = mid_of(s.termbar_probe().add);
+        let res = s.on_mouse(&mev(MouseKind::Down, MouseButton::Left, p));
+        assert_eq!(res.command, Some(Command::TerminalNew));
+        assert_eq!(s.focus(), Area::Editor, "フォーカスは app が移す");
+    }
+
+    #[test]
+    fn tb10_close_press_and_middle_press_keep_focus_and_close_on_up() {
+        let mut s = term_shell(2);
+        let r2 = s.termbar_probe().tabs[1].1;
+        let x = mid_of(tabbar::close_rect(r2));
+        let res = s.on_mouse(&mev(MouseKind::Down, MouseButton::Left, x));
+        assert_eq!(res.command, None);
+        assert_eq!(s.focus(), Area::Editor);
+        let res = s.on_mouse(&mev(MouseKind::Up, MouseButton::Left, x));
+        assert_eq!(res.command, Some(Command::TerminalCloseId(2)));
+        // 見出しの外で離せば閉じず、押下も残らない
+        s.on_mouse(&mev(MouseKind::Down, MouseButton::Left, x));
+        let res = s.on_mouse(&mev(MouseKind::Up, MouseButton::Left, pt(600.0, 300.0)));
+        assert_eq!(res.command, None);
+        let res = s.on_mouse(&mev(MouseKind::Up, MouseButton::Left, x));
+        assert_eq!(res.command, None, "pressed が残っていない");
+        // 中ボタン
+        let b = tab_body(&s, 2);
+        let res = s.on_mouse(&mev(MouseKind::Down, MouseButton::Middle, b));
+        assert_eq!(res.command, None);
+        assert_eq!(s.focus(), Area::Editor);
+        let res = s.on_mouse(&mev(MouseKind::Up, MouseButton::Middle, b));
+        assert_eq!(res.command, Some(Command::TerminalCloseId(2)));
+        assert_eq!(s.focus(), Area::Editor);
+    }
+
+    #[test]
+    fn empty_header_press_still_focuses_the_terminal() {
+        let mut s = term_shell(0);
+        let hd = s.current_layout().term_header.unwrap();
+        let res = s.on_mouse(&mev(
+            MouseKind::Down,
+            MouseButton::Left,
+            pt(hd.x + 300.0, hd.y + 5.0),
+        ));
+        assert_eq!(res.command, None);
+        assert_eq!(s.focus(), Area::Terminal);
+        // 1 個あるときの空きも同じ
+        let mut s = term_shell(1);
+        let hd = s.current_layout().term_header.unwrap();
+        s.on_mouse(&mev(
+            MouseKind::Down,
+            MouseButton::Left,
+            pt(hd.x + 400.0, hd.y + 5.0),
+        ));
+        assert_eq!(s.focus(), Area::Terminal);
+    }
+
+    #[test]
+    fn hidden_panel_ignores_the_old_header_position() {
+        let mut s = term_shell(2);
+        let add = mid_of(s.termbar_probe().add);
+        let body = tab_body(&s, 2);
+        s.apply(&Command::ViewToggleTerminal);
+        assert!(s.current_layout().term_header.is_none());
+        for p in [add, body] {
+            let res = s.on_mouse(&mev(MouseKind::Down, MouseButton::Left, p));
+            assert_eq!(res.command, None);
+            s.on_mouse(&mev(MouseKind::Up, MouseButton::Left, p));
+            let res = s.on_mouse(&mev(MouseKind::Move, MouseButton::Left, p));
+            assert_eq!((res.invalidate, res.track_hover), (None, false));
+        }
+        let res = s.on_mouse(&mev(MouseKind::Down, MouseButton::Middle, body));
+        assert_eq!(res.command, None);
+        // パネルが非表示の間はタブを更新しても矩形を返さない
+        assert_eq!(
+            s.set_terminal_tabs(&FakeShaper, term_items(3), Some(1)),
+            None
+        );
+    }
+
+    #[test]
+    fn header_hover_invalidates_and_tracks_then_leave_clears() {
+        let mut s = term_shell(2);
+        let res = s.on_mouse(&mev(MouseKind::Move, MouseButton::Left, tab_body(&s, 2)));
+        assert!(res.invalidate.is_some() && res.track_hover);
+        let res = s.on_mouse(&mev(MouseKind::Move, MouseButton::Left, tab_body(&s, 2)));
+        assert_eq!(res.invalidate, None);
+        let res = s.on_mouse(&mev(MouseKind::Leave, MouseButton::Left, pt(0.0, 0.0)));
+        assert!(res.invalidate.is_some());
+    }
+
+    #[test]
+    fn splitter_drag_wins_over_the_header() {
+        let mut s = term_shell(1);
+        let sp = s.current_layout().term_splitter.unwrap();
+        let res = s.on_mouse(&mev(MouseKind::Down, MouseButton::Left, mid_of(sp)));
+        assert_eq!(res.capture, Some(true));
+        assert_eq!(res.command, None);
+    }
+
+    #[test]
+    fn dpi_change_remeasures_the_header_and_hidden_start_never_touches_it() {
+        use ulide_platform::fake::RecordingRenderer;
+        // 非表示のまま描いても、見出しの文字は測らず・描かない
+        let mut s = shell();
+        let mut rr = RecordingRenderer::new();
+        s.paint(
+            &mut rr,
+            RectDip {
+                x: 0.0,
+                y: 0.0,
+                w: 1200.0,
+                h: 800.0,
+            },
+        );
+        assert!(
+            !texts(&rr.ops)
+                .iter()
+                .any(|(t, _)| t == messages::TERMINAL_HEADING)
+        );
+        assert!(s.termbar_probe().tabs.is_empty());
+        // 表示中：DPI 変更の後の最初の描画で測り直して、当たり判定の幅が戻る
+        let mut s = term_shell(2);
+        let before = s.termbar_probe().tabs[1].1;
+        s.dpi_changed();
+        let unmeasured = s.termbar_probe().tabs[1].1;
+        assert!(unmeasured.w < before.w);
+        let mut rr = RecordingRenderer::new();
+        s.paint(
+            &mut rr,
+            RectDip {
+                x: 0.0,
+                y: 0.0,
+                w: 1200.0,
+                h: 800.0,
+            },
+        );
+        let after = s.termbar_probe().tabs[1].1;
+        assert!(after.w > 0.0 && after.x > unmeasured.x);
     }
 }

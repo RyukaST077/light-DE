@@ -274,7 +274,7 @@ fn sn10_abnormal_end_is_minus_one() {
 fn sn11_close_running() {
     let (mut s, h, _w) = running();
     assert!(s.close().is_empty());
-    assert_eq!(s.state(), State::Closing { reopen: false });
+    assert_eq!(s.state(), State::Closing);
     assert_eq!(h.closes(), 1);
     // Closing の close は何もしない
     assert!(s.close().is_empty());
@@ -288,7 +288,7 @@ fn sn12_closing_ended() {
     s.close();
     h.end(EndReason::Closed, None);
     let out = s.poll_events();
-    assert_eq!(out, vec![SessionOut::Closed, SessionOut::ForgetLayouts]);
+    assert_eq!(out, vec![SessionOut::Closed]);
     assert_eq!(s.state(), State::NotStarted);
     assert_eq!(h.joins(), 1);
     assert!(text(&s).iter().all(|r| r.is_empty()));
@@ -297,64 +297,47 @@ fn sn12_closing_ended() {
 }
 
 #[test]
-fn sn13_open_while_closing_reopens() {
+fn sn13_open_while_closing_does_not_start() {
     let (mut s, h, _w) = running();
     s.close();
     assert!(s.open(req()).is_empty());
-    assert_eq!(s.state(), State::Closing { reopen: true });
+    assert_eq!(s.state(), State::Closing);
     assert_eq!(h.starts(), 1);
     h.end(EndReason::Closed, None);
-    let out = s.poll_events();
-    assert_eq!(out, vec![SessionOut::Closed, SessionOut::ForgetLayouts]);
-    assert_eq!(h.starts(), 2);
-    assert_eq!(s.state(), State::Starting);
-    assert_eq!(h.joins(), 1);
-    // 新しいセッションは普通に Running になる
-    h.spawn_ok(7, "pwsh.exe");
-    assert_eq!(s.poll_events(), vec![SessionOut::Started]);
-    assert_eq!(s.shell_name(), "pwsh.exe");
-}
-
-#[test]
-fn sn13b_reopen_start_failure() {
-    let (mut s, h, _w) = running();
-    s.close();
-    s.open(req());
-    h.fail_start(Some(spawn_error()));
-    h.end(EndReason::Closed, None);
-    let out = s.poll_events();
-    assert_eq!(out.len(), 3);
-    assert!(matches!(out[2], SessionOut::SpawnFailed(_)));
+    assert_eq!(s.poll_events(), vec![SessionOut::Closed]);
+    // 閉じ終えても開き直さない（新しいセッションで開く：R-07）
+    assert_eq!(h.starts(), 1);
     assert_eq!(s.state(), State::NotStarted);
+    assert_eq!(h.joins(), 1);
 }
 
 #[test]
-fn sn14_open_from_exited_discards_old_output() {
+fn sn13b_open_while_starting_running_does_not_start_again() {
+    let (mut s, h, _w) = setup();
+    s.open(req());
+    assert!(s.open(req()).is_empty());
+    assert_eq!(h.starts(), 1);
+    h.spawn_ok(1, "cmd.exe");
+    s.poll_events();
+    assert!(s.open(req()).is_empty());
+    assert_eq!(h.starts(), 1);
+    assert_eq!(s.state(), State::Running);
+}
+
+#[test]
+fn sn14_open_from_exited_does_not_start_and_keeps_output() {
     let (mut s, h, _w) = running();
-    let mut lines = Vec::new();
-    for i in 0..100 {
-        lines.extend_from_slice(format!("old {i}\r\n").as_bytes());
-    }
-    h.output(&lines);
-    h.output(b"\x1b[?2004h\x1b[?1h"); // モードも引き継がない
+    h.output(
+        b"old
+",
+    );
     h.end(EndReason::Exited, Some(1));
     s.poll_events();
-    assert!(s.shared().lock().grid().scrollback_len() > 0);
-    let mut r = req();
-    r.cols = 100;
-    r.rows = 30;
-    // 前の実行の行のレイアウトも捨てさせる（TM7）
-    assert_eq!(s.open(r), vec![SessionOut::ForgetLayouts]);
-    assert_eq!(s.state(), State::Starting);
-    assert_eq!(h.starts(), 2);
-    assert_eq!(h.last_spec().unwrap().cols, 100);
-    let sh = s.shared();
-    let m = sh.lock();
-    assert_eq!(m.grid().scrollback_len(), 0);
-    assert!(!m.modes().bracketed_paste && !m.modes().app_cursor);
-    drop(m);
-    assert!(text(&s).iter().all(|r| r.is_empty()));
-    assert_eq!(text(&s).len(), 30);
+    assert!(s.open(req()).is_empty());
+    assert_eq!(s.state(), State::Exited(1));
+    assert_eq!(h.starts(), 1);
+    // 終了済みの内容はそのまま見える（I-301 を含む）
+    assert!(text(&s).iter().any(|r| r.contains("old")));
 }
 
 #[test]
@@ -376,6 +359,32 @@ fn sn15_is_running() {
 }
 
 #[test]
+fn sn15b_running_count_is_the_process_count_minus_the_shell() {
+    let (s, h, _w) = running();
+    for (n, want) in [
+        (Some(5), Some(4)),
+        (Some(2), Some(1)),
+        (Some(1), Some(0)),
+        (Some(0), Some(0)),
+        (None, None),
+    ] {
+        h.set_process_count(n);
+        assert_eq!(s.running_count(), want, "{n:?}");
+    }
+    // 取れないときも `is_running` は「実行中」とみなせる（None のまま）
+    assert_eq!(s.is_running(), None);
+    // Running 以外は Some(0)
+    let (s, h, _w) = setup();
+    h.set_process_count(Some(5));
+    assert_eq!(s.running_count(), Some(0));
+    let (mut s, h, _w) = running();
+    h.set_process_count(Some(5));
+    h.end(EndReason::Exited, Some(0));
+    s.poll_events();
+    assert_eq!(s.running_count(), Some(0));
+}
+
+#[test]
 fn sn16_running_children_max_3() {
     let (s, h, _w) = running();
     h.set_children((0..6).map(|i| format!("c{i}")).collect());
@@ -391,14 +400,7 @@ fn sn17_force_kill_logged_once() {
     s.close();
     h.end(EndReason::ForceKilled, None);
     let out = s.poll_events();
-    assert_eq!(
-        out,
-        vec![
-            SessionOut::LogForceKill,
-            SessionOut::Closed,
-            SessionOut::ForgetLayouts
-        ]
-    );
+    assert_eq!(out, vec![SessionOut::LogForceKill, SessionOut::Closed]);
     assert!(s.poll_events().is_empty());
     // 通常の Closed では出ない
     let (mut s, h, _w) = running();
@@ -536,10 +538,10 @@ fn sn21_state_table() {
             |s, _| {
                 s.close();
             },
-            State::Closing { reopen: false },
+            State::Closing,
         ),
         (
-            "Starting --open--> Starting",
+            "Starting --open--> Starting（起動しない）",
             at_starting,
             |s, _| {
                 s.open(req());
@@ -579,7 +581,7 @@ fn sn21_state_table() {
             |s, _| {
                 s.close();
             },
-            State::Closing { reopen: false },
+            State::Closing,
         ),
         (
             "Running --open--> Running",
@@ -590,12 +592,12 @@ fn sn21_state_table() {
             State::Running,
         ),
         (
-            "Exited --open--> Starting",
+            "Exited --open--> Exited（起動しない）",
             at_exited,
             |s, _| {
                 s.open(req());
             },
-            State::Starting,
+            State::Exited(5),
         ),
         (
             "Exited --close--> NotStarted",
@@ -615,22 +617,12 @@ fn sn21_state_table() {
             State::NotStarted,
         ),
         (
-            "Closing --open--> Closing(reopen)",
+            "Closing --open--> Closing（起動しない）",
             at_closing,
             |s, _| {
                 s.open(req());
             },
-            State::Closing { reopen: true },
-        ),
-        (
-            "Closing(reopen) --Ended--> Starting",
-            at_closing,
-            |s, h| {
-                s.open(req());
-                h.end(EndReason::Closed, None);
-                s.poll_events();
-            },
-            State::Starting,
+            State::Closing,
         ),
         (
             "Closing --close--> Closing",
@@ -638,7 +630,7 @@ fn sn21_state_table() {
             |s, _| {
                 s.close();
             },
-            State::Closing { reopen: false },
+            State::Closing,
         ),
     ];
     for (name, init, act, want) in cases {
@@ -667,13 +659,13 @@ fn sn22_join_once() {
 }
 
 #[test]
-fn close_from_exited_forgets_layouts_immediately() {
+fn close_from_exited_closes_immediately() {
     let (mut s, h, _w) = running();
     h.output(b"abc");
     h.end(EndReason::Exited, Some(0));
     s.poll_events();
     let out = s.close();
-    assert_eq!(out, vec![SessionOut::Closed, SessionOut::ForgetLayouts]);
+    assert_eq!(out, vec![SessionOut::Closed]);
     assert_eq!(s.state(), State::NotStarted);
     assert_eq!(h.closes(), 0);
     assert!(text(&s).iter().all(|r| r.is_empty()));
@@ -686,7 +678,7 @@ fn close_while_starting_then_spawn_error_finishes() {
     s.close();
     h.spawn_err(spawn_error());
     let out = s.poll_events();
-    assert_eq!(out, vec![SessionOut::Closed, SessionOut::ForgetLayouts]);
+    assert_eq!(out, vec![SessionOut::Closed]);
     assert_eq!(s.state(), State::NotStarted);
     assert_eq!(h.joins(), 1);
 }

@@ -111,7 +111,7 @@ fn item_labels_match_design() {
     assert_eq!(
         labels(4),
         [
-            Some("ターミナルを開く(O)"),
+            Some("新しいターミナル(N)"),
             Some("ターミナルを閉じる(C)"),
             None,
             Some("コピー(Y)"),
@@ -144,7 +144,6 @@ fn access_key_is_in_label_and_unique_per_menu() {
 }
 
 /// メニュー項目のショートカット表示がキー対応表と一致する。
-/// （「ターミナルを開く」だけは専用の束縛が無く、表示は ViewToggleTerminal の Ctrl+@。）
 #[test]
 fn shortcuts_match_bindings() {
     for m in &MENUS {
@@ -152,12 +151,7 @@ fn shortcuts_match_bindings() {
             let MenuItem::Item { cmd, shortcut, .. } = it else {
                 continue;
             };
-            let key_cmd = if *cmd == Command::TerminalOpen {
-                Command::ViewToggleTerminal
-            } else {
-                *cmd
-            };
-            let from_bindings = shortcut_text(key_cmd);
+            let from_bindings = shortcut_text(*cmd);
             assert_eq!(
                 shortcut.map(str::to_owned),
                 from_bindings,
@@ -258,8 +252,8 @@ fn only_twenty_items_enabled_in_this_unit() {
             Command::ViewToggleTerminal,
             Command::ViewFocusNext,
             Command::ViewFocusPrev,
-            // 単位 #12（TF29）：未起動は［ターミナルを開く］だけ（［閉じる］［コピー］［貼り付け］はセッションがあるとき）
-            Command::TerminalOpen,
+            // 単位 #12（TF29）：未起動は［新しいターミナル］だけ（［閉じる］［コピー］［貼り付け］はセッションがあるとき）
+            Command::TerminalNew,
         ]
     );
 }
@@ -395,7 +389,7 @@ fn popup_enabled_set_for_this_unit() {
             "ターミナル(M)",
             "次の領域へ(F)",
             "前の領域へ(B)",
-            "ターミナルを開く(O)"
+            "新しいターミナル(N)"
         ]
     );
 }

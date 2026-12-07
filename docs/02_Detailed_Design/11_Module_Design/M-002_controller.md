@@ -51,7 +51,7 @@
 4. `FileSaveAs` の保存先が既存（自分のパス以外）→ SCR-009（C-005、仮置き S-44）。
 5. `TabClose`・`AppExit`・`TerminalClose`：M-016 の `TabCloseFlow`／`ExitFlow`／`TerminalCloseFlow` を作り、返る `Step`（確認ダイアログ・保存・ターミナル終了）を順に実行して応答を `on_answer` に返す。`Step::Terminate` では M-016 §4.3 の手順（ウィンドウ非表示 → ターミナル終了 → `ErrLog::flush` → `Recovery::shutdown_clean` → `PostQuitMessage`）を実行する。
 6. `TreeDelete`：SCR-012 → `platform.recycle().move_to_recycle()`（IF-004、STA ワーカー）→ `DeleteDone`：`Recycled` ならツリー更新、`CannotRecycle` なら SCR-013 → 承認でワーカーの完全削除（IF-009 §3.5）。
-7. `TerminalOpen`／`TerminalClose`：M-019 の `open`／`close_request`。実行中なら SCR-014（C-009）。
+7. `TerminalNew`／`TerminalClose`／`TerminalCloseId`／`TerminalActivate`／`TerminalNext`／`TerminalPrev`：`terminal_flow` の `Terminals`（`TermList<TermTab>` と M-019 の `Session` を持つ）を呼ぶ。追加は常に 1 つ加えて前面にする。閉じるときは対象の ID を覚え、実行中なら SCR-014（C-009）を出して、答えが来たときにその ID がまだあれば閉じる。IDE の終了の確認（C-002）は全ターミナルを合わせて 1 回（単位 #19）。
 8. `AppSettings`：SCR-004 をモーダル表示（M-025）。ダイアログからの `SettingsApply`／`SettingsReset` を M-013 で処理し、反映は §4.4。
 9. `ConflictKeep`／`ConflictReload`：M-012。
 10. `RecoveryRestore`／`RecoveryDiscard`／`RecoveryLater`：M-014（`RecoveryLater` は残りのエントリのロックを手放す：仮置き S-43）。
@@ -94,7 +94,7 @@ pub struct AppState {
     pub settings: Settings,
     pub tabs: Tabs,                        // M-010
     pub workspace: Option<Workspace>,      // M-011
-    pub terminal: Option<Session>,         // M-019（1 ウィンドウに 1 つ：ASM-110）
+    pub terminal: Option<Terminals>,       // M-019 の Session の並び（1 ウィンドウに複数：ASM-110。最初に開くまで None）
     pub recovery: Option<RecoveryState>,   // M-014（無効なら None）
     pub find: Option<FindState>,           // M-007
 }

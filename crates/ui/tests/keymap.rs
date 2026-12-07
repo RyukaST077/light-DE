@@ -311,8 +311,8 @@ fn k45_ctrl_shift_s_is_save_as_not_save() {
 }
 
 k!(
-    k46_undefined_ctrl_j_passes_to_view,
-    0x4A,
+    k46_undefined_ctrl_m_passes_to_view,
+    0x4D,
     "C",
     Editor,
     KeyAction::PassToView
@@ -326,25 +326,25 @@ k!(
 );
 // Ctrl+@ の代替（101 配列＋日本語 IME で Ctrl+@ が届かないため。M-034 §4.2）
 k!(
-    k48_ctrl_shift_oem3_toggles_terminal,
+    k48_ctrl_shift_oem3_is_new_terminal,
     0xC0,
     "CS",
     Editor,
-    run(ViewToggleTerminal)
+    run(TerminalNew)
 );
 k!(
-    k49_ctrl_shift_oem3_tree_toggles_terminal,
+    k49_ctrl_shift_oem3_tree_is_new_terminal,
     0xC0,
     "CS",
     Tree,
-    run(ViewToggleTerminal)
+    run(TerminalNew)
 );
 k!(
-    k50_ctrl_shift_oem3_terminal_toggles_terminal,
+    k50_ctrl_shift_oem3_terminal_is_new_terminal,
     0xC0,
     "CS",
     Terminal,
-    run(ViewToggleTerminal)
+    run(TerminalNew)
 );
 k!(
     k51_ctrl_t_terminal_goes_to_shell,
@@ -461,18 +461,18 @@ k!(
     run(TabNext)
 );
 k!(
-    k77_ctrl_pageup_terminal_prev_tab,
+    k77_ctrl_pageup_terminal_prev_terminal,
     0x21,
     "C",
     Terminal,
-    run(TabPrev)
+    run(TerminalPrev)
 );
 k!(
-    k78_ctrl_pagedown_terminal_next_tab,
+    k78_ctrl_pagedown_terminal_next_terminal,
     0x22,
     "C",
     Terminal,
-    run(TabNext)
+    run(TerminalNext)
 );
 k!(
     k79_ctrl_comma_editor_settings,
@@ -577,7 +577,7 @@ k!(
     0xC0,
     "CS",
     Terminal,
-    run(ViewToggleTerminal)
+    run(TerminalNew)
 );
 
 #[test]
@@ -677,6 +677,110 @@ fn bindings_are_unique_per_scope_and_chord() {
                 a.chord,
                 a.scope
             );
+        }
+    }
+}
+
+// ---- 019：複数ターミナルのキー（contracts/ui-app.md §1、R-09）。
+// ツリー・エディタ・ターミナル × 変換中・変換中でない、の組で確かめる。
+
+const AREAS: [Area; 3] = [Tree, Editor, Terminal];
+
+/// `want(area)` が変換中でない各領域の期待。変換中は領域によらずビューへ渡す。
+#[track_caller]
+fn matrix(vk: u16, mods: &str, want: impl Fn(Area) -> KeyAction) {
+    for area in AREAS {
+        check(vk, mods, area, false, want(area));
+        check(vk, mods, area, true, KeyAction::PassToView);
+    }
+}
+
+#[test]
+fn k100_ctrl_shift_oem3_is_new_terminal_everywhere() {
+    matrix(0xC0, "CS", |_| run(TerminalNew));
+}
+
+#[test]
+fn k101_ctrl_j_toggles_the_panel_everywhere() {
+    matrix(0x4A, "C", |_| run(ViewToggleTerminal));
+}
+
+#[test]
+fn k102_ctrl_oem3_still_toggles_the_panel_everywhere() {
+    matrix(0xC0, "C", |_| run(ViewToggleTerminal));
+}
+
+#[test]
+fn k103_ctrl_page_down_up_switch_terminals_only_in_the_terminal() {
+    matrix(0x22, "C", |a| {
+        run(if a == Terminal { TerminalNext } else { TabNext })
+    });
+    matrix(0x21, "C", |a| {
+        run(if a == Terminal { TerminalPrev } else { TabPrev })
+    });
+}
+
+#[test]
+fn k104_ctrl_tab_in_the_terminal_still_moves_the_editor_tabs() {
+    matrix(0x09, "C", |_| run(TabNext));
+    matrix(0x09, "CS", |_| run(TabPrev));
+}
+
+#[test]
+fn k105_shell_keys_next_to_the_new_ones_still_go_to_the_shell() {
+    // Ctrl+K（2 段階の先頭）・Ctrl+Shift+J・Ctrl+Alt+J・修飾の違う PageDown・Ctrl+Shift+PageDown
+    for (vk, mods) in [
+        (0x4B, "C"),
+        (0x4A, "CS"),
+        (0x4A, "CA"),
+        (0x4A, ""),
+        (0x22, ""),
+        (0x22, "CS"),
+        (0x22, "CA"),
+        (0x21, "CS"),
+    ] {
+        check(vk, mods, Terminal, false, KeyAction::PassToShell);
+    }
+}
+
+#[test]
+fn k106_new_keys_do_not_collide_with_the_two_stroke_keys() {
+    use ulide_ui::keymap::{CHORD_LEAD, chord2_lookup};
+    for (vk, mods) in [
+        (0x4A, "C"),
+        (0xC0, "CS"),
+        (0xC0, "C"),
+        (0x22, "C"),
+        (0x21, "C"),
+    ] {
+        assert_ne!(chord(vk, mods), CHORD_LEAD);
+        assert_eq!(chord2_lookup(chord(vk, mods)), None, "{vk:#X}");
+    }
+}
+
+#[test]
+fn k107_shortcut_texts_for_the_terminal_commands() {
+    use ulide_ui::keymap::shortcut_text;
+    assert_eq!(shortcut_text(TerminalNew).as_deref(), Some("Ctrl+Shift+@"));
+    // 開閉の表示は先頭の Ctrl+@ のまま
+    assert_eq!(shortcut_text(ViewToggleTerminal).as_deref(), Some("Ctrl+@"));
+    assert_eq!(
+        shortcut_text(TerminalNext).as_deref(),
+        Some("Ctrl+PageDown")
+    );
+    assert_eq!(shortcut_text(TerminalPrev).as_deref(), Some("Ctrl+PageUp"));
+}
+
+#[test]
+fn k108_next_and_prev_do_nothing_with_a_single_terminal() {
+    use ulide_ui::command::CommandContext;
+    for c in [TerminalNext, TerminalPrev] {
+        for (n, want) in [(0, false), (1, false), (2, true)] {
+            let cx = CommandContext {
+                terminal_count: n,
+                ..CommandContext::default()
+            };
+            assert_eq!(c.is_enabled(&cx), want, "{} n={n}", c.name());
         }
     }
 }

@@ -52,7 +52,7 @@ use crate::find_flow::{self, FindJob, FindMemory};
 use crate::goto_flow;
 use crate::recovery_flow::{Out, RECOVERY_TAG, RecoveryFlow, TIMER_SNAPSHOT};
 use crate::settings_flow;
-use crate::terminal_flow::{self, NowFn, TerminalState};
+use crate::terminal_flow::{self, NowFn, Terminals};
 use crate::tree_ops::{self, TreeOpState, TreeOpsAux};
 use crate::workers::{EntryKind, Job, Notify, RecoveryNote, Workers};
 use crate::workspace_flow::{self, WorkspaceState};
@@ -160,8 +160,8 @@ pub struct AppState {
     last_caret: Option<(RectDip, RectDip)>,
     /// 前回 `ImeControl::enable` に渡した値（platform の初期値は true：R-11）。
     ime_enabled: bool,
-    /// 持ち主のタブが閉じた変換の途中（`End` まで、届く `Commit` は捨てる：R-08）。
-    ime_orphan: bool,
+    /// 持ち主のタブ・ターミナルが閉じた変換の途中（`End` まで、届く `Commit` は捨てる：R-08、019 R-10）。
+    pub(crate) ime_orphan: bool,
     /// 検索・置換バー（単位 #7）。Ctrl+F／Ctrl+H で作り、閉じたら捨てる（起動時は `None`：原則 III）。
     pub find: Option<FindBar>,
     /// 前回の検索語・置換語・区別（セッション中だけ。ディスクに書かない：A-005）。
@@ -186,7 +186,7 @@ pub struct AppState {
     /// 開き直し中のタブの位置（読み込みが終わってタブを表示したときに戻す。失敗したら捨てる）。
     pub(crate) pending_restore: Option<ClosedTab>,
     /// ターミナル（単位 #12）。最初に開くまで `None`（起動に新しい処理を足さない：SC-009、TF01）。
-    pub(crate) terminal: Option<TerminalState>,
+    pub(crate) terminal: Option<Terminals>,
     /// ターミナルの疑似コンソール。`None` なら開かない（テスト・`with_pty` を呼ばない起動）。
     pub(crate) pty: Option<Arc<dyn Pty>>,
     /// 単調なマイクロ秒（`Session` の出力の時刻・ターミナルの描き直しの間隔。テストで差し替える）。
@@ -497,7 +497,8 @@ impl AppHandler {
     /// コマンドの有効・無効を決める文脈（メニュー・キー）。タブの状態から毎回作る。
     pub(crate) fn ctx(&self) -> CommandContext {
         let t = &self.state.tabs;
-        let (terminal_running, terminal_exited) = terminal_flow::ctx_flags(&self.state);
+        let (terminal_running, terminal_exited, terminal_count) =
+            terminal_flow::ctx_flags(&self.state);
         CommandContext {
             has_tabs: !t.is_empty(),
             active_read_only: t.active().is_some_and(|a| a.editor.read_only),
@@ -516,6 +517,7 @@ impl AppHandler {
             conflict_busy: t.active_id().is_some_and(|id| self.state.external.busy(id)),
             terminal_running,
             terminal_exited,
+            terminal_count,
         }
     }
 
@@ -892,18 +894,39 @@ impl AppHandler {
                 win.invalidate(None);
                 tree_ops::check_blur(self, win);
             }
-            // ［ターミナルを開く］：非表示なら表示してフォーカスをターミナルへ。未起動・終了済みなら開く
-            Command::TerminalOpen if terminal_flow::on_open_command(&mut self.state, win) => {
+            // ［新しいターミナル］・＋：非表示なら表示してフォーカスをターミナルへ。常に 1 つ加えて前面にする
+            Command::TerminalNew if terminal_flow::on_open_command(&mut self.state, win) => {
                 self.sync_view_rect();
                 self.update_status();
                 win.invalidate(None);
                 tree_ops::check_blur(self, win);
             }
-            // ［ターミナルを閉じる］：実行中なら C-009、そうでなければすぐ閉じる（パネルを隠す：TF22・TF23）
+            // ［ターミナルを閉じる］・タブの ×：実行中なら C-009、そうでなければすぐ閉じる
+            // （最後の 1 つならパネルを隠す：TF22・TF23）
             Command::TerminalClose if terminal_flow::on_close_command(&mut self.state, win) => {
                 self.sync_view_rect();
                 self.update_status();
                 tree_ops::check_blur(self, win);
+            }
+            Command::TerminalCloseId(id)
+                if terminal_flow::on_close_id(&mut self.state, win, id) =>
+            {
+                self.sync_view_rect();
+                self.update_status();
+                tree_ops::check_blur(self, win);
+            }
+            // 見出しのタブのクリック：前面を替える（レイアウトは変わらない。IME の位置だけ合わせる）
+            Command::TerminalActivate(id)
+                if terminal_flow::on_activate(&mut self.state, win, id) =>
+            {
+                self.sync_ime(win);
+            }
+            // Ctrl+PageDown／PageUp（ターミナル）：端では反対の端へ。1 つ以下なら何もしない（シェルにも渡らない）
+            Command::TerminalNext if terminal_flow::on_next(&mut self.state, win) => {
+                self.sync_ime(win);
+            }
+            Command::TerminalPrev if terminal_flow::on_prev(&mut self.state, win) => {
+                self.sync_ime(win);
             }
             // 拡張子から行コメントの記号を決める（無題・未対応の種類は何もしない：R-07）
             Command::EditToggleComment => {
@@ -1470,7 +1493,7 @@ impl AppHandler {
             return;
         }
         // ターミナルにフォーカスがあるとき：IME を有効にし、カーソルのセルの位置へ（値が変わったときだけ：TF10）
-        if st.shell.focus() == Area::Terminal && st.terminal.is_some() {
+        if st.shell.focus() == Area::Terminal && terminal_flow::has_front(st) {
             if !st.ime_enabled {
                 st.ime_enabled = true;
                 win.ime().enable(true);
@@ -1971,8 +1994,8 @@ impl WindowHandler for AppHandler {
             self.sync_ime(win);
             return;
         }
-        // ターミナルにフォーカスがあるとき（確定は UTF-8 でシェルへ：FR-036、TF09）
-        if terminal_flow::on_ime(&mut self.state, win, &ev) {
+        // ターミナルにフォーカスがあるとき（確定は UTF-8 でシェルへ：FR-036、TF09）。エディタで始めた変換は渡さない
+        if !self.state.view.is_composing() && terminal_flow::on_ime(&mut self.state, win, &ev) {
             self.sync_ime(win);
             return;
         }

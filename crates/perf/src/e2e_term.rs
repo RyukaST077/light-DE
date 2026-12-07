@@ -6,6 +6,9 @@
 //! 実行の単位：A＝E243〜E263（同じ IDE、ワークスペースなし）、B＝E246（ワークスペースあり）、C＝E264（IDE の終了）。
 //! 試験用の子（`termchild`）は、この道具の実行ファイルを一時フォルダへ写して呼ぶ（パスに空白・非 ASCII を含めない）。
 //! シェルのプロンプトは `PROMPT=$P$G`（環境変数で IDE に渡し、シェルが継ぐ）にそろえる。
+//!
+//! 019（複数ターミナルのタブ）：メニューは［新しいターミナル(N)］（Alt+T → N。常に 1 つ足す）。終了済みからの開き直しは無く、
+//! 終了済みのタブは残る。各手順は前の手順のターミナルを引きずらないよう、必要なときに `close_all` で並びを空にする。
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -40,7 +43,7 @@ pub const STEP_IDS: [&str; 22] = [
 pub(crate) const THEME_ENV: &str = "ULIDE_PERF_THEME";
 const WORKSPACE_ENV: &str = "ULIDE_PERF_WORKSPACE";
 /// perf からのターミナルの測定の入口（`WM_APP + 0x55`。wParam 1＝次の起動を失敗させる）
-const WM_PERF_TERM: u32 = WM_APP + 0x55;
+pub(crate) const WM_PERF_TERM: u32 = WM_APP + 0x55;
 /// スクロールバックの行数（FR-024）
 const SCROLLBACK: u64 = 10_000;
 /// スクロールバーの幅（DIP：`ulide_ui::editor_view::BAR_W`）
@@ -181,6 +184,54 @@ pub(crate) struct Term<'a> {
     pub(crate) home: String,
 }
 
+/// メニュー［ターミナル］の `key` の項目を実行する（Alt+T → キー）
+pub(crate) fn menu_item(ed: &Ed, key: VIRTUAL_KEY) -> Result<(), String> {
+    ed.fg()?;
+    input::chord(Mods::ALT, VK_T);
+    if !ed.wait_popup(true, 2000) {
+        return Err("the Terminal menu did not open".into());
+    }
+    input::tap(key);
+    Ok(())
+}
+
+/// 並びの要約（番号:状態。内容は出さない）
+pub(crate) fn tabs_brief(t: &TermInfo) -> String {
+    let v: Vec<String> = t
+        .tabs
+        .iter()
+        .map(|x| format!("{}:{}", x.number, x.state))
+        .collect();
+    format!("[{}] front {}", v.join(","), t.active_number)
+}
+
+/// すべてのターミナルを閉じる。実行中の確認（C-009）には［閉じる］（Alt+C）。閉じた数を返す
+pub(crate) fn close_all_terminals(ed: &Ed) -> Result<usize, String> {
+    let mut closed = 0;
+    for _ in 0..80 {
+        let f = ed.full()?;
+        if f.dialog_is("C-009") {
+            sleep(Duration::from_millis(150));
+            Answer::Alt(VK_C).send(&ed.ide);
+            ed.wait("C-009 closed", WAIT_MS, |f| f.dialog.is_none())?;
+            closed += 1;
+            continue;
+        }
+        let n = match &f.terminal {
+            Some(t) if !t.tabs.is_empty() => t.tabs.len(),
+            _ => return Ok(closed),
+        };
+        menu_item(ed, VK_C)?;
+        let f = ed.wait("a terminal closes or C-009 asks", WAIT_MS, |f| {
+            f.dialog_is("C-009") || f.terminal.as_ref().is_none_or(|t| t.tabs.len() < n)
+        })?;
+        if !f.dialog_is("C-009") {
+            closed += 1;
+        }
+    }
+    Err("could not close all terminals".into())
+}
+
 pub(crate) fn term(f: &Full) -> Result<&TermInfo, String> {
     f.terminal
         .as_ref()
@@ -279,18 +330,13 @@ impl<'a> Term<'a> {
         Ok(())
     }
 
-    /// メニュー［ターミナル］の `key` の項目
+    /// メニュー［ターミナル］の `key` の項目（［新しいターミナル(N)］は `VK_N`、［ターミナルを閉じる(C)］は `VK_C`）
     pub(crate) fn menu(&self, key: VIRTUAL_KEY) -> Result<(), String> {
-        self.ed.fg()?;
-        input::chord(Mods::ALT, VK_T);
-        if !self.ed.wait_popup(true, 2000) {
-            return Err("the Terminal menu did not open".into());
-        }
-        input::tap(key);
-        Ok(())
+        menu_item(&self.ed, key)
     }
 
-    /// パネルを表示してシェルの起動を待つ（すでに Running で表示中なら何もしない）
+    /// パネルを表示して前面のシェルのプロンプトを待つ（すでに Running で表示中なら何もしない）。
+    /// 019：終了済みからの開き直しは無い。前面が終了済み（または並びが空）のときは新しいターミナルを 1 つ足す
     pub(crate) fn ensure_open(&self) -> Result<TermInfo, String> {
         let t = self.ed.full()?.terminal;
         match t {
@@ -300,19 +346,30 @@ impl<'a> Term<'a> {
                 }
                 Ok(t)
             }
-            Some(t) if t.panel_visible && t.state != "running" => {
-                self.menu(VK_O)?;
+            // 起動の途中：足さずに待つ
+            Some(t) if t.panel_visible && t.state == "starting" => {
                 self.wait_prompt(&self.home, WAIT_MS)
             }
+            Some(t) if t.panel_visible => {
+                self.menu(VK_N)?;
+                self.wait_prompt(&self.home, WAIT_MS)
+            }
+            // 非表示または未起動：パネルの開閉（並びが空なら 1 つ起動し、あれば表示するだけ：MT04）
             _ => {
                 self.toggle()?;
                 let t = self.wait_t("the panel is shown", WAIT_MS, |t| t.panel_visible)?;
                 if t.state != "running" && t.state != "starting" {
-                    self.menu(VK_O)?;
+                    self.menu(VK_N)?;
                 }
                 self.wait_prompt(&self.home, WAIT_MS)
             }
         }
+    }
+
+    /// すべてのターミナルを閉じる（［ターミナルを閉じる(C)］を前面に繰り返す。実行中の確認 C-009 には［閉じる］で答える）。
+    /// 閉じた数を返す。並びが空ならパネルは非表示になっている（前のステップの状態に頼らないための片付け）
+    pub(crate) fn close_all(&self) -> Result<usize, String> {
+        close_all_terminals(&self.ed)
     }
 
     /// 本体のセル（行・桁）の中央の画面座標
@@ -1054,6 +1111,11 @@ fn e258(tm: &Term) -> R {
     let kept = t
         .row_hash
         .contains(&h(&format!("{}exit", prompt(&tm.home))));
+    // 019：前面のタブが「終了済み」で、タブは残っている（自動では閉じない：A-003）
+    let tab_exited = t
+        .tabs
+        .iter()
+        .any(|x| x.number == t.active_number && x.state == "exited");
     let ed = tm.editor_types()?;
     // Ctrl+S（開いている準備ファイル）で保存できる
     input::chord(Mods::CTRL, VK_S);
@@ -1061,12 +1123,13 @@ fn e258(tm: &Term) -> R {
         f.active_tab().is_some_and(|t| !t.dirty) && f.dialog.is_none()
     });
     let d = format!(
-        "exited after {ms} ms (code {:?}), header [終了済み] {}, last row is I-301 {last_ok}, output kept {kept}, {ed}, Ctrl+S {}",
+        "exited after {ms} ms (code {:?}), header [終了済み] {}, tab {} exited {tab_exited}, last row is I-301 {last_ok}, output kept {kept}, {ed}, Ctrl+S {}",
         t.exit_code,
         t.header_exited,
+        tabs_brief(&t),
         saved.is_ok()
     );
-    if t.exit_code == Some(0) && t.header_exited && last_ok && kept && saved.is_ok() {
+    if t.exit_code == Some(0) && t.header_exited && tab_exited && last_ok && kept && saved.is_ok() {
         Ok(d)
     } else {
         Err(d)
@@ -1074,15 +1137,21 @@ fn e258(tm: &Term) -> R {
 }
 
 fn e259(tm: &Term) -> R {
-    tm.menu(VK_O)?;
+    // 019：終了済み（E258）からの開き直しは無い。［新しいターミナル(N)］で別のタブが 1 つ加わる
+    let n0 = tm.t()?.tabs.len();
+    tm.menu(VK_N)?;
     let t = tm.wait_prompt(&tm.home, WAIT_MS)?;
     let t0 = Instant::now();
     kill_pid(t.shell_pid)?;
     let x = tm.wait_t("exited within 1 s", 1000, |t| t.state == "exited")?;
     let ms = t0.elapsed().as_millis();
     let ed = tm.editor_types()?;
-    let d = format!("exited after {ms} ms, code {:?}, {ed}", x.exit_code);
-    if x.exit_code == Some(1) {
+    let d = format!(
+        "tabs {n0} -> {}, exited after {ms} ms, code {:?}, {ed}",
+        x.tabs.len(),
+        x.exit_code
+    );
+    if x.exit_code == Some(1) && x.tabs.len() == n0 + 1 {
         Ok(d)
     } else {
         Err(d)
@@ -1090,18 +1159,31 @@ fn e259(tm: &Term) -> R {
 }
 
 fn e260(tm: &Term) -> R {
+    // 019：終了済みのタブは残り、新しいタブが加わる（古い出力は新しいタブに無く、古いタブの状態は exited のまま）
     let old = tm.t()?;
-    tm.menu(VK_O)?;
+    tm.menu(VK_N)?;
     let t = tm.wait_prompt(&tm.home, WAIT_MS)?;
     let stale = t
         .row_hash
         .iter()
         .any(|&x| x == h("[プロセスは終了しました（終了コード 1）]"));
+    let kept = t
+        .tabs
+        .iter()
+        .any(|x| x.shell_pid == old.shell_pid && x.state == "exited");
     let d = format!(
-        "pid {} -> {}, old output present {stale}",
-        old.shell_pid, t.shell_pid
+        "pid {} -> {}, tabs {} -> {}, old tab kept as exited {kept}, old output present in the new tab {stale}",
+        old.shell_pid,
+        t.shell_pid,
+        old.tabs.len(),
+        t.tabs.len()
     );
-    if t.shell_pid != old.shell_pid && t.shell_pid != 0 && !stale {
+    if t.shell_pid != old.shell_pid
+        && t.shell_pid != 0
+        && !stale
+        && kept
+        && t.tabs.len() == old.tabs.len() + 1
+    {
         Ok(d)
     } else {
         Err(d)
@@ -1120,6 +1202,9 @@ pub(crate) fn wait_gone(rec: &[(u32, String)], from: Instant) -> Vec<String> {
 }
 
 fn e261(tm: &Term) -> R {
+    // 019：E258〜E260 で終了済みのタブと新しいタブが残っている。閉じても最後の 1 つではパネルが隠れないので、
+    // 先にすべて閉じて、並びが空の状態（パネル非表示）から始める（前のステップの状態に頼らない）
+    tm.close_all()?;
     // (a) 何もしていないシェル：確認なし
     tm.ensure_open()?;
     let rec = tm.descendants();

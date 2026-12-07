@@ -197,7 +197,6 @@ mod tests {
         for k in [
             "[self-hosted, windows, perf]",
             "contents: write",
-            "schedule:",
             "workflow_dispatch:",
             "run --kind",
             "--push",

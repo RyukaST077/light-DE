@@ -1,14 +1,10 @@
-# 性能の自動測定（BAT-001：main への取り込みごと）と長時間試験（BAT-005：週 1 回）。FNC-037・038、M-037・M-038、ADR-016。
+# 性能の測定（BAT-001）と長時間試験（BAT-005）。どちらも手動で起動する（workflow_dispatch。2026-12-07 PO：
+# 基準機を普段の作業にも使うため、push や定期実行では起動しない）。FNC-037・038、M-037・M-038、ADR-016。
 # 自前ランナーは基準機（DEP-001）と兼用する（TBD-007：2026-12-04 PO 決定。測定中は基準機で他の作業をしない）。測定機の設定（perf-runner.toml）はリポジトリ外に置き、
 # ランナーの環境変数 PERF_RUNNER_CONFIG でパスを渡す（M-037 §4.4）。
 name: perf
 
 on:
-  push:
-    branches: [main]
-  schedule:
-    # 月曜 03:00 JST（日曜 18:00 UTC）に長時間試験
-    - cron: "0 18 * * 0"
   workflow_dispatch:
     inputs:
       kind:
@@ -29,7 +25,7 @@ jobs:
     runs-on: [self-hosted, windows, perf]
     timeout-minutes: 540
     env:
-      KIND: ${{ github.event_name == 'schedule' && 'soak' || github.event.inputs.kind || 'auto' }}
+      KIND: ${{ github.event.inputs.kind || 'auto' }}
     steps:
       - uses: actions/checkout@v4
         with:

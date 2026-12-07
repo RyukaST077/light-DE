@@ -9,7 +9,7 @@
 
 ## `.github/workflows/perf.yml`（自動測定：BAT-001、長時間試験：BAT-005）
 
-- トリガー：`push`（`main`）→ `auto`。`schedule: cron "0 18 * * 0"`（月曜 03:00 JST）→ `soak`。`workflow_dispatch`（入力 `kind`：auto／formal／soak）。
+- トリガー：`workflow_dispatch`（入力 `kind`：auto／formal／soak）だけ。`push`（`main`）と `schedule`（月曜 03:00 JST の soak）は 2026-12-07 の PO 判断で外した（基準機を普段の作業にも使うため）。
 - `runs-on: [self-hosted, windows, perf]`、`permissions: contents: write`（`perf-records` への push だけに使う）、`concurrency: { group: perf, cancel-in-progress: false }`。
 - 手順：checkout（`fetch-depth: 0`）→ `cargo build --release -p ulide-app -p ulide-perf` → `cargo xtask package --check` → `target/release/ulide-perf.exe run --kind <kind> --exe target/release/ulide.exe --package target/package --config $env:PERF_RUNNER_CONFIG --push --out target/ulide-perf/perf-record.jsonl` → 常に `actions/upload-artifact@v4`（`target/ulide-perf/perf-record.jsonl`）。
 - 測定機の設定のパスはランナーの環境変数 `PERF_RUNNER_CONFIG`（リポジトリ外：M-037 §4.4）。

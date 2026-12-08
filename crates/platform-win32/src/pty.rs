@@ -14,7 +14,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -43,7 +43,7 @@ use windows::Win32::System::Threading::{
 use windows_core::{PCWSTR, PWSTR};
 
 use crate::error::win32_code;
-use crate::job::WindowJob;
+use crate::job::Job;
 
 const THREAD_STACK: usize = 64 * 1024;
 const READ_CHUNK: usize = 64 * 1024;
@@ -214,14 +214,15 @@ fn create_pipe() -> Result<(OwnedHandle, OwnedHandle), PlatformError> {
     Ok((owned(r), owned(w)))
 }
 
-/// パイプ・疑似コンソール・プロセスを作り、ジョブに入れてから動かす（IF-001 §3.1 の手順 1〜5）。
+/// パイプ・疑似コンソール・プロセスを作り、ジョブ（外側 → 内側の順：R-01）に入れてから動かす（IF-001 §3.1 の手順 1〜5）。
 /// 失敗したときは作ったものをすべて閉じる（途中のものは RAII で落ちる）。
 fn launch(
     path: &Path,
     cwd: &Path,
     cols: u16,
     rows: u16,
-    job: &WindowJob,
+    outer: &Job,
+    inner: &Job,
 ) -> Result<Launched, PlatformError> {
     let (in_r, in_w) = create_pipe()?;
     let (out_r, out_w) = create_pipe()?;
@@ -289,17 +290,21 @@ fn launch(
     let process = owned(pi.hProcess);
     let thread = owned(pi.hThread);
 
-    // シェルが子プロセスを作る前にジョブへ入れてから動かす（ADR-008）。
-    let started = job.assign(handle_of(&process)).and_then(|()| {
-        // SAFETY: 作ったばかりの停止中のスレッド。
-        if unsafe { ResumeThread(handle_of(&thread)) } == u32::MAX {
-            Err(internal(0))
-        } else {
-            Ok(())
-        }
-    });
+    // シェルが子プロセスを作る前にジョブへ入れてから動かす（ADR-008）。入れ子：外側 → 内側（R-01）。
+    let started = outer
+        .assign(handle_of(&process))
+        .and_then(|()| inner.assign(handle_of(&process)))
+        .and_then(|()| {
+            // SAFETY: 作ったばかりの停止中のスレッド。
+            if unsafe { ResumeThread(handle_of(&thread)) } == u32::MAX {
+                Err(internal(0))
+            } else {
+                Ok(())
+            }
+        });
     if let Err(e) = started {
-        // SAFETY: 有効なプロセスのハンドル。動かす前なので子孫はいない。
+        // どの段で失敗しても、停止中のシェルを残さない（動かす前なので子孫はいない）。
+        // SAFETY: 有効なプロセスのハンドル。
         let _ = unsafe { TerminateProcess(handle_of(&process), 1) };
         return Err(e);
     }
@@ -337,7 +342,10 @@ struct Shared {
     /// 手動リセット：`ended`（または起動の失敗）の後に立つ。
     done: OwnedHandle,
     resize: Mutex<Option<PendingResize>>,
-    job: Arc<OnceLock<WindowJob>>,
+    /// 外側（ウィンドウ）のジョブ。全セッションで共有（`KILL_ON_JOB_CLOSE`）。
+    window_job: Arc<OnceLock<Job>>,
+    /// 内側（セッション）のジョブ。制限なし。数える・名前を取る・強制終了するのはこちらだけ（R-01）。
+    job: OnceLock<Job>,
     shell_pid: AtomicU32,
     /// `ended` の前に立つ。以後の `write` は捨てる（P4）。
     finished: AtomicBool,
@@ -362,7 +370,7 @@ struct TestProbe {
 }
 
 impl Shared {
-    fn new(job: Arc<OnceLock<WindowJob>>) -> Result<Self, PlatformError> {
+    fn new(window_job: Arc<OnceLock<Job>>) -> Result<Self, PlatformError> {
         Ok(Self {
             queue: Mutex::new(VecDeque::new()),
             ev_input: new_event(false)?,
@@ -370,7 +378,8 @@ impl Shared {
             ev_reader: new_event(true)?,
             done: new_event(true)?,
             resize: Mutex::new(None),
-            job,
+            window_job,
+            job: OnceLock::new(),
             shell_pid: AtomicU32::new(0),
             finished: AtomicBool::new(false),
             writing: AtomicBool::new(false),
@@ -457,9 +466,11 @@ fn report_spawned(ctx: &Ctx, live: &mut Live, r: Result<SpawnInfo, PlatformError
     lock(&ctx.sink).spawned(r);
 }
 
-/// 疑似コンソールを閉じ、シェルを `wait_ms` まで待ち、時間切れならジョブごと終了させる（R-04）。
+/// 疑似コンソールを閉じ、シェルを `wait_ms` まで待ち、時間切れならそのセッションのジョブごと終了させる（R-04）。
+/// `drain`（利用者が閉じたときだけ：R-02）なら、同じ期限の中で内側のジョブが空になるのも待ち、
+/// 残れば終了させる。数えられないときは、期限まで空でないものとして扱う。
 /// 読み取りスレッドの終了を待ってからハンドルを閉じる。強制終了したら `true`。
-fn teardown(ctx: &Ctx, live: &mut Live, wait_ms: u32) -> bool {
+fn teardown(ctx: &Ctx, live: &mut Live, wait_ms: u32, drain: bool) -> bool {
     #[cfg(test)]
     let t0 = Instant::now();
     drop(live.hpc.take()); // ClosePseudoConsole
@@ -470,15 +481,28 @@ fn teardown(ctx: &Ctx, live: &mut Live, wait_ms: u32) -> bool {
         .store((t0.elapsed().as_micros() as u64).max(1), Ordering::Release);
     drop(live.in_w.take());
 
+    let deadline = Instant::now() + Duration::from_millis(wait_ms as u64);
     let mut forced = false;
     if let Some(p) = &live.process {
+        let left = |d: Instant| d.saturating_duration_since(Instant::now()).as_millis() as u32;
         // 0 を渡されたら待たずに強制終了（PW07：強制終了の経路の確認用）。
-        if wait_ms == 0 || !wait_signaled(p, wait_ms) {
+        if wait_ms == 0 || !wait_signaled(p, left(deadline)) {
             if let Some(job) = ctx.shared.job.get() {
                 job.terminate(1);
             }
             forced = true;
             wait_signaled(p, 1_000);
+        } else if drain && let Some(job) = ctx.shared.job.get() {
+            // 残った子が自分で終わるのを、同じ期限まで 50 ms ごとに数えて待つ（閉じている間だけ）。
+            while job.process_count() != Some(0) {
+                let rest = deadline.saturating_duration_since(Instant::now());
+                if rest.is_zero() {
+                    job.terminate(1);
+                    forced = true;
+                    break;
+                }
+                thread::sleep(rest.min(Duration::from_millis(50)));
+            }
         }
     }
     // 戻らなければ切り離す（読み取りスレッドが自分のハンドルを閉じる）。
@@ -516,10 +540,14 @@ fn start_shell(ctx: &Ctx, live: &mut Live) -> Result<(), PlatformError> {
     } else {
         home_dir()
     };
-    if ctx.shared.job.get().is_none() {
-        let _ = ctx.shared.job.set(WindowJob::new()?);
+    if ctx.shared.window_job.get().is_none() {
+        let _ = ctx.shared.window_job.set(Job::kill_on_close()?);
     }
-    let job = ctx.shared.job.get().ok_or_else(|| internal(0))?;
+    let outer = ctx.shared.window_job.get().ok_or_else(|| internal(0))?;
+    if ctx.shared.job.get().is_none() {
+        let _ = ctx.shared.job.set(Job::plain()?);
+    }
+    let inner = ctx.shared.job.get().ok_or_else(|| internal(0))?;
     // 起動前に来た大きさの変更は起動に使う。
     let (cols, rows) = match lock(&ctx.shared.resize).take() {
         Some(p) => clamp_size(p.cols, p.rows),
@@ -529,7 +557,7 @@ fn start_shell(ctx: &Ctx, live: &mut Live) -> Result<(), PlatformError> {
         .last_resize
         .store((cols as u32) << 16 | rows as u32, Ordering::Relaxed);
 
-    let launched = launch(&path, &cwd, cols, rows, job)?;
+    let launched = launch(&path, &cwd, cols, rows, outer, inner)?;
     ctx.shared.shell_pid.store(launched.pid, Ordering::Release);
     live.hpc = Some(launched.hpc);
     live.process = Some(launched.process);
@@ -628,7 +656,7 @@ fn apply_resize(shared: &Shared, live: &Live) {
 fn control_run(ctx: &Ctx, live: &mut Live) -> Outcome {
     if let Err(e) = start_shell(ctx, live) {
         // 作った資源はすべて片付けてから結果を 1 回だけ届ける（P2）。
-        teardown(ctx, live, 0);
+        teardown(ctx, live, 0, false);
         report_spawned(ctx, live, Err(e));
         return Outcome::SpawnFailed;
     }
@@ -648,7 +676,7 @@ fn control_run(ctx: &Ctx, live: &mut Live) -> Outcome {
             1 => {
                 // 閉じる（R-04）
                 let wait = shared.close_wait_ms.load(Ordering::Acquire);
-                let forced = teardown(ctx, live, wait);
+                let forced = teardown(ctx, live, wait, true);
                 let reason = if forced {
                     EndReason::ForceKilled
                 } else {
@@ -659,7 +687,7 @@ fn control_run(ctx: &Ctx, live: &mut Live) -> Outcome {
             2 => {
                 // シェルが自ら終わった（P10）
                 let code = live.process.as_ref().map_or(0, exit_code);
-                teardown(ctx, live, CLOSE_WAIT_MS);
+                teardown(ctx, live, CLOSE_WAIT_MS, false);
                 return Outcome::Ended(PtyEnd {
                     reason: EndReason::Exited,
                     code: Some(code),
@@ -668,7 +696,7 @@ fn control_run(ctx: &Ctx, live: &mut Live) -> Outcome {
             3 => {
                 // 読み取りスレッドが先に終わった
                 if shared.reader_state.load(Ordering::Acquire) == READER_PANIC {
-                    teardown(ctx, live, 500);
+                    teardown(ctx, live, 500, false);
                     return Outcome::Ended(PtyEnd {
                         reason: EndReason::Panic,
                         code: None,
@@ -690,7 +718,7 @@ fn control_run(ctx: &Ctx, live: &mut Live) -> Outcome {
                         code: None,
                     }
                 };
-                teardown(ctx, live, CLOSE_WAIT_MS);
+                teardown(ctx, live, CLOSE_WAIT_MS, false);
                 return Outcome::Ended(end);
             }
             0 => {
@@ -700,7 +728,7 @@ fn control_run(ctx: &Ctx, live: &mut Live) -> Outcome {
             _ if w == WAIT_TIMEOUT => apply_resize(shared, live),
             _ => {
                 // WAIT_FAILED：続けられない
-                teardown(ctx, live, 500);
+                teardown(ctx, live, 500, false);
                 return Outcome::Ended(PtyEnd {
                     reason: EndReason::ReadError,
                     code: None,
@@ -718,7 +746,7 @@ fn control_main(ctx: Ctx) {
         Ok(Outcome::Ended(e)) => Some(e),
         Err(_) => {
             // P11：資源を片付けて ended(Panic)。起動の結果をまだ届けていなければ Err を 1 回だけ届ける。
-            let _ = catch_unwind(AssertUnwindSafe(|| teardown(&ctx, &mut live, 500)));
+            let _ = catch_unwind(AssertUnwindSafe(|| teardown(&ctx, &mut live, 500, false)));
             if live.reported {
                 Some(PtyEnd {
                     reason: EndReason::Panic,
@@ -742,13 +770,14 @@ fn control_main(ctx: Ctx) {
 // ---------------------------------------------------------------------------
 // 公開の型
 
-/// Win32 の `Pty`（M-026）。ジョブは 1 ウィンドウに 1 つで、最初の起動で制御スレッドが作る。
+/// Win32 の `Pty`（M-026）。外側のジョブは 1 ウィンドウに 1 つで、最初の起動で制御スレッドが作る。
+/// 内側のジョブはセッションごと（`Shared::job`：R-01）。
 pub struct Win32Pty {
-    job: Arc<OnceLock<WindowJob>>,
+    job: Arc<OnceLock<Job>>,
     /// 測定用（A-008）：次の起動を `Spawn`（`ERROR_FILE_NOT_FOUND`）で失敗させる。
     fail_next: AtomicBool,
-    /// 現在（または直近）のセッション。IDE の終了で待つため（`wait_active`）。
-    active: Mutex<Option<Arc<Shared>>>,
+    /// 生きているセッション。IDE の終了で待つため（`wait_all`：R-03）。`Weak` なので終わったものは持ち続けない。
+    sessions: Mutex<Vec<Weak<Shared>>>,
 }
 
 impl Default for Win32Pty {
@@ -762,7 +791,7 @@ impl Win32Pty {
         Self {
             job: Arc::new(OnceLock::new()),
             fail_next: AtomicBool::new(false),
-            active: Mutex::new(None),
+            sessions: Mutex::new(Vec::new()),
         }
     }
 
@@ -771,11 +800,19 @@ impl Win32Pty {
         self.fail_next.store(true, Ordering::Release);
     }
 
-    /// 現在のセッションが終わる（`ended` まで済む）まで最大 `ms` 待つ。無ければすぐ `true`。
-    /// IDE の終了のとき、メッセージループの後で呼ぶ（`PtyControl::wait` と同じ意味）。
-    pub fn wait_active(&self, ms: u32) -> bool {
-        let shared = lock(&self.active).clone();
-        shared.is_none_or(|s| wait_signaled(&s.done, ms))
+    /// 生きている全セッションが終わる（`ended` まで済む）まで、合計で最大 `ms` 待つ。無ければすぐ `true`（P14）。
+    /// IDE の終了のとき、全部に `close` を出した後で呼ぶ。片付けは各制御スレッドで並行して進むので、
+    /// 1 つの期限で順に待てば、全体の時間は最も遅い 1 つ分になる（R-03）。
+    pub fn wait_all(&self, ms: u32) -> bool {
+        let live: Vec<Arc<Shared>> = lock(&self.sessions)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        let deadline = Instant::now() + Duration::from_millis(ms as u64);
+        live.iter().all(|s| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            wait_signaled(&s.done, (left.as_micros() as u64).div_ceil(1000) as u32)
+        })
     }
 
     fn start_inner(&self, spec: PtySpec, sink: Box<dyn PtySink>) -> Result<Ctl, PlatformError> {
@@ -791,7 +828,12 @@ impl Win32Pty {
             .stack_size(THREAD_STACK)
             .spawn(move || control_main(ctx))
             .map_err(|_| internal(0))?;
-        *lock(&self.active) = Some(shared.clone());
+        {
+            // 消えたセッションの `Weak` を、起動のたびに除く（R-03）。
+            let mut sessions = lock(&self.sessions);
+            sessions.retain(|w| w.strong_count() > 0);
+            sessions.push(Arc::downgrade(&shared));
+        }
         Ok(Ctl {
             shared,
             thread: Some(thread),
@@ -852,7 +894,7 @@ impl PtyControl for Ctl {
     }
 
     fn child_names(&self, max: usize) -> Vec<String> {
-        let Some(ids) = self.shared.job.get().and_then(WindowJob::process_ids) else {
+        let Some(ids) = self.shared.job.get().and_then(Job::process_ids) else {
             return Vec::new();
         };
         let shell = self.shared.shell_pid.load(Ordering::Acquire);
@@ -918,7 +960,9 @@ mod tests {
     use std::ffi::OsString;
     use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
     use windows::Win32::Foundation::FILETIME;
-    use windows::Win32::System::Threading::{GetThreadTimes, PROCESS_TERMINATE};
+    use windows::Win32::System::Threading::{
+        GetThreadTimes, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    };
 
     /// ConPTY のテストは重いので 1 つずつ走らせる。
     static SERIAL: Mutex<()> = Mutex::new(());
@@ -1405,7 +1449,7 @@ mod tests {
         t.join().unwrap();
         assert!(!s.pump_until(Duration::from_millis(300), |s| s.ended.is_some()));
         assert!(s.ctl.process_count().is_none_or(|n| n == 0));
-        assert!(pty.wait_active(0));
+        assert!(pty.wait_all(0));
         // 次の起動は成功する（1 回だけ効く）
         let mut s2 = start_with(&pty, spec(), None, false);
         s2.wait_ready();
@@ -1490,16 +1534,237 @@ mod tests {
         assert_job_empty(&s.ctl);
     }
 
-    /// 追加：`wait_active` は現在のセッションの終了まで待つ。
+    // ---- 019-terminal-tabs（R-01・R-02・R-03）：セッションごとのジョブ ----
+
+    /// コンソールから離れた子（GUI の wscript。疑似コンソールを閉じても残る）が眠るだけのスクリプト。
+    fn detached_script() -> PathBuf {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("ulide_pw_{}_{n}.js", std::process::id()));
+        std::fs::write(&p, "WScript.Sleep(120000);").expect("write script");
+        p
+    }
+
+    /// `start` で離れた子を起動し、そのプロセス ID を返す（内側のジョブから、シェル以外を探す）。
+    fn start_detached(s: &mut Session, script: &Path, shell: u32) -> u32 {
+        s.ctl.write(
+            format!("start \"\" wscript //nologo \"{}\"\r\n", script.display()).into_bytes(),
+        );
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            s.pump_until(Duration::from_millis(50), |_| false);
+            let ids = s.ctl.shared.job.get().and_then(Job::process_ids);
+            if let Some(pid) = ids.and_then(|v| v.into_iter().find(|&p| p != shell)) {
+                return pid;
+            }
+            assert!(Instant::now() < end, "離れた子が起動しない");
+        }
+    }
+
+    fn wait_count(s: &mut Session, want: impl Fn(Option<usize>) -> bool, what: &str) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !want(s.ctl.process_count()) {
+            s.pump_until(Duration::from_millis(50), |_| false);
+            assert!(Instant::now() < end, "{what}: {:?}", s.ctl.process_count());
+        }
+    }
+
+    fn start_ping(s: &mut Session) {
+        s.ctl.write(b"ping -n 30 127.0.0.1\r\n".to_vec());
+        wait_count(s, |n| n >= Some(2), "ping が起動しない");
+    }
+
+    fn has_name(names: &[String], want: &str) -> bool {
+        names.iter().any(|n| n.eq_ignore_ascii_case(want))
+    }
+
+    /// PW20：2 つ起動、どちらも待機 → 両方の process_count が 1（R-01）。
     #[test]
-    fn wait_active_follows_session() {
+    fn pw20_two_idle_sessions_count_one_each() {
         let pty = Win32Pty::new();
-        assert!(pty.wait_active(0), "セッションが無ければ即 true");
+        let _g = serial();
+        let mut a = start_with(&pty, spec(), None, false);
+        let mut b = start_with(&pty, spec(), None, false);
+        a.wait_ready();
+        b.wait_ready();
+        assert_eq!(a.ctl.process_count(), Some(1));
+        assert_eq!(b.ctl.process_count(), Some(1));
+        for s in [&mut a, &mut b] {
+            s.ctl.write(b"exit\r\n".to_vec());
+            assert!(s.wait_ended(Duration::from_secs(5)).is_some());
+        }
+    }
+
+    /// PW21：A で ping、B は待機 → A は 2 以上で PING.EXE、B は 1 で名前なし。
+    #[test]
+    fn pw21_children_counted_per_session() {
+        let pty = Win32Pty::new();
+        let _g = serial();
+        let mut a = start_with(&pty, spec(), None, false);
+        let mut b = start_with(&pty, spec(), None, false);
+        a.wait_ready();
+        b.wait_ready();
+        start_ping(&mut a);
+        assert!(has_name(&a.ctl.child_names(3), "ping.exe"));
+        assert_eq!(b.ctl.process_count(), Some(1));
+        assert!(b.ctl.child_names(3).is_empty());
+        for s in [&a, &b] {
+            s.ctl.close();
+        }
+        for s in [&mut a, &mut b] {
+            assert!(s.wait_ended(Duration::from_secs(5)).is_some());
+        }
+    }
+
+    /// PW22：PW21 で A を強制終了の経路（待ち 0）で閉じる → A は 0、B は動き続けて echo に答える。
+    #[test]
+    fn pw22_force_kill_spares_other_session() {
+        let pty = Win32Pty::new();
+        let _g = serial();
+        let mut a = start_with(&pty, spec(), None, false);
+        let mut b = start_with(&pty, spec(), None, false);
+        a.wait_ready();
+        b.wait_ready();
+        start_ping(&mut a);
+        a.ctl.close_with_wait(0);
+        let e = a.wait_ended(Duration::from_secs(4)).expect("ended in 4s");
+        assert_eq!(e.reason, EndReason::ForceKilled);
+        assert_job_empty(&a.ctl);
+        assert_eq!(b.ctl.process_count(), Some(1), "B のシェルは生きている");
+        b.ctl.write(b"set P=PW2\r\necho %P%2_OK\r\n".to_vec());
+        assert!(
+            b.wait_text("PW22_OK", Duration::from_secs(5)),
+            "{}",
+            b.text()
+        );
+        assert!(b.ended.is_none());
+        b.ctl.write(b"exit\r\n".to_vec());
+        assert!(b.wait_ended(Duration::from_secs(5)).is_some());
+    }
+
+    /// PW23：A で離れた子を起動して閉じる → 4 秒以内に子も終わり、ForceKilled（R-02）。
+    #[test]
+    fn pw23_close_kills_detached_child() {
+        let pty = Win32Pty::new();
+        let _g = serial();
+        let script = detached_script();
+        let mut a = start_with(&pty, spec(), None, false);
+        let shell = a.wait_ready().shell_pid;
+        start_detached(&mut a, &script, shell);
+        a.ctl.close();
+        let e = a.wait_ended(Duration::from_secs(4));
+        let empty = a.ctl.process_count();
+        let _ = std::fs::remove_file(&script);
+        let e = e.expect("ended in 4s");
+        assert_eq!(e.reason, EndReason::ForceKilled);
+        assert_eq!(empty, Some(0));
+    }
+
+    /// PW24：A で同じ子を起動して exit → 子は残り、Exited。外側のジョブを閉じると終わる（R-01・R-02）。
+    #[test]
+    fn pw24_exit_leaves_child_until_outer_job_closes() {
+        let pty = Win32Pty::new();
+        let _g = serial();
+        let script = detached_script();
+        let mut a = start_with(&pty, spec(), None, false);
+        let shell = a.wait_ready().shell_pid;
+        let child = start_detached(&mut a, &script, shell);
+        // 終わるまで待つため、SYNCHRONIZE 付きで開いておく。
+        // SAFETY: 自分の試験が起動した子の PID を開くだけ。
+        let h = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, child) }
+            .map(owned)
+            .expect("OpenProcess");
+        a.ctl.write(b"exit\r\n".to_vec());
+        let e = a.wait_ended(Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(300));
+        let alive = !wait_signaled(&h, 0);
+        let count = a.ctl.process_count();
+        drop(a); // 取っ手とスレッドを片付ける
+        drop(pty); // 外側のジョブのハンドルが閉じる
+        let gone = wait_signaled(&h, 3_000);
+        if !gone {
+            // SAFETY: 自分の試験が起動した子。
+            let _ = unsafe { TerminateProcess(handle_of(&h), 1) };
+        }
+        let _ = std::fs::remove_file(&script);
+        assert_eq!(
+            e,
+            Some(PtyEnd {
+                reason: EndReason::Exited,
+                code: Some(0)
+            })
+        );
+        assert!(alive, "exit の後も子は残る（P13）");
+        assert_eq!(count, Some(1));
+        assert!(gone, "外側のジョブを閉じたら子が終わる（P15）");
+    }
+
+    /// PW25：3 つのうち最後の 1 つだけ終わっても false。残りにも close して wait_all → 1 つ分の時間で true（R-03）。
+    #[test]
+    fn pw25_wait_all_covers_all_sessions() {
+        let pty = Win32Pty::new();
+        let _g = serial();
+        let mut v: Vec<Session> = (0..3)
+            .map(|_| start_with(&pty, spec(), None, false))
+            .collect();
+        for s in &mut v {
+            s.wait_ready();
+        }
+        for s in &mut v {
+            start_ping(s);
+        }
+        // 最後に起動したものだけが終わっても、残りがある間は true にしない（直近の 1 つだけを待つ実装なら true になる）
+        v[2].ctl.close();
+        assert!(v[2].ctl.wait(4_000));
+        assert!(!pty.wait_all(200), "残りの 2 つが動いている");
+        let t0 = Instant::now();
+        for s in &v[..2] {
+            s.ctl.close();
+        }
+        assert!(pty.wait_all(4_000), "4 秒以内に全部終わる");
+        let took = t0.elapsed();
+        eprintln!("PW25: close ×2 → wait_all = {took:?}");
+        assert!(took < Duration::from_secs(4));
+        for s in &v {
+            assert!(s.ctl.wait(0), "wait_all の後は全部の done が立っている");
+        }
+        for s in &mut v {
+            assert!(s.wait_ended(Duration::from_secs(1)).is_some());
+        }
+    }
+
+    /// PW26：終わったセッションの後に起動 → sessions に古い項目が残らない（R-03）。
+    #[test]
+    fn pw26_sessions_pruned_on_start() {
+        let pty = Win32Pty::new();
+        let _g = serial();
+        let mut a = start_with(&pty, spec(), None, false);
+        a.wait_ready();
+        a.ctl.write(b"exit\r\n".to_vec());
+        assert!(a.wait_ended(Duration::from_secs(5)).is_some());
+        drop(a);
+        assert_eq!(
+            lock(&pty.sessions).len(),
+            1,
+            "終わっても次の起動までは残ってよい"
+        );
+        let mut b = start_with(&pty, spec(), None, false);
+        assert_eq!(lock(&pty.sessions).len(), 1, "古い項目は除かれる");
+        b.wait_ready();
+        b.ctl.write(b"exit\r\n".to_vec());
+        assert!(b.wait_ended(Duration::from_secs(5)).is_some());
+    }
+
+    /// 追加：`wait_all` は生きている全セッションの終了まで待つ。
+    #[test]
+    fn wait_all_follows_sessions() {
+        let pty = Win32Pty::new();
+        assert!(pty.wait_all(0), "セッションが無ければ即 true");
         let mut s = start(&pty);
         s.wait_ready();
-        assert!(!pty.wait_active(0));
+        assert!(!pty.wait_all(0));
         s.ctl.close();
-        assert!(pty.wait_active(5_000));
+        assert!(pty.wait_all(5_000));
         assert!(s.ended.is_some() || s.wait_ended(Duration::from_secs(1)).is_some());
     }
 }

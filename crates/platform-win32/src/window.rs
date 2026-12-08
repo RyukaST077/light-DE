@@ -74,6 +74,21 @@ pub(crate) fn initial_rect(work: (i32, i32, i32, i32), dpi: u32) -> (i32, i32, i
     (work.0 + (ww - w) / 2, work.1 + (wh - h) / 2, w, h)
 }
 
+/// ターミナル専用のウィンドウの既定の大きさ（DIP：020 R-09）。
+const TERM_W_DIP: i32 = 960;
+const TERM_H_DIP: i32 = 600;
+
+/// ターミナル専用のウィンドウの外形の大きさ `(w, h)` px：960 × 600 DIP。作業領域の 80% を超えない。
+/// `dpi` は作った後のウィンドウの DPI。
+pub(crate) fn term_window_size(work: (i32, i32, i32, i32), dpi: u32) -> (i32, i32) {
+    let dpi = if dpi == 0 { 96 } else { dpi as i32 };
+    let (ww, wh) = (work.2 - work.0, work.3 - work.1);
+    (
+        (TERM_W_DIP * dpi / 96).min(ww * 8 / 10).max(0),
+        (TERM_H_DIP * dpi / 96).min(wh * 8 / 10).max(0),
+    )
+}
+
 /// 矩形 DIP → 無効化する px 矩形（外側に丸める）。
 pub(crate) fn invalid_rect_px(r: RectDip, scale: f32) -> RECT {
     RECT {
@@ -1149,6 +1164,25 @@ impl Win32Window {
         dark: bool,
         fonts: &FontConfig,
     ) -> Result<Win32Window, PlatformError> {
+        Self::create_with(handler, dark, fonts, false)
+    }
+
+    /// ターミナル専用のウィンドウ（020 R-09）：位置は OS 任せ（`CW_USEDEFAULT`）、大きさは作った後の
+    /// ウィンドウの DPI で 960×600 DIP（作業領域の 80% まで）。表示の前に 1 回だけ合わせる。
+    pub fn create_terminal_window(
+        handler: Box<dyn WindowHandler>,
+        dark: bool,
+        fonts: &FontConfig,
+    ) -> Result<Win32Window, PlatformError> {
+        Self::create_with(handler, dark, fonts, true)
+    }
+
+    fn create_with(
+        handler: Box<dyn WindowHandler>,
+        dark: bool,
+        fonts: &FontConfig,
+        term_window: bool,
+    ) -> Result<Win32Window, PlatformError> {
         // DPI はウィンドウを作ってから確定する（作成直後に `set_dpi` する）
         let text = Rc::new(RefCell::new(
             TextEngine::with_fonts(96, fonts).map_err(internal)?,
@@ -1188,15 +1222,19 @@ impl Win32Window {
         });
         INNER.with(|c| *c.borrow_mut() = Some(inner.clone()));
         let win = Win32Window { inner };
-        win.create_window(dark)?;
+        win.create_window(dark, term_window)?;
         Ok(win)
     }
 
-    fn create_window(&self, dark: bool) -> Result<(), PlatformError> {
-        unsafe { self.create_window_unsafe(dark) }
+    fn create_window(&self, dark: bool, term_window: bool) -> Result<(), PlatformError> {
+        unsafe { self.create_window_unsafe(dark, term_window) }
     }
 
-    unsafe fn create_window_unsafe(&self, dark: bool) -> Result<(), PlatformError> {
+    unsafe fn create_window_unsafe(
+        &self,
+        dark: bool,
+        term_window: bool,
+    ) -> Result<(), PlatformError> {
         unsafe {
             let hinst = GetModuleHandleW(None).map_err(internal)?;
             let class = w!("ULIDE.Main");
@@ -1230,7 +1268,12 @@ impl Win32Window {
                 mi.rcWork.right,
                 mi.rcWork.bottom,
             );
-            let (x, y, w, h) = initial_rect(work, dx);
+            // 専用ウィンドウは位置も大きさも OS 任せで作り、DPI が決まってから大きさだけ合わせる
+            let (x, y, w, h) = if term_window {
+                (CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT)
+            } else {
+                initial_rect(work, dx)
+            };
 
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
@@ -1267,6 +1310,32 @@ impl Win32Window {
                     let _ = DestroyWindow(hwnd);
                 })?;
             *self.inner.renderer.borrow_mut() = Some(renderer);
+            if term_window {
+                // 作った後のウィンドウの DPI と、そのウィンドウのいるモニターの作業領域で 1 回だけ（表示の前）。
+                // `WM_SIZE` がその場で届いて最初のターミナルを起動するので、DPI と描画器の用意の後に行う
+                let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+                let mut mi = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let _ = GetMonitorInfoW(mon, &mut mi);
+                let work = (
+                    mi.rcWork.left,
+                    mi.rcWork.top,
+                    mi.rcWork.right,
+                    mi.rcWork.bottom,
+                );
+                let (w, h) = term_window_size(work, dpi);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    w,
+                    h,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
         }
         Ok(())
     }
@@ -1375,6 +1444,19 @@ mod tests {
         let (x, _, w, _) = initial_rect((-1920, 0, 0, 1080), 96);
         assert_eq!(w, 1536);
         assert_eq!(x, -1920 + 192);
+    }
+
+    #[test]
+    fn term_window_is_960x600_dip_within_80_percent() {
+        // 1920×1040・96 dpi：960×600（80% は 1536×832 なので収まる）
+        assert_eq!(term_window_size((0, 0, 1920, 1040), 96), (960, 600));
+        // 150%：1440×900 px（作業領域 3840×2120 の 80% の内側）
+        assert_eq!(term_window_size((0, 0, 3840, 2120), 144), (1440, 900));
+        // 小さい作業領域：80% で切る（左上が負でも幅・高さだけで決まる）
+        assert_eq!(term_window_size((-1024, 0, 0, 600), 96), (819, 480));
+        // DPI 0 は 96 とみなす。作業領域が空でも負にならない
+        assert_eq!(term_window_size((0, 0, 1920, 1040), 0), (960, 600));
+        assert_eq!(term_window_size((0, 0, 0, 0), 96), (0, 0));
     }
 
     #[test]

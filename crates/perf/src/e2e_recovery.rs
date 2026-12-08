@@ -41,7 +41,7 @@ const POLL_MS: u64 = 20;
 /// 「入力をやめて 6 秒」（退避は最後の編集の 5 秒後）
 const SNAP_MS: u64 = 6000;
 /// 退避・削除・走査を待つ上限
-const LONG_MS: u64 = 10_000;
+pub(crate) const LONG_MS: u64 = 10_000;
 /// ローテーションの 1 世代の大きさ（`ulide_core::errlog::GEN_LIMIT`）
 const GEN_LIMIT: usize = 500_000;
 /// `UltraLightIDE\` の下のフォルダ名
@@ -172,7 +172,7 @@ pub(crate) fn instances(area: &DataArea) -> Vec<PathBuf> {
 }
 
 /// インスタンスのフォルダがちょうど 1 つあること
-fn only_instance(area: &DataArea) -> Result<PathBuf, String> {
+pub(crate) fn only_instance(area: &DataArea) -> Result<PathBuf, String> {
     let v = instances(area);
     match v.as_slice() {
         [one] => Ok(one.clone()),
@@ -184,9 +184,9 @@ fn only_instance(area: &DataArea) -> Result<PathBuf, String> {
 }
 
 /// フォルダの直下のファイルの（大きさ、更新日時、内容のハッシュ）。`lock` のように読めないものはハッシュ None
-type Snap = BTreeMap<String, (u64, Option<SystemTime>, Option<u64>)>;
+pub(crate) type Snap = BTreeMap<String, (u64, Option<SystemTime>, Option<u64>)>;
 
-fn dir_snap(dir: &Path) -> Snap {
+pub(crate) fn dir_snap(dir: &Path) -> Snap {
     let mut m = Snap::new();
     let Ok(rd) = fs::read_dir(dir) else {
         return m;
@@ -211,7 +211,7 @@ fn dir_snap(dir: &Path) -> Snap {
 }
 
 /// 更新日時を除いた比べ方（名前・大きさ・ハッシュ）
-fn snap_content(s: &Snap) -> BTreeMap<String, (u64, Option<u64>)> {
+pub(crate) fn snap_content(s: &Snap) -> BTreeMap<String, (u64, Option<u64>)> {
     // `lock` は持ち主が生きている間は読めない（ハッシュ None）ので比べない
     s.iter()
         .filter(|(k, _)| *k != "lock")
@@ -560,7 +560,7 @@ fn press_discard(ed: &Ed) {
     }
 }
 
-fn press_later(ed: &Ed) {
+pub(crate) fn press_later(ed: &Ed) {
     pause(150);
     Answer::Esc.send(&ed.ide);
 }
@@ -580,7 +580,7 @@ pub(crate) fn wait_restored(ed: &Ed, tabs: usize) -> Result<Full, String> {
 }
 
 /// 確認が終わるまで（タブの数は問わない）
-fn wait_scan_done(ed: &Ed) -> Result<Full, String> {
+pub(crate) fn wait_scan_done(ed: &Ed) -> Result<Full, String> {
     wait_f(ed, LONG_MS, "the startup check finishes", |f| {
         f.dialog.is_none() && f.recovery.is_some_and(|r| r.scan_done)
     })
@@ -985,7 +985,7 @@ fn e214_with<'a>(ed: &'a Ed, pre: &'a [(String, u64)]) -> impl FnOnce() -> R + '
 // D：E215、E：E216
 
 /// 異常終了の跡を作る：`a.rs` を開いて編集して 6 秒 → 強制終了。（跡のフォルダ、跡のフォルダの状態）
-fn crash_with_edit(
+pub(crate) fn crash_with_edit(
     exe: &Path,
     shots: Option<&Path>,
     area: &DataArea,

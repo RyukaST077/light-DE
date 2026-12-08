@@ -301,6 +301,50 @@ impl Ide {
         self.process
     }
 
+    /// READY のイベントを未発信に戻す（020：専用ウィンドウが立てる READY を測るため。IDE が起動時に立てたものを消す）
+    pub fn reset_ready(&self) {
+        unsafe {
+            let _ = ResetEvent(self.event);
+        }
+    }
+
+    /// READY が立つのを待つ（プロセスが先に終了したら諦める）。立った時刻（QPC）、タイムアウト・終了なら None
+    pub fn wait_ready(&self, ms: u32) -> Option<i64> {
+        let r = unsafe { WaitForMultipleObjects(&[self.event, self.process], false, ms) };
+        let t = qpc();
+        (r == WAIT_OBJECT_0).then_some(t)
+    }
+
+    /// プロセスのハンドル数（TM19 の記録用）
+    pub fn handle_count(&self) -> Option<u32> {
+        let mut n = 0u32;
+        // SAFETY: 自分が持つプロセスのハンドルと、書き込み先のローカル変数
+        unsafe { GetProcessHandleCount(self.process, &mut n) }.ok()?;
+        Some(n)
+    }
+
+    /// 他のプロセスが起動した `pid` を、この道具の対象にする（020：IDE が開いた専用ウィンドウ）。ハンドルを持つので、
+    /// `Drop` が終わらせるのは記録した PID だけ（名前では終わらせない。PID の使い回しも起きない）。READY は持たない
+    pub fn attach(pid: u32, hwnd: HWND) -> Result<Ide, String> {
+        let access = PROCESS_SYNCHRONIZE
+            | PROCESS_TERMINATE
+            | PROCESS_QUERY_INFORMATION
+            | PROCESS_SET_INFORMATION;
+        // SAFETY: 値だけの引数。得たハンドルは `Ide` が閉じる
+        let process = unsafe { OpenProcess(access, false, pid) }
+            .map_err(|e| format!("OpenProcess({pid}): {e}"))?;
+        Ok(Ide {
+            process,
+            event: HANDLE::default(),
+            opened: HANDLE::default(),
+            pid,
+            hwnd,
+            ready_ms: 0.0,
+            ready_qpc: 0,
+            _appdata: None,
+        })
+    }
+
     /// `.opened` が立っているか
     pub fn opened_signaled(&self) -> bool {
         unsafe { WaitForSingleObject(self.opened, 0) == WAIT_OBJECT_0 }
@@ -442,6 +486,78 @@ impl Drop for Ide {
     }
 }
 
+struct MainCtx {
+    out: Vec<(u32, HWND, bool)>,
+}
+
+unsafe extern "system" fn main_cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+    let ctx = unsafe { &mut *(lp.0 as *mut MainCtx) };
+    let mut buf = [0u16; 32];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) }.max(0) as usize;
+    if String::from_utf16_lossy(&buf[..n]) == MAIN_CLASS {
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        ctx.out
+            .push((pid, hwnd, unsafe { IsWindowVisible(hwnd) }.as_bool()));
+    }
+    TRUE
+}
+
+/// クラス `ULIDE.Main` を持つすべてのトップレベルウィンドウ：（PID、ウィンドウ、表示中か）
+pub fn main_windows() -> Vec<(u32, HWND, bool)> {
+    let mut ctx = MainCtx { out: Vec::new() };
+    unsafe {
+        let _ = EnumWindows(Some(main_cb), LPARAM(&mut ctx as *mut MainCtx as isize));
+    }
+    ctx.out
+}
+
+/// 親プロセスが `parent` のプロセスが持つ `ULIDE.Main` のウィンドウ（020：IDE の子の専用ウィンドウ）
+pub fn child_main_windows(parent: u32) -> Vec<(u32, HWND, bool)> {
+    let procs = list_processes();
+    main_windows()
+        .into_iter()
+        .filter(|(pid, _, _)| {
+            procs
+                .iter()
+                .any(|(p, pp, _)| p == pid && *pp == parent && *p != parent)
+        })
+        .collect()
+}
+
+/// `known`（すでに見つけた PID）に無い、表示中のウィンドウ。無ければ None
+pub fn pick_new(known: &[u32], wins: &[(u32, HWND, bool)]) -> Option<(u32, HWND)> {
+    wins.iter()
+        .find(|(pid, _, visible)| *visible && !known.contains(pid))
+        .map(|(pid, hwnd, _)| (*pid, *hwnd))
+}
+
+/// 専用ウィンドウを直接起動するコマンドライン：`"<exe>" --terminal-window "<フォルダ>"`。
+/// 末尾の `\` は閉じの `"` を打ち消すので 2 倍にする（platform-win32 の `launcher` と同じ規則）
+pub fn term_window_cmdline(exe: &Path, dir: &str) -> String {
+    let trailing = dir.chars().rev().take_while(|&c| c == '\\').count();
+    format!(
+        "\"{}\" --terminal-window \"{dir}{}\"",
+        exe.display(),
+        "\\".repeat(trailing)
+    )
+}
+
+/// 専用ウィンドウを引数つきで直接起動し、READY を待つ（020 R-10：入力ログ・描画ログを使う測定は、IDE と
+/// 専用ウィンドウが同じファイルを壊し合うので、こちらで起動する）。環境変数は `launch_with_env` と同じ規則
+pub fn launch_term_window(
+    exe: &Path,
+    dir: &str,
+    extra_env: &[(&str, &str)],
+) -> Result<Ide, String> {
+    if !exe.exists() {
+        return Err(format!("exe not found: {}", exe.display()));
+    }
+    launch_cmdline_opts(&term_window_cmdline(exe, dir), extra_env, true)
+}
+
 /// 実行中のプロセスの一覧：(PID, 親 PID, 実行ファイル名)
 pub fn list_processes() -> Vec<(u32, u32, String)> {
     let mut out = Vec::new();
@@ -563,6 +679,30 @@ mod tests {
         assert!(has_localappdata(&[("localappdata", "x")]));
         assert!(!has_localappdata(&[("A", "x")]));
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn term_window_cmdline_quotes_and_doubles_trailing_backslashes() {
+        let exe = Path::new(r"C:\a b\ulide.exe");
+        assert_eq!(
+            term_window_cmdline(exe, r"C:\work dir"),
+            r#""C:\a b\ulide.exe" --terminal-window "C:\work dir""#
+        );
+        // 末尾の `\` は 2 倍にする（OS の分解で元に戻る）
+        assert_eq!(
+            term_window_cmdline(exe, r"C:\"),
+            r#""C:\a b\ulide.exe" --terminal-window "C:\\""#
+        );
+    }
+
+    #[test]
+    fn pick_new_skips_known_and_hidden() {
+        let h = HWND::default();
+        let wins = [(10, h, true), (20, h, false), (30, h, true)];
+        assert_eq!(pick_new(&[], &wins).map(|x| x.0), Some(10));
+        assert_eq!(pick_new(&[10], &wins).map(|x| x.0), Some(30));
+        assert_eq!(pick_new(&[10, 30], &wins), None);
+        assert_eq!(pick_new(&[], &[]), None);
     }
 
     #[test]

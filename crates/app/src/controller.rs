@@ -15,7 +15,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ulide_core::close_flow::{Answer, Step, TabCloseFlow};
@@ -25,9 +25,9 @@ use ulide_core::fileio::{SaveDecision, SaveTarget, plan_save};
 use ulide_core::settings::{LoadResult, Notice as SettingsNotice, Settings};
 use ulide_core::tabs::{TabId, TabView, Tabs};
 use ulide_core::{CoreError, EditCmd, EditOutcome, EditRejected, EditorState, Eol};
-use ulide_platform::ErrorKind;
 use ulide_platform::clock::{Clock, UtcClock};
 use ulide_platform::fs::{FsOps, Paths, Recycle};
+use ulide_platform::launch::WindowLauncher;
 use ulide_platform::pty::Pty;
 use ulide_platform::ui::{
     CursorShape, DialogRequest, DialogResult, Display, DocProbe, EditorProbe, FindProbe, ImeEvent,
@@ -35,6 +35,7 @@ use ulide_platform::ui::{
     PopupProbe, QuickOpenProbe, RectDip, Renderer, SettingsForm, SettingsProbe, SettingsReply,
     SizeDip, SyntaxProbe, TabProbeItem, TabsProbe, TimerId, TreeProbe, Window, WindowHandler,
 };
+use ulide_platform::{ErrorKind, PlatformError};
 use ulide_ui::editor_view::{ImeAction, TIMER_SYNTAX, notify_highlighter};
 use ulide_ui::messages::{self, BTN_DISCARD_CLOSE, BTN_SAVE_CLOSE, ConfirmId, FileOp};
 use ulide_ui::overlays::FIND_TIMER;
@@ -52,7 +53,7 @@ use crate::find_flow::{self, FindJob, FindMemory};
 use crate::goto_flow;
 use crate::recovery_flow::{Out, RECOVERY_TAG, RecoveryFlow, TIMER_SNAPSHOT};
 use crate::settings_flow;
-use crate::terminal_flow::{self, NowFn, TerminalState};
+use crate::terminal_flow::{self, NowFn, Terminals};
 use crate::tree_ops::{self, TreeOpState, TreeOpsAux};
 use crate::workers::{EntryKind, Job, Notify, RecoveryNote, Workers};
 use crate::workspace_flow::{self, WorkspaceState};
@@ -160,8 +161,8 @@ pub struct AppState {
     last_caret: Option<(RectDip, RectDip)>,
     /// 前回 `ImeControl::enable` に渡した値（platform の初期値は true：R-11）。
     ime_enabled: bool,
-    /// 持ち主のタブが閉じた変換の途中（`End` まで、届く `Commit` は捨てる：R-08）。
-    ime_orphan: bool,
+    /// 持ち主のタブ・ターミナルが閉じた変換の途中（`End` まで、届く `Commit` は捨てる：R-08、019 R-10）。
+    pub(crate) ime_orphan: bool,
     /// 検索・置換バー（単位 #7）。Ctrl+F／Ctrl+H で作り、閉じたら捨てる（起動時は `None`：原則 III）。
     pub find: Option<FindBar>,
     /// 前回の検索語・置換語・区別（セッション中だけ。ディスクに書かない：A-005）。
@@ -186,11 +187,19 @@ pub struct AppState {
     /// 開き直し中のタブの位置（読み込みが終わってタブを表示したときに戻す。失敗したら捨てる）。
     pub(crate) pending_restore: Option<ClosedTab>,
     /// ターミナル（単位 #12）。最初に開くまで `None`（起動に新しい処理を足さない：SC-009、TF01）。
-    pub(crate) terminal: Option<TerminalState>,
+    pub(crate) terminal: Option<Terminals>,
     /// ターミナルの疑似コンソール。`None` なら開かない（テスト・`with_pty` を呼ばない起動）。
     pub(crate) pty: Option<Arc<dyn Pty>>,
     /// 単調なマイクロ秒（`Session` の出力の時刻・ターミナルの描き直しの間隔。テストで差し替える）。
     pub(crate) term_now: NowFn,
+    /// ターミナル専用のウィンドウの作業フォルダ（020）。`Some` なら専用。空ならホーム。
+    pub(crate) term_cwd: Option<PathBuf>,
+    /// 専用ウィンドウの状態（最初の起動の後・閉じる途中。IDE では使わない）。
+    pub(crate) term_life: terminal_flow::WindowLife,
+    /// 新しいターミナルウィンドウの起動口。`None`（テスト）なら何もしない。
+    pub(crate) launcher: Option<Arc<dyn WindowLauncher>>,
+    /// 起動の失敗（別スレッドから積み、`notified` で取り出して E-302）。
+    pub(crate) launch_errors: Arc<Mutex<Vec<PlatformError>>>,
 }
 
 impl AppState {
@@ -325,6 +334,10 @@ impl AppState {
             terminal: None,
             pty: None,
             term_now: terminal_flow::default_now(),
+            term_cwd: None,
+            term_life: terminal_flow::WindowLife::default(),
+            launcher: None,
+            launch_errors: Arc::default(),
         }
     }
 }
@@ -375,13 +388,30 @@ impl AppHandler {
 
     /// 起動時に読んだ設定を取り込む。起動時の無題タブの新規改行コードも設定に合わせる。
     pub fn with_settings(mut self, loaded: LoadResult, load_us: u32) -> Self {
-        if loaded.settings.new_file_eol != Eol::Lf {
+        // 専用ウィンドウのタブは空のまま（呼ぶ順序に関係なく無題を作らない：020）
+        if loaded.settings.new_file_eol != Eol::Lf && self.state.term_cwd.is_none() {
             // この時点のタブは起動直後の無題 1 つだけなので、作り直すのが最も単純
             self.state.tabs = Tabs::with_startup(loaded.settings.new_file_eol);
         }
         self.state.settings = loaded.settings;
         self.state.settings_notice = loaded.notice;
         self.state.settings_stats.load_us = load_us;
+        self
+    }
+
+    /// ターミナル専用のウィンドウにする（020 R-01）。`cwd` が作業フォルダ（空ならホーム）。エディタのタブは
+    /// 空で、最初の `resized` でターミナルを 1 つ起動する。`Shell` もこの形のものに替える。
+    pub fn with_terminal_window(mut self, cwd: PathBuf) -> Self {
+        let st = &mut self.state;
+        st.shell = Shell::new_terminal_only(st.shell.theme());
+        st.tabs = Tabs::empty();
+        st.term_cwd = Some(cwd);
+        self
+    }
+
+    /// 新しいターミナルウィンドウの起動口を渡す（製品は `Win32Launcher`。020）。
+    pub fn with_launcher(mut self, launcher: Arc<dyn WindowLauncher>) -> Self {
+        self.state.launcher = Some(launcher);
         self
     }
 
@@ -497,7 +527,8 @@ impl AppHandler {
     /// コマンドの有効・無効を決める文脈（メニュー・キー）。タブの状態から毎回作る。
     pub(crate) fn ctx(&self) -> CommandContext {
         let t = &self.state.tabs;
-        let (terminal_running, terminal_exited) = terminal_flow::ctx_flags(&self.state);
+        let (terminal_running, terminal_exited, terminal_count) =
+            terminal_flow::ctx_flags(&self.state);
         CommandContext {
             has_tabs: !t.is_empty(),
             active_read_only: t.active().is_some_and(|a| a.editor.read_only),
@@ -516,6 +547,7 @@ impl AppHandler {
             conflict_busy: t.active_id().is_some_and(|id| self.state.external.busy(id)),
             terminal_running,
             terminal_exited,
+            terminal_count,
         }
     }
 
@@ -524,6 +556,11 @@ impl AppHandler {
     /// 無効化する。タブが無いときのタイトルは製品名だけ（A-006）。タブバーは触らない（`tabs_sync`）。
     pub(crate) fn sync_doc(&mut self, win: &dyn Window, invalidate: bool) {
         let st = &mut self.state;
+        // 専用ウィンドウのタイトルは前面のターミナルから決める（ステータスバーは無い：020）
+        if st.term_cwd.is_some() {
+            terminal_flow::sync_title(st, win);
+            return;
+        }
         let (doc, title) = match st.tabs.active() {
             Some(t) => {
                 let d = t.display();
@@ -892,18 +929,39 @@ impl AppHandler {
                 win.invalidate(None);
                 tree_ops::check_blur(self, win);
             }
-            // ［ターミナルを開く］：非表示なら表示してフォーカスをターミナルへ。未起動・終了済みなら開く
-            Command::TerminalOpen if terminal_flow::on_open_command(&mut self.state, win) => {
+            // ［新しいターミナル］・＋：非表示なら表示してフォーカスをターミナルへ。常に 1 つ加えて前面にする
+            Command::TerminalNew if terminal_flow::on_open_command(&mut self.state, win) => {
                 self.sync_view_rect();
                 self.update_status();
                 win.invalidate(None);
                 tree_ops::check_blur(self, win);
             }
-            // ［ターミナルを閉じる］：実行中なら C-009、そうでなければすぐ閉じる（パネルを隠す：TF22・TF23）
+            // ［ターミナルを閉じる］・タブの ×：実行中なら C-009、そうでなければすぐ閉じる
+            // （最後の 1 つならパネルを隠す：TF22・TF23）
             Command::TerminalClose if terminal_flow::on_close_command(&mut self.state, win) => {
                 self.sync_view_rect();
                 self.update_status();
                 tree_ops::check_blur(self, win);
+            }
+            Command::TerminalCloseId(id)
+                if terminal_flow::on_close_id(&mut self.state, win, id) =>
+            {
+                self.sync_view_rect();
+                self.update_status();
+                tree_ops::check_blur(self, win);
+            }
+            // 見出しのタブのクリック：前面を替える（レイアウトは変わらない。IME の位置だけ合わせる）
+            Command::TerminalActivate(id)
+                if terminal_flow::on_activate(&mut self.state, win, id) =>
+            {
+                self.sync_ime(win);
+            }
+            // Ctrl+PageDown／PageUp（ターミナル）：端では反対の端へ。1 つ以下なら何もしない（シェルにも渡らない）
+            Command::TerminalNext if terminal_flow::on_next(&mut self.state, win) => {
+                self.sync_ime(win);
+            }
+            Command::TerminalPrev if terminal_flow::on_prev(&mut self.state, win) => {
+                self.sync_ime(win);
             }
             // 拡張子から行コメントの記号を決める（無題・未対応の種類は何もしない：R-07）
             Command::EditToggleComment => {
@@ -931,13 +989,25 @@ impl AppHandler {
             Command::TabReopenClosed => self.reopen_closed_tab(win),
             Command::TerminalCopy => terminal_flow::copy(&mut self.state, win),
             Command::TerminalPaste => terminal_flow::paste_clipboard(&mut self.state, win),
+            // 新しいターミナルウィンドウ：依頼を 1 回出すだけ（パネル・フォーカス・タブは変えない：020）
+            Command::TerminalNewWindow => terminal_flow::new_window(&mut self.state, win),
             _ => {}
+        }
+        self.close_term_window_if_empty(win);
+    }
+
+    /// 専用ウィンドウで、最後のターミナルが無くなったらウィンドウを閉じる（020 R-07）。コマンドと
+    /// ダイアログの答えの後の 1 か所。確認（C-009）には答え済みなので、終了の確認（C-002）は重ねない。
+    fn close_term_window_if_empty(&mut self, win: &dyn Window) {
+        if terminal_flow::window_should_close(&self.state) {
+            self.close(win, false);
         }
     }
 
     /// ワーカーを止めてからウィンドウを閉じる（確認は `exit_flow` が済ませている）。
     /// `discard`：「保存せずに終了」。退避を残さず自分のフォルダを消す（BRL-006）。
     pub(crate) fn close(&mut self, win: &dyn Window, discard: bool) {
+        self.state.term_life = terminal_flow::WindowLife::Closing; // 専用ウィンドウが 2 回閉じないように
         self.state.watch.shutdown();
         // 実行中のターミナルへ終了を頼む（待つのは `main` のループの後：A-006、TF28）
         terminal_flow::shutdown(&mut self.state);
@@ -1470,7 +1540,7 @@ impl AppHandler {
             return;
         }
         // ターミナルにフォーカスがあるとき：IME を有効にし、カーソルのセルの位置へ（値が変わったときだけ：TF10）
-        if st.shell.focus() == Area::Terminal && st.terminal.is_some() {
+        if st.shell.focus() == Area::Terminal && terminal_flow::has_front(st) {
             if !st.ime_enabled {
                 st.ime_enabled = true;
                 win.ime().enable(true);
@@ -1562,24 +1632,27 @@ impl WindowHandler for AppHandler {
         // バーの入力欄にフォーカスがある間は、エディタのキャレットを出さない（`focused` を false に）
         let focused =
             st.shell.focus() == Area::Editor && st.find.as_ref().is_none_or(|b| b.focus.is_none());
-        // 本文が左へはみ出してもツリー等を汚さないよう、背景 → 本文 → 周りの領域の順に描く
-        st.shell.paint_editor_base(r, dirty);
-        match st.tabs.active_mut() {
-            Some(tab) => {
-                st.view.paint(
-                    r,
-                    win.shaper(),
-                    &tab.editor,
-                    &mut tab.highlighter,
-                    st.find.as_ref().and_then(FindBar::highlights),
-                    theme,
-                    dirty,
-                    focused,
-                );
-                // 予算切れの行があれば、続きの解析を予約する（R-11）
-                st.view.schedule_syntax(win);
+        // 本文が左へはみ出してもツリー等を汚さないよう、背景 → 本文 → 周りの領域の順に描く。
+        // 専用ウィンドウにエディタは無いので、本文も案内も描かない（020）
+        if st.term_cwd.is_none() {
+            st.shell.paint_editor_base(r, dirty);
+            match st.tabs.active_mut() {
+                Some(tab) => {
+                    st.view.paint(
+                        r,
+                        win.shaper(),
+                        &tab.editor,
+                        &mut tab.highlighter,
+                        st.find.as_ref().and_then(FindBar::highlights),
+                        theme,
+                        dirty,
+                        focused,
+                    );
+                    // 予算切れの行があれば、続きの解析を予約する（R-11）
+                    st.view.schedule_syntax(win);
+                }
+                None => st.view.paint_empty(r, theme, dirty), // タブが 0 個の案内（A-006）
             }
-            None => st.view.paint_empty(r, theme, dirty), // タブが 0 個の案内（A-006）
         }
         // 検索・置換バーは本文の後・周りの領域（`paint_chrome`）の前（実装の要点 6）
         if let Some(bar) = st.find.as_mut()
@@ -1614,15 +1687,24 @@ impl WindowHandler for AppHandler {
         workspace_flow::fire_perf_workspace(self, win);
         self.fire_perf_open(win);
         // 退避の跡の確認も最初の描画の後に 1 回だけ（`stat` 1 回。あれば走査をワーカーへ：R-04）
-        let out = self.state.recovery.after_first_paint();
-        self.apply_recovery(out, win);
+        // 専用ウィンドウは退避に触らない（020 R-08）
+        if self.state.term_cwd.is_none() {
+            let out = self.state.recovery.after_first_paint();
+            self.apply_recovery(out, win);
+        }
     }
 
     fn resized(&mut self, win: &dyn Window, size: SizeDip) {
         self.state.shell.set_client_size(size);
         self.sync_view_rect();
-        goto_flow::relayout(self, win);
-        self.state.view.ensure_metrics(win.shaper());
+        let term_window = self.state.term_cwd.is_some();
+        if term_window {
+            // 専用ウィンドウ：最初の大きさでターミナルを 1 つ起動する（描画の前。2 回目以降は何もしない：R-06）
+            terminal_flow::start_window(&mut self.state, win);
+        } else {
+            goto_flow::relayout(self, win);
+            self.state.view.ensure_metrics(win.shaper());
+        }
         if !self.state.tabs_synced {
             self.tabs_sync(win, false); // 起動時のタブを最初に 1 回だけタブバーへ渡す
         }
@@ -1971,8 +2053,8 @@ impl WindowHandler for AppHandler {
             self.sync_ime(win);
             return;
         }
-        // ターミナルにフォーカスがあるとき（確定は UTF-8 でシェルへ：FR-036、TF09）
-        if terminal_flow::on_ime(&mut self.state, win, &ev) {
+        // ターミナルにフォーカスがあるとき（確定は UTF-8 でシェルへ：FR-036、TF09）。エディタで始めた変換は渡さない
+        if !self.state.view.is_composing() && terminal_flow::on_ime(&mut self.state, win, &ev) {
             self.sync_ime(win);
             return;
         }
@@ -2042,7 +2124,11 @@ impl WindowHandler for AppHandler {
     fn dpi_changed(&mut self, win: &dyn Window, _dpi: u32) {
         // UI フォントの測定値とエディタの測定値を取り直す（R-07）。状態は保つ
         self.state.shell.dpi_changed();
-        self.state.view.dpi_changed(win); // 全体を無効化する
+        if self.state.term_cwd.is_some() {
+            win.invalidate(None); // 専用ウィンドウにエディタは無い
+        } else {
+            self.state.view.dpi_changed(win); // 全体を無効化する
+        }
         terminal_flow::dpi_changed(&mut self.state, win); // セルを測り直し、桁数・行数が変われば resize（TV19）
         self.sync_ime(win);
     }
@@ -2270,6 +2356,9 @@ impl WindowHandler for AppHandler {
     /// 同期に書く（ドキュメント済みの I/O の例外）。戻れば win32 が `TRUE` を返す。
     fn session_ending(&mut self, win: &dyn Window) {
         let st = &mut self.state;
+        if st.term_cwd.is_some() {
+            return; // 専用ウィンドウは退避に触らない（020 R-08）
+        }
         let now = st.recovery.now();
         let out = st.recovery.session_ending(&st.tabs, now, win, &*st.clock);
         self.apply_recovery(out, win);
@@ -2306,6 +2395,7 @@ impl WindowHandler for AppHandler {
             self.sync_view_rect();
             self.update_status();
             self.sync_ime(win);
+            self.close_term_window_if_empty(win); // E-301 の OK・C-009 の後（専用ウィンドウ）
             return;
         }
         // フォルダ選択・E-201（単位 #8：tag 9・10）
@@ -2382,6 +2472,7 @@ impl WindowHandler for AppHandler {
                 break;
             }
         }
+        terminal_flow::on_launch_errors(&mut self.state, win); // 新しいウィンドウの起動の失敗（E-302）
         // ターミナルのイベントと出力の知らせ（ターミナルが無ければ何もしない：TF01）
         if terminal_flow::on_notified(&mut self.state, win)
             && self.state.shell.focus() == Area::Terminal

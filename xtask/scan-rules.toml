@@ -28,8 +28,8 @@ reason = "レジストリへの書き込み禁止（読み取りのみ）"
 [rules.process-exec]
 prefix = ["ShellExecute", "CreateProcess"]
 ident = ["WinExec"]
-allow = ["crates/platform-win32/src/pty.rs", "crates/perf/**"]
-reason = "外部プロセスの起動は ConPTY（pty.rs）に限る"
+allow = ["crates/platform-win32/src/pty.rs", "crates/platform-win32/src/launcher.rs", "crates/perf/**"]
+reason = "プロセスの起動は ConPTY（pty.rs）と、新しいターミナルウィンドウでの製品自身の起動（launcher.rs：BRL-017）に限る"
 
 [rules.network]
 path = ["std::net"]

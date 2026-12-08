@@ -114,10 +114,12 @@ pub fn encode(vk: u16, ctrl: bool, shift: bool, alt: bool, app_cursor: bool) -> 
                 csi(Some(1), m, fin)
             })
         }
-        // F5、F7〜F9、F11、F12（F6・F10 は IDE：KC10）。
-        0x74 | 0x76..=0x78 | 0x7A | VK_F12 => {
+        // F5〜F9、F11、F12。IDE の F6・Shift+F6 は表（領域の移動）が先に処理し、ここへ来るのは専用ウィンドウ
+        // （020 FR-007）。F10 はメニュー（KC10）。
+        0x74..=0x78 | 0x7A | VK_F12 => {
             let n = match vk {
                 0x74 => 15,
+                0x75 => 17,
                 0x76 => 18,
                 0x77 => 19,
                 0x78 => 20,
@@ -230,8 +232,9 @@ mod tests {
     }
 
     #[test]
-    fn kc10_f6_f10_none() {
-        assert_eq!(plain(0x75), None);
+    fn kc10_f6_is_encoded_and_f10_is_not() {
+        assert_eq!(plain(0x75), some(b"\x1b[17~"));
+        assert_eq!(e(0x75, false, true, false, false), some(b"\x1b[17;2~"));
         assert_eq!(plain(0x79), None);
     }
 

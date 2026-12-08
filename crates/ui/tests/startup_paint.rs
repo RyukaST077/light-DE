@@ -1,9 +1,10 @@
 //! 起動直後の描画（T021）。`RecordingRenderer` で描画命令を確認する。
 
-use ulide_platform::fake::{DrawOp, RecordingRenderer};
+use ulide_platform::fake::{DrawOp, FakeShaper, RecordingRenderer};
 use ulide_platform::ui::{PointDip, RectDip, SizeDip};
 use ulide_ui::command::Command;
 use ulide_ui::messages;
+use ulide_ui::shell::TermTabItem;
 use ulide_ui::theme::LIGHT;
 use ulide_ui::{Area, Shell};
 
@@ -261,24 +262,33 @@ fn tv02_heading_is_default_then_shell_name_then_exited_tag() {
     assert!(tx(&ops).contains(&messages::TERMINAL_HEADING.to_string()));
     assert!(!tx(&ops).contains(&messages::TERMINAL_EXITED_TAG.to_string()));
 
-    // Running／Starting：名前だけ
-    s.set_terminal_header(Some("cmd.exe".to_string()), false);
+    // Running／Starting：「1: cmd.exe」だけ（見出しの既定の文言は出ない）
+    let item = |exited| {
+        vec![TermTabItem {
+            id: 1,
+            label: "1: cmd.exe".to_string(),
+            exited,
+        }]
+    };
+    assert_eq!(
+        s.set_terminal_tabs(&FakeShaper, item(false), Some(1)),
+        Some(hd)
+    );
     let ops = paint(&mut s, full());
-    assert!(tx(&ops).contains(&"ターミナル — cmd.exe".to_string()));
+    assert!(tx(&ops).contains(&"1: cmd.exe".to_string()));
     assert!(!tx(&ops).contains(&messages::TERMINAL_HEADING.to_string()));
     assert!(!tx(&ops).contains(&messages::TERMINAL_EXITED_TAG.to_string()));
 
-    // Exited：右端に「[終了済み]」
-    s.set_terminal_header(Some("cmd.exe".to_string()), true);
+    // Exited：同じタブの内側に「[終了済み]」
+    s.set_terminal_tabs(&FakeShaper, item(true), Some(1));
     let ops = paint(&mut s, full());
-    assert!(tx(&ops).contains(&"ターミナル — cmd.exe".to_string()));
+    assert!(tx(&ops).contains(&"1: cmd.exe".to_string()));
     let (_, o) = *texts(&ops)
         .iter()
         .find(|(s, _)| *s == messages::TERMINAL_EXITED_TAG)
         .expect("終了済みの印");
-    // RecordingRenderer：1 文字 7 DIP。右余白 8 DIP で右寄せ
-    let w = messages::TERMINAL_EXITED_TAG.chars().count() as f32 * 7.0;
-    assert_eq!(o.x, hd.right() - 8.0 - w);
+    let tab = s.termbar_probe().tabs[0].1;
+    assert!(o.x > tab.x && o.x < tab.right() && o.y >= hd.y && o.y < hd.bottom());
 }
 
 #[test]

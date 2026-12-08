@@ -14,6 +14,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use crate::dialog;
 use crate::e2e::Step;
 use crate::e2e_ctx::{Ed, R, WAIT_MS, h};
+use crate::e2e_term::{close_all_terminals, menu_item};
 use crate::input::{self, Mods};
 use crate::probe::Full;
 
@@ -285,23 +286,57 @@ fn e307(ed: &mut Ed) -> R {
     ))
 }
 
-/// E308：Ctrl+Shift+@（VK_OEM_3）でターミナルの開閉。JIS 配列のときだけ物理キーで確かめる（E306 と同じ理由）
+/// E308：Ctrl+Shift+@（VK_OEM_3）で新しいターミナル（019：パネルの開閉から改めた。開閉は Ctrl+J：E334）。
+/// JIS 配列のときだけ物理キーで確かめる（E306 と同じ理由）。101 配列では同じコマンドをメニュー［ターミナル］→［新しいターミナル(N)］で
+/// 確かめる。後始末として、足したターミナルを閉じ、パネルの表示を元に戻す（あとの手順のエディタの配置を変えない）
 fn e308(ed: &mut Ed) -> R {
     let jis = input::oem3_is_jis_at();
-    let before = term_visible(&ed.full()?);
-    toggle_term_keys(ed, jis, true)?;
-    ed.wait("the terminal panel toggles", WAIT_MS, |f| {
-        term_visible(f) != before
-    })?;
-    toggle_term_keys(ed, jis, true)?;
-    ed.wait("the terminal panel toggles back", WAIT_MS, |f| {
-        term_visible(f) == before
-    })?;
-    Ok(if jis {
-        "Ctrl+Shift+@ (JIS layout) opened and hid the terminal panel".into()
+    let before = ed.full()?.terminal;
+    let n0 = before.as_ref().map_or(0, |t| t.tabs.len());
+    let vis0 = before.as_ref().is_some_and(|t| t.panel_visible);
+    ed.fg()?;
+    if jis {
+        input::chord(Mods::CTRL_SHIFT, VK_OEM_3);
     } else {
-        "101 layout: Ctrl+Shift+@ (Ctrl+Shift+VK_OEM_3) cannot be sent (it is converted to the IME toggle and would change the user's IME state); the same command by the menu View>Terminal opened and hid the panel. Ctrl+Shift+@ itself: table test + acceptance on a JIS keyboard".into()
+        menu_item(ed, VK_N)?;
+    }
+    let added = ed.wait("a new terminal is added and shown", WAIT_MS, |f| {
+        f.terminal
+            .as_ref()
+            .is_some_and(|t| t.panel_visible && t.tabs.len() == n0 + 1 && t.state == "running")
+    })?;
+    let t = term_of(&added)?;
+    let d = format!(
+        "tabs {n0} -> {} (front {}), panel shown {}",
+        t.tabs.len(),
+        t.active_number,
+        t.panel_visible
+    );
+    // 後始末：足したターミナル（前面）を閉じ、パネルの表示を元に戻す
+    menu_item(ed, VK_C)?;
+    ed.wait("the added terminal is closed", WAIT_MS, |f| {
+        f.terminal.as_ref().is_none_or(|t| t.tabs.len() == n0)
+    })?;
+    let now = ed.full()?.terminal.is_some_and(|t| t.panel_visible);
+    if now != vis0 {
+        input::toggle_terminal();
+        ed.wait("the panel is back to the first state", WAIT_MS, |f| {
+            term_visible(f) == vis0
+        })?;
+    }
+    Ok(if jis {
+        format!("Ctrl+Shift+@ (JIS layout) added a terminal: {d}")
+    } else {
+        format!(
+            "101 layout: Ctrl+Shift+@ (Ctrl+Shift+VK_OEM_3) cannot be sent (it is converted to the IME toggle and would change the user's IME state); the same command by the menu Terminal>New terminal (N) added one: {d}. Ctrl+Shift+@ itself: table test + acceptance on a JIS keyboard"
+        )
     })
+}
+
+fn term_of(f: &Full) -> Result<&crate::probe::TermInfo, String> {
+    f.terminal
+        .as_ref()
+        .ok_or_else(|| "the probe's terminal is null".to_string())
 }
 
 /// E309：Alt+↑（行を上へ移動）。1 回の Ctrl+Z で戻る
@@ -599,20 +634,8 @@ pub fn run(exe: &Path, shots: Option<&Path>) -> Result<Vec<Step>, String> {
         ("E316", e316),
     ];
     steps.extend(plain.into_iter().map(|(id, f)| ed.step(id, f)));
-    // ターミナルのシェルが動いていると終了の確認（C-002）が出るので、閉じてから終える
-    if ed
-        .full()
-        .ok()
-        .and_then(|f| f.terminal)
-        .is_some_and(|t| t.state == "running")
-    {
-        let _ = ed.fg();
-        input::chord(Mods::ALT, VK_T);
-        if ed.wait_popup(true, 2000) {
-            input::tap(VK_C);
-            sleep(Duration::from_millis(500));
-        }
-    }
+    // ターミナルのシェルが動いていると終了の確認（C-002）が出るので、閉じてから終える（019：複数あれば全部）
+    let _ = close_all_terminals(&ed);
     let _ = ed.close_all();
     ed.finish();
 

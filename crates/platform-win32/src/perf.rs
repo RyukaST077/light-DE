@@ -448,8 +448,24 @@ fn terminal_json_field(t: Option<&TerminalProbe>) -> String {
     let exit = t
         .exit_code
         .map_or_else(|| "null".to_string(), |c| c.to_string());
+    let tabs: Vec<String> = t
+        .tabs
+        .iter()
+        .map(|b| {
+            format!(
+                "{{\"n\":{},\"state\":{},\"pid\":{},\"rect\":[{:.2},{:.2},{:.2},{:.2}]}}",
+                b.number,
+                json_str(b.state),
+                b.shell_pid,
+                b.rect.0,
+                b.rect.1,
+                b.rect.2,
+                b.rect.3,
+            )
+        })
+        .collect();
     format!(
-        ",\"terminal\":{{\"state\":{},\"shell_pid\":{},\"cols\":{},\"rows\":{},\"cursor\":[{},{}],\"cursor_visible\":{},\"row_hash\":[{}],\"scrollback\":{},\"view_offset\":{},\"top_line_hash\":{},\"exit_code\":{},\"paints\":{},\"notifies\":{},\"frame_timer_fires\":{},\"last_output_qpc\":{},\"last_paint_qpc\":{},\"header_exited\":{},\"panel_visible\":{},\"body\":[{:.2},{:.2},{:.2},{:.2}],\"cell\":[{:.3},{:.3}],\"focused\":{}}}",
+        ",\"terminal\":{{\"state\":{},\"shell_pid\":{},\"cols\":{},\"rows\":{},\"cursor\":[{},{}],\"cursor_visible\":{},\"row_hash\":[{}],\"scrollback\":{},\"view_offset\":{},\"top_line_hash\":{},\"exit_code\":{},\"paints\":{},\"notifies\":{},\"frame_timer_fires\":{},\"last_output_qpc\":{},\"last_paint_qpc\":{},\"header_exited\":{},\"panel_visible\":{},\"body\":[{:.2},{:.2},{:.2},{:.2}],\"cell\":[{:.3},{:.3}],\"focused\":{},\"tabs\":[{}],\"active_number\":{},\"closing\":{},\"add_rect\":[{:.2},{:.2},{:.2},{:.2}]}}",
         json_str(t.state),
         t.shell_pid,
         t.cols,
@@ -476,6 +492,13 @@ fn terminal_json_field(t: Option<&TerminalProbe>) -> String {
         t.cell.0,
         t.cell.1,
         t.focused,
+        tabs.join(","),
+        t.active_number,
+        t.closing,
+        t.add_rect.0,
+        t.add_rect.1,
+        t.add_rect.2,
+        t.add_rect.3,
     )
 }
 
@@ -1583,9 +1606,36 @@ mod tests {
         ));
         assert!(j.contains("\"exit_code\":0,"));
         assert!(j.contains("\"header_exited\":false,\"panel_visible\":true,"));
-        assert!(
-            j.ends_with("\"body\":[0.00,0.00,0.00,0.00],\"cell\":[0.000,0.000],\"focused\":false}")
-        );
+        assert!(j.ends_with(
+            "\"body\":[0.00,0.00,0.00,0.00],\"cell\":[0.000,0.000],\"focused\":false,\"tabs\":[],\"active_number\":0,\"closing\":0,\"add_rect\":[0.00,0.00,0.00,0.00]}"
+        ));
+        // 019：タブの要約は末尾に足す（画面の文字・フォルダは含めない）
+        let t = TerminalProbe {
+            tabs: vec![
+                ulide_platform::ui::TermTabProbe {
+                    number: 1,
+                    state: "exited",
+                    shell_pid: 7,
+                    rect: (1.0, 2.0, 80.0, 22.0),
+                },
+                ulide_platform::ui::TermTabProbe {
+                    number: 3,
+                    state: "running",
+                    shell_pid: 9,
+                    rect: (81.0, 2.0, 80.0, 22.0),
+                },
+            ],
+            active_number: 3,
+            closing: 1,
+            add_rect: (170.0, 2.0, 22.0, 22.0),
+            ..TerminalProbe::default()
+        };
+        assert!(terminal_json_field(Some(&t)).ends_with(concat!(
+            "\"focused\":false,\"tabs\":[",
+            "{\"n\":1,\"state\":\"exited\",\"pid\":7,\"rect\":[1.00,2.00,80.00,22.00]},",
+            "{\"n\":3,\"state\":\"running\",\"pid\":9,\"rect\":[81.00,2.00,80.00,22.00]}],",
+            "\"active_number\":3,\"closing\":1,\"add_rect\":[170.00,2.00,22.00,22.00]}"
+        )));
         let n = terminal_json_field(Some(&TerminalProbe::default()));
         assert!(n.contains("\"exit_code\":null") && n.contains("\"row_hash\":[]"));
     }

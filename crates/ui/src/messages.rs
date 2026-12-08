@@ -70,6 +70,9 @@ pub const MENU_BAR_LABELS: [&str; 5] = [
     "ターミナル(T)",
 ];
 
+/// ターミナル専用のウィンドウのメニューバーの見出し（［ターミナル(T)］だけ：020）。
+pub const TERM_WINDOW_MENU_LABELS: [&str; 1] = ["ターミナル(T)"];
+
 /// メニューの見出し（アクセスキーなし）。
 pub const MENU_TITLES: [&str; 5] = ["ファイル", "編集", "ワークスペース", "表示", "ターミナル"];
 
@@ -675,11 +678,6 @@ pub const TERM_ERROR_TAG: u32 = 17;
 pub const BTN_TERM_CLOSE: u32 = 131;
 pub const BTN_TERM_CLOSE_LABEL: &str = "閉じる(&C)";
 
-/// ターミナルパネルの見出し：「ターミナル — {name}」（SCR-001 §2.4）。
-pub fn terminal_heading(name: &str) -> String {
-    format!("{TERMINAL_HEADING} — {name}")
-}
-
 /// 見出しの右端：シェルが終了済み（SCR-001 §2.4 No.2）。
 pub const TERMINAL_EXITED_TAG: &str = "[終了済み]";
 
@@ -710,15 +708,16 @@ pub fn e301_cause(kind: ErrorKind, code: u32) -> String {
 pub const C009_MAIN: &str = "ターミナルでコマンドが実行中です。";
 pub const C009_SUB: &str = "閉じると実行中のコマンドも終了します。";
 
-/// C-009 の「実行中：{names}」の行（S-40：最大 3 件、超過は「ほか {n} 件」。名前が無ければ `None`）。
-pub fn c009_running(names: &[String]) -> Option<String> {
+/// C-009・C-002 の「実行中：{names}」の行（S-40：名前は最大 3 件、`total`（実行中の子プロセスの総数）が
+/// 3 を超えたら「ほか {total − 3} 件」。名前が取れなければ `None`）。名前の方が総数より多くても溢れない。
+pub fn c009_running(names: &[String], total: usize) -> Option<String> {
     if names.is_empty() {
         return None;
     }
     let shown: Vec<_> = names.iter().take(3).map(|n| escape_display(n)).collect();
     let mut line = format!("実行中：{}", shown.join("、"));
-    if names.len() > 3 {
-        line.push_str(&format!("、ほか {} 件", names.len() - 3));
+    if total > 3 {
+        line.push_str(&format!("、ほか {} 件", total - 3));
     }
     Some(line)
 }
@@ -740,10 +739,47 @@ pub fn e301_task(shell: &str, kind: ErrorKind, code: u32) -> TaskSpec {
     }
 }
 
+/// E-302 のダイアログの tag（既存の tag と重ならない値：020）。
+pub const LAUNCH_ERROR_TAG: u32 = 21;
+
+/// E-302（新しいターミナルウィンドウを起動できない。OK だけ：contracts/launch.md §3）。
+/// 本文に原因、詳細欄にコード・種別・OS エラー（フォルダ・コマンドは載せない）。
+pub fn e302_task(kind: ErrorKind, code: u32) -> TaskSpec {
+    ok_error_task(
+        "新しいターミナルウィンドウを開けませんでした。".to_string(),
+        cause_text(kind, code),
+        Some(format!(
+            "コード: E-302 ／ 種別: {} ／ OS エラー: 0x{code:08X}",
+            kind.name()
+        )),
+    )
+}
+
+/// ターミナル専用のウィンドウのタイトル：「{番号}: {シェル} — {フォルダ名} — ターミナル — 製品名」（TW13）。
+/// `folder` は表示するフォルダ名（ドライブの直下はパスそのまま）。ターミナルが無いとき（`None`）は
+/// 「ターミナル — 製品名」。
+pub fn term_window_title(front: Option<(u32, &str)>, folder: &str) -> String {
+    match front {
+        // フォルダ名が取れない（ホームも無い）ときは、その区切りを省く
+        Some((n, shell)) if folder.is_empty() => {
+            format!(
+                "{n}: {} — ターミナル — {PRODUCT_NAME}",
+                escape_display(shell)
+            )
+        }
+        Some((n, shell)) => format!(
+            "{n}: {} — {} — ターミナル — {PRODUCT_NAME}",
+            escape_display(shell),
+            escape_display(folder)
+        ),
+        None => format!("ターミナル — {PRODUCT_NAME}"),
+    }
+}
+
 /// C-009（SCR-014）：［閉じる(C)］［キャンセル］、既定はキャンセル。実行中の名前が無ければその行を省く（S-40）。
-pub fn c009_task(names: &[String]) -> TaskSpec {
+pub fn c009_task(names: &[String], total: usize) -> TaskSpec {
     let mut content = C009_SUB.to_string();
-    if let Some(line) = c009_running(names) {
+    if let Some(line) = c009_running(names, total) {
         content.push('\n');
         content.push_str(&line);
     }
@@ -822,9 +858,9 @@ pub fn c001_task(rows: &[(String, Option<String>)]) -> TaskSpec {
 }
 
 /// C-002（SCR-006）：［終了する(E)］［キャンセル］、既定はキャンセル。実行中の名前が無ければその行を省く。
-pub fn c002_task(names: &[String]) -> TaskSpec {
+pub fn c002_task(names: &[String], total: usize) -> TaskSpec {
     let mut content = C002_SUB.to_string();
-    if let Some(line) = c009_running(names) {
+    if let Some(line) = c009_running(names, total) {
         content.push('\n');
         content.push_str(&line);
     }
@@ -1699,7 +1735,6 @@ mod tests {
 
     #[test]
     fn ms09_terminal_texts() {
-        assert_eq!(terminal_heading("cmd.exe"), "ターミナル — cmd.exe");
         assert_eq!(TERMINAL_EXITED_TAG, "[終了済み]");
         assert_eq!(i301(0), "[プロセスは終了しました（終了コード 0）]");
         assert_eq!(i301(-1), "[プロセスは終了しました（終了コード -1）]");
@@ -1725,20 +1760,38 @@ mod tests {
     fn ms10_c009() {
         assert_eq!(C009_MAIN, "ターミナルでコマンドが実行中です。");
         assert_eq!(C009_SUB, "閉じると実行中のコマンドも終了します。");
-        assert_eq!(c009_running(&[]), None);
+        assert_eq!(c009_running(&[], 0), None);
         let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(
-            c009_running(&n(&["PING.EXE"])).as_deref(),
+            c009_running(&n(&["PING.EXE"]), 1).as_deref(),
             Some("実行中：PING.EXE")
         );
         assert_eq!(
-            c009_running(&n(&["a.exe", "b.exe", "c.exe"])).as_deref(),
+            c009_running(&n(&["a.exe", "b.exe", "c.exe"]), 3).as_deref(),
             Some("実行中：a.exe、b.exe、c.exe")
         );
         assert_eq!(
-            c009_running(&n(&["a", "b", "c", "d", "e"])).as_deref(),
+            c009_running(&n(&["a", "b", "c"]), 5).as_deref(),
             Some("実行中：a、b、c、ほか 2 件")
         );
+        // 境界：0・1・3・4 件。総数は分かるが名前が取れない → 行を省く
+        assert_eq!(c009_running(&[], 5), None);
+        assert_eq!(
+            c009_running(&n(&["a", "b", "c"]), 4).as_deref(),
+            Some("実行中：a、b、c、ほか 1 件")
+        );
+        // 名前の方が総数より多い競合：引き算で溢れず、「ほか」も出さない
+        assert_eq!(
+            c009_running(&n(&["a", "b", "c", "d"]), 2).as_deref(),
+            Some("実行中：a、b、c")
+        );
+        assert_eq!(c009_running(&n(&["a"]), 0).as_deref(), Some("実行中：a"));
+        assert!(
+            c009_task(&n(&["a", "b", "c"]), 5)
+                .content
+                .contains("ほか 2 件")
+        );
+        assert!(!c009_task(&[], 9).content.contains("ほか"));
     }
 
     #[test]
@@ -1817,7 +1870,7 @@ mod tests {
     #[test]
     fn ms14_c002_task() {
         let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let t = c002_task(&[]);
+        let t = c002_task(&[], 0);
         assert_eq!(t.main, "ターミナルでコマンドが実行中です。");
         assert_eq!(t.content, C002_SUB);
         assert_eq!(
@@ -1828,12 +1881,12 @@ mod tests {
             ]
         );
         assert_eq!((t.default, t.on_cancel), (BTN_CANCEL, Some(BTN_CANCEL)));
-        let t3 = c002_task(&n(&["a", "b", "c"]));
+        let t3 = c002_task(&n(&["a", "b", "c"]), 3);
         assert_eq!(
             t3.content,
             "終了すると実行中のコマンドも終了します。\n実行中：a、b、c"
         );
-        let t4 = c002_task(&n(&["a", "b", "c", "d"]));
+        let t4 = c002_task(&n(&["a", "b", "c"]), 4);
         assert!(t4.content.contains("ほか 1 件"));
         assert_eq!(t4.default, BTN_CANCEL);
     }

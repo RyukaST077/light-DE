@@ -321,6 +321,16 @@ pub struct Tabs {
 }
 
 impl Tabs {
+    /// タブが 0 個の並び（ターミナル専用のウィンドウ：020）。
+    pub fn empty() -> Tabs {
+        Tabs {
+            tabs: Vec::new(),
+            active: None,
+            next_id: 1,
+            untitled: UntitledCounter::new(),
+        }
+    }
+
     /// 起動時の「無題-1」1 つ（S-04）。
     pub fn with_startup(new_eol: Eol) -> Tabs {
         let mut untitled = UntitledCounter::new();

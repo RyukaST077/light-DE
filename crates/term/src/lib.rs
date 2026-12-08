@@ -7,6 +7,7 @@
 pub mod attr;
 pub mod grid;
 pub mod keys;
+pub mod list;
 pub mod model;
 pub mod paste;
 pub mod scrollback;

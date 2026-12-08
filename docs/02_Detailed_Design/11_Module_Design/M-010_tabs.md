@@ -27,6 +27,8 @@
 | -- | -- |
 | `TabId` | 追加したタブ（アクティブにする）。表示名は「無題-n」、n はウィンドウ内の連番（1 から増やすだけで再利用しない） |
 
+- 単位 #20 の注記（specs/020-terminal-window）：`Tabs::empty()` を足す。タブが 0 個（`active` なし、連番は 1 から）で、「無題-1」を作らない。ターミナル専用のウィンドウ（M-002 §4.6）がエディタのタブを持たないために使う。起動時の「無題-1」を作る `Tabs::with_startup` は変えない。
+
 ### 4.2 Tabs::find_by_path / Tabs::open_loaded
 #### 概要
 `find_by_path(path)`：`path` または開いた時の最終パス（`final_path`）が一致するタブを返す（FR-030）。`open_loaded(path, Loaded)`：読み込み結果からタブを作る。アクティブなタブが「無題-1」で未編集（`revision==0` かつ一度も編集されていない）なら、それを閉じて置き換える（仮置き S-04）。
@@ -136,3 +138,4 @@ pub enum TabState { Saved, Modified, Conflict, Missing }
 | バージョン | 日付 | 変更内容 | 承認者 |
 | -- | -- | -- | -- |
 | 1.1 | 2026-11-28 | 単位 #3（003-file-open-save）の実装に合わせて注記（`saved_rev` → `saved_state`、単一文書の段階 A-001） | — |
+| 1.2 | 2026-12-08 | 単位 #20（specs/020-terminal-window）：`Tabs::empty()`（タブ 0 個の並び）を注記（§4.1 の後） | PO（2026-12-08、specs/020 の承認） |

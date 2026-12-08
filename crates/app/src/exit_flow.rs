@@ -42,7 +42,10 @@ fn run_step(h: &mut AppHandler, step: ExitStep, win: &dyn Window) {
         ExitStep::SaveTab(id) => h.flow_in(FlowIn::CmdSave(id, AfterSave::CloseFlow), win),
         ExitStep::AskRunning => {
             let req = DialogRequest::Task {
-                spec: messages::c002_task(&terminal_flow::running_names(&h.state)),
+                spec: messages::c002_task(
+                    &terminal_flow::running_names(&h.state),
+                    terminal_flow::running_total(&h.state),
+                ),
                 tag: EXIT_RUNNING_TAG,
             };
             h.request_dialog(win, req, Some("C-002"), None, "");

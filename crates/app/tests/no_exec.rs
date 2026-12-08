@@ -35,6 +35,7 @@ const SOURCES: &[(&str, &str)] = sources![
     "app/src/main.rs",
     "app/src/recovery_flow.rs",
     "app/src/settings_flow.rs",
+    "app/src/startup.rs",
     "app/src/terminal_flow.rs",
     "app/src/tree_ops.rs",
     "app/src/watch_flow.rs",
@@ -75,6 +76,7 @@ const SOURCES: &[(&str, &str)] = sources![
     "platform-win32/src/ime.rs",
     "platform-win32/src/input.rs",
     "platform-win32/src/job.rs",
+    "platform-win32/src/launcher.rs",
     "platform-win32/src/lib.rs",
     "platform-win32/src/menu.rs",
     "platform-win32/src/paths.rs",
@@ -101,7 +103,15 @@ const TEST_ONLY: &[&str] = &[
 /// 例外：内蔵ターミナルのシェルの起動（単位 #12、FR-052・IF-001 §3.1）。利用者が開いたときに設定のシェル
 /// （既定 `cmd.exe`）を疑似コンソールで起動する 1 か所だけ。ファイルを開いたことでは起動しない（FR-068 のまま）。
 /// （ファイル、語、製品コードの中で許す回数：`use` の 1 回と呼び出しの 1 回と SAFETY の注記の 1 回）
-const ALLOWED: &[(&str, &str, usize)] = &[("platform-win32/src/pty.rs", "CreateProcess", 3)];
+///
+/// 例外 2：新しいターミナルウィンドウ（単位 #20、BRL-017 の改訂：PO 承認 2026-12-08）。利用者が「新しい
+/// ターミナルウィンドウ」を操作したときに、動いている製品自身（`GetModuleFileNameW` の絶対パス）だけを
+/// `--terminal-window` つきで起動する。実行ファイルを引数で受け取る口は作らない。
+/// （launcher.rs：`use` の 1 回と呼び出しの 1 回と SAFETY の注記の 1 回）
+const ALLOWED: &[(&str, &str, usize)] = &[
+    ("platform-win32/src/pty.rs", "CreateProcess", 3),
+    ("platform-win32/src/launcher.rs", "CreateProcess", 3),
+];
 
 /// 製品コードの部分：最初の `#[cfg(test)]` + `mod` の手前まで。
 fn product_part(src: &str) -> String {

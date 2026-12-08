@@ -195,7 +195,7 @@ const fn b(v: u16, ctrl: bool, shift: bool, alt: bool, cmd: Command, scope: Scop
 }
 
 /// キー対応表（M-034 §4.2、contracts/keymap.md §1）。同じコマンドに複数あるときは先頭を表示に使う。
-pub static BINDINGS: [KeyBinding; 42] = [
+pub static BINDINGS: [KeyBinding; 43] = [
     // 全体
     b(0x4E, true, false, false, Command::FileNew, Scope::Global),
     b(0x4F, true, false, false, Command::FileOpen, Scope::Global),
@@ -246,6 +246,15 @@ pub static BINDINGS: [KeyBinding; 42] = [
         true,
         false,
         Command::TerminalNew,
+        Scope::Global,
+    ),
+    // 新しいターミナルウィンドウ（020）。ターミナルでも IDE が処理する。
+    b(
+        vk::OEM_3,
+        true,
+        true,
+        true,
+        Command::TerminalNewWindow,
         Scope::Global,
     ),
     // VS Code 互換：閉じたタブを開き直す・タブの前後・設定（017）。
@@ -433,6 +442,7 @@ const fn terminal_keeps(cmd: Command) -> bool {
         cmd,
         Command::ViewToggleTerminal
             | Command::TerminalNew
+            | Command::TerminalNewWindow
             | Command::TabNext
             | Command::TabPrev
             | Command::ViewFocusNext
@@ -490,6 +500,55 @@ pub fn lookup(area: Area, chord: KeyChord, composing: bool) -> KeyAction {
         Some(cmd) => KeyAction::Run(cmd),
         None if area == Area::Terminal => KeyAction::PassToShell,
         None => KeyAction::PassToView,
+    }
+}
+
+/// ターミナル専用のウィンドウの表（020 R-05）。ここに無いキーはシェルへ渡す
+/// （IDE に束縛を足しても漏れない：FR-007）。Alt+F4・Alt・F10・Alt+T は表より前に `Shell` が処理する。
+pub static TERM_WINDOW_BINDINGS: [(KeyChord, Command); 8] = [
+    (
+        KeyChord::new(vk::OEM_3, true, true, false),
+        Command::TerminalNew,
+    ),
+    (
+        KeyChord::new(vk::OEM_3, true, true, true),
+        Command::TerminalNewWindow,
+    ),
+    (
+        KeyChord::new(vk::NEXT, true, false, false),
+        Command::TerminalNext,
+    ),
+    (
+        KeyChord::new(vk::TAB, true, false, false),
+        Command::TerminalNext,
+    ),
+    (
+        KeyChord::new(vk::PRIOR, true, false, false),
+        Command::TerminalPrev,
+    ),
+    (
+        KeyChord::new(vk::TAB, true, true, false),
+        Command::TerminalPrev,
+    ),
+    (
+        KeyChord::new(0x43, true, true, false),
+        Command::TerminalCopy,
+    ),
+    (
+        KeyChord::new(0x56, true, true, false),
+        Command::TerminalPaste,
+    ),
+];
+
+/// ターミナル専用のウィンドウでのキーからコマンドへ。`TERM_WINDOW_BINDINGS` だけを引く。
+/// 変換中は `PassToView`、表に無ければ `PassToShell`。
+pub fn term_window_lookup(chord: KeyChord, composing: bool) -> KeyAction {
+    if composing {
+        return KeyAction::PassToView;
+    }
+    match TERM_WINDOW_BINDINGS.iter().find(|(c, _)| *c == chord) {
+        Some((_, cmd)) => KeyAction::Run(*cmd),
+        None => KeyAction::PassToShell,
     }
 }
 
@@ -655,14 +714,56 @@ static VIEW_ITEMS: [MenuItem; 8] = [
     ),
 ];
 
-static TERMINAL_ITEMS: [MenuItem; 5] = [
+static TERMINAL_ITEMS: [MenuItem; 6] = [
     it(
         "新しいターミナル(N)",
         'N',
         Some("Ctrl+Shift+@"),
         Command::TerminalNew,
     ),
+    it(
+        "新しいターミナルウィンドウ(W)",
+        'W',
+        Some("Ctrl+Alt+Shift+@"),
+        Command::TerminalNewWindow,
+    ),
     it("ターミナルを閉じる(C)", 'C', None, Command::TerminalClose),
+    SEP,
+    it(
+        "コピー(Y)",
+        'Y',
+        Some("Ctrl+Shift+C"),
+        Command::TerminalCopy,
+    ),
+    it(
+        "貼り付け(P)",
+        'P',
+        Some("Ctrl+Shift+V"),
+        Command::TerminalPaste,
+    ),
+];
+
+/// ターミナル専用のウィンドウの［ターミナル］（020 §2）。
+static TERM_WINDOW_ITEMS: [MenuItem; 7] = [
+    it(
+        "新しいターミナル(N)",
+        'N',
+        Some("Ctrl+Shift+@"),
+        Command::TerminalNew,
+    ),
+    it(
+        "新しいターミナルウィンドウ(W)",
+        'W',
+        Some("Ctrl+Alt+Shift+@"),
+        Command::TerminalNewWindow,
+    ),
+    it("ターミナルを閉じる(C)", 'C', None, Command::TerminalClose),
+    it(
+        "ウィンドウを閉じる(X)",
+        'X',
+        Some("Alt+F4"),
+        Command::AppExit,
+    ),
     SEP,
     it(
         "コピー(Y)",
@@ -695,9 +796,12 @@ pub static MENUS: [MenuDef; 5] = [
     menu(4, &TERMINAL_ITEMS),
 ];
 
-/// `Alt+<英字>` のアクセスキー（英大文字の仮想キー）に対応するメニュー番号。
-pub fn menu_for_access_vk(v: u16) -> Option<usize> {
-    MENUS.iter().position(|m| u16::from(m.access as u8) == v)
+/// ターミナル専用のウィンドウのメニュー（［ターミナル(T)］だけ）。
+pub static TERM_WINDOW_MENUS: [MenuDef; 1] = [menu(4, &TERM_WINDOW_ITEMS)];
+
+/// `Alt+<英字>` のアクセスキー（英大文字の仮想キー）に対応するメニュー番号（`menus` の中の位置）。
+pub fn menu_for_access_vk(menus: &[MenuDef], v: u16) -> Option<usize> {
+    menus.iter().position(|m| u16::from(m.access as u8) == v)
 }
 
 #[cfg(test)]

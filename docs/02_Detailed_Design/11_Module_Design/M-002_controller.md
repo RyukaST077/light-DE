@@ -1,6 +1,6 @@
 # M-002 controller
 
-← FNC-002、FNC-007、FNC-009、FNC-012、FNC-013、FNC-014、FNC-021、FNC-022、FNC-026、FNC-028、FNC-029、FNC-032、FNC-033、FNC-034、FNC-035、SCR-001、SCR-002、SCR-003、SCR-004、SCR-005、SCR-006、SCR-007、SCR-008、SCR-009、SCR-010、SCR-011、SCR-012、SCR-013、SCR-014、SCR-015、SCR-016、SCR-017、SCR-018、IF-007、07 共通 §5、ADR-005 ／ → [M-003 workers](M-003_workers.md)、[M-010 tabs](M-010_tabs.md)、[M-011 workspace](M-011_workspace.md)、[M-012 external_change](M-012_external_change.md)、[M-013 settings](M-013_settings.md)、[M-014 recovery](M-014_recovery.md)、[M-016 close_flow](M-016_close_flow.md)、[M-019 session](M-019_session.md)、[M-025 win32_dialogs](M-025_win32_dialogs.md)、[M-029 ui_shell](M-029_ui_shell.md)
+← FNC-002、FNC-007、FNC-009、FNC-012、FNC-013、FNC-014、FNC-021、FNC-022、FNC-026、FNC-028、FNC-029、FNC-032、FNC-033、FNC-034、FNC-035、SCR-001、SCR-002、SCR-003、SCR-004、SCR-005、SCR-006、SCR-007、SCR-008、SCR-009、SCR-010、SCR-011、SCR-012、SCR-013、SCR-014、SCR-015、SCR-016、SCR-017、SCR-018、SCR-019、IF-001、IF-007、07 共通 §5、ADR-005 ／ → [M-003 workers](M-003_workers.md)、[M-010 tabs](M-010_tabs.md)、[M-011 workspace](M-011_workspace.md)、[M-012 external_change](M-012_external_change.md)、[M-013 settings](M-013_settings.md)、[M-014 recovery](M-014_recovery.md)、[M-016 close_flow](M-016_close_flow.md)、[M-019 session](M-019_session.md)、[M-025 win32_dialogs](M-025_win32_dialogs.md)、[M-029 ui_shell](M-029_ui_shell.md)
 
 ## 1. 概要
 画面から発行される内部コマンド（07 共通 §5）を受け取り、`core`・`term` の対応するモジュールを呼び、結果を画面へ反映する。UI スレッドだけが所有するアプリケーション状態（`AppState`）を持ち、ワーカー・監視・ターミナルのスレッドから届く通知（`Notify`：00_Module_Common §4）を振り分ける。モーダルダイアログ（SCR-004〜009、011〜018）の表示順序もここで制御する。
@@ -51,7 +51,7 @@
 4. `FileSaveAs` の保存先が既存（自分のパス以外）→ SCR-009（C-005、仮置き S-44）。
 5. `TabClose`・`AppExit`・`TerminalClose`：M-016 の `TabCloseFlow`／`ExitFlow`／`TerminalCloseFlow` を作り、返る `Step`（確認ダイアログ・保存・ターミナル終了）を順に実行して応答を `on_answer` に返す。`Step::Terminate` では M-016 §4.3 の手順（ウィンドウ非表示 → ターミナル終了 → `ErrLog::flush` → `Recovery::shutdown_clean` → `PostQuitMessage`）を実行する。
 6. `TreeDelete`：SCR-012 → `platform.recycle().move_to_recycle()`（IF-004、STA ワーカー）→ `DeleteDone`：`Recycled` ならツリー更新、`CannotRecycle` なら SCR-013 → 承認でワーカーの完全削除（IF-009 §3.5）。
-7. `TerminalNew`／`TerminalClose`／`TerminalCloseId`／`TerminalActivate`／`TerminalNext`／`TerminalPrev`：`terminal_flow` の `Terminals`（`TermList<TermTab>` と M-019 の `Session` を持つ）を呼ぶ。追加は常に 1 つ加えて前面にする。閉じるときは対象の ID を覚え、実行中なら SCR-014（C-009）を出して、答えが来たときにその ID がまだあれば閉じる。IDE の終了の確認（C-002）は全ターミナルを合わせて 1 回（単位 #19）。
+7. `TerminalNew`／`TerminalClose`／`TerminalCloseId`／`TerminalActivate`／`TerminalNext`／`TerminalPrev`：`terminal_flow` の `Terminals`（`TermList<TermTab>` と M-019 の `Session` を持つ）を呼ぶ。追加は常に 1 つ加えて前面にする。閉じるときは対象の ID を覚え、実行中なら SCR-014（C-009）を出して、答えが来たときにその ID がまだあれば閉じる。IDE の終了の確認（C-002）は全ターミナルを合わせて 1 回（単位 #19）。`TerminalNewWindow` は §4.6。
 8. `AppSettings`：SCR-004 をモーダル表示（M-025）。ダイアログからの `SettingsApply`／`SettingsReset` を M-013 で処理し、反映は §4.4。
 9. `ConflictKeep`／`ConflictReload`：M-012。
 10. `RecoveryRestore`／`RecoveryDiscard`／`RecoveryLater`：M-014（`RecoveryLater` は残りのエントリのロックを手放す：仮置き S-43）。
@@ -79,6 +79,19 @@
 ### 4.5 単位 #14 の注記（specs/015-exit-multi-instance）
 - `AppExit` と `close_requested`（×・Alt+F4・外からの `WM_CLOSE`）は `app::exit_flow::start` に入り、M-016 の `ExitFlow` の Step を実行する。C-001（tag 19）・C-002（tag 20）は TaskDialog、保存は「保存して閉じる」と同じ `FlowIn::CmdSave(id, AfterSave::CloseFlow)` を使い、`SaveFinished` は終了の流れが保存中のタブなら先にそちらへ渡す。`Terminate` は既存の `close(win, discard)`（`discard` は退避フォルダの削除だけを変える）。probe の `TabsProbe.exiting`（0〜3）。
 
+### 4.6 単位 #20 の注記（specs/020-terminal-window）
+- `TerminalNewWindow`：`terminal_flow::new_window` が、`launcher`（`WindowLauncher`：M-020）の `open_terminal_window(作業フォルダ, done)` を 1 回呼ぶだけで、待たない。パネル・フォーカス・タブは変えない。作業フォルダは、IDE ならワークスペースのルート（無ければホーム）、専用ウィンドウなら自分の `term_cwd`。`launcher` が無い（試験）ときは何もしない。
+- 起動の失敗は、別のスレッドが `launch_errors` に積んで UI スレッドを起こし、`notified` が `on_launch_errors` で取り出して E-302（tag 21、OK だけ。M-036）にする。ログは ERROR で種類とコードだけを残し、作業フォルダは書かない。
+- 専用ウィンドウ（`AppHandler::with_terminal_window(cwd)` で作る。`term_cwd` が `Some`）：
+  - エディタのタブは空（`Tabs::empty()`：M-010）。「無題-1」は作らず、設定の改行コードを適用する処理も飛ばす。`Shell` は `Shell::new_terminal_only`（M-029）。
+  - 最初の `resized`（描画の前）で、レイアウトを合わせたあとに `terminal_flow::start_window` が `add_terminal` を 1 回呼ぶ（2 回目以降は何もしない。`WindowLife`：`NotStarted` → `Open` → `Closing`）。作業フォルダは `term_cwd`（空ならホーム）。以降の `TerminalNew` も同じ作業フォルダ。
+  - 本文（エディタの案内文を含む）は描かない。DPI の変更ではエディタの再計測をせず、全体を無効化するだけ。
+  - タイトルは前面のターミナルから決める（`terminal_flow::sync_title`：「{番号}: {シェル} — {フォルダ名} — ターミナル — 製品名」）。ステータスバーの更新（`sync_doc`）は行わない。
+  - 退避に触れない：`RecoveryFlow::after_first_paint` と退避の確認を呼ばず、`Workers` も作らない（`before_close`・`session_ending` は何もしない）。
+  - 閉じる判定は 1 か所：コマンドとダイアログの処理の後に、`window_should_close`（`term_cwd` があり、`WindowLife::Open`、ダイアログと終了の流れが無く、ターミナルの並びが空）を見て `close()` を呼ぶ。閉じる確認（C-009）に答え済みなので、終了の確認（C-002）は重ねない。最初の起動の失敗（E-301）も OK の後に同じ所で閉じる。`exit` で終わったターミナルは「終了済み」で残るので閉じない。
+  - 並びが空になっても、専用ウィンドウはパネルを隠さない（IDE は隠してエディタへフォーカスを移す）。
+  - キー：表に無いキーはすべてシェルへ渡す（`keymap::term_window_lookup`：M-034）。
+
 ## 5. 内部構造 (Struct/Member)
 ```rust
 pub struct Controller {
@@ -97,6 +110,10 @@ pub struct AppState {
     pub terminal: Option<Terminals>,       // M-019 の Session の並び（1 ウィンドウに複数：ASM-110。最初に開くまで None）
     pub recovery: Option<RecoveryState>,   // M-014（無効なら None）
     pub find: Option<FindState>,           // M-007
+    pub term_cwd: Option<PathBuf>,         // 専用ウィンドウの作業フォルダ（単位 #20。Some なら専用。空はホーム）
+    pub term_life: WindowLife,             // 専用ウィンドウの状態（NotStarted／Open／Closing）
+    pub launcher: Option<Arc<dyn WindowLauncher>>, // 新しいターミナルウィンドウの起動口（無ければ何もしない）
+    pub launch_errors: Arc<Mutex<Vec<PlatformError>>>, // 起動の失敗（別スレッドから積み、E-302 にする）
 }
 ```
 

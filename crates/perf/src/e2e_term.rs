@@ -248,7 +248,14 @@ pub(crate) fn at_prompt(t: &TermInfo, dir: &str) -> bool {
     let (row, col) = t.cursor;
     t.state == "running"
         && t.row_hash.get(row as usize) == Some(&h(&p))
-        && col as usize == p.chars().count()
+        && col as usize == prompt_cells(&p)
+}
+
+/// プロンプトの桁数（日本語などの全角は 2 桁：020 E344）
+fn prompt_cells(p: &str) -> usize {
+    p.chars()
+        .map(|c| usize::from(ulide_term::width::cells(c)))
+        .sum()
 }
 
 pub(crate) fn row_of_last(t: &TermInfo, text: &str) -> Option<usize> {

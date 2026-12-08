@@ -93,8 +93,8 @@
 | KC06 | Home／End | `ESC[H`／`ESC[F` |
 | KC07 | Insert／Delete／PageUp／PageDown | `ESC[2~`／`ESC[3~`／`ESC[5~`／`ESC[6~` |
 | KC08 | F1〜F4 | `ESC O P`〜`ESC O S` |
-| KC09 | F5、F7〜F9、F11、F12 | `ESC[15~`、`ESC[18~`〜`ESC[20~`、`ESC[23~`、`ESC[24~` |
-| KC10 | F6・F10 | `None` |
+| KC09 | F5〜F9、F11、F12 | `ESC[15~`、`ESC[17~`〜`ESC[20~`、`ESC[23~`、`ESC[24~`（F6 は単位 #20 で追加。IDE の F6・Shift+F6 は表が先に処理する） |
+| KC10 | F10 | `None` |
 | KC11 | Shift+↑ ／ Ctrl+→ | `ESC[1;2A` ／ `ESC[1;5C` |
 | KC12 | 修飾キー単独（Shift・Ctrl・Alt） | `None` |
 | KC13 | 文字キー（修飾なし） | `None`（`WM_CHAR` で送る：R-12） |

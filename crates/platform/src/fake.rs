@@ -3119,3 +3119,75 @@ mod recovery_tests {
         assert_ss::<LockHandle>();
     }
 }
+
+/// 新しいウィンドウの起動の偽実装。依頼されたフォルダを記録し、結果をその場で返す。
+#[derive(Clone, Default)]
+pub struct FakeLauncher {
+    state: Arc<Mutex<FakeLauncherState>>,
+}
+
+#[derive(Default)]
+struct FakeLauncherState {
+    requests: Vec<PathBuf>,
+    failure: Option<PlatformError>,
+}
+
+impl FakeLauncher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 次からの依頼を、この失敗で終える（`None` で成功に戻す）。
+    pub fn set_failure(&self, failure: Option<PlatformError>) {
+        self.state.lock().unwrap().failure = failure;
+    }
+
+    /// 依頼されたフォルダ（古い順）。
+    pub fn requests(&self) -> Vec<PathBuf> {
+        self.state.lock().unwrap().requests.clone()
+    }
+}
+
+impl crate::launch::WindowLauncher for FakeLauncher {
+    fn open_terminal_window(
+        &self,
+        cwd: PathBuf,
+        done: Box<dyn FnOnce(Result<(), PlatformError>) + Send>,
+    ) {
+        let result = {
+            let mut st = self.state.lock().unwrap();
+            st.requests.push(cwd);
+            st.failure.clone().map_or(Ok(()), Err)
+        };
+        done(result);
+    }
+}
+
+#[cfg(test)]
+mod launcher_tests {
+    use super::*;
+    use crate::launch::WindowLauncher;
+
+    #[test]
+    fn fake_launcher_records_and_reports() {
+        let l = FakeLauncher::new();
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let o = out.clone();
+        l.open_terminal_window(
+            PathBuf::from(r"C:\a"),
+            Box::new(move |r| o.lock().unwrap().push(r)),
+        );
+        let err = PlatformError::new(ErrorKind::Spawn, 5, None);
+        l.set_failure(Some(err.clone()));
+        let o = out.clone();
+        l.open_terminal_window(
+            PathBuf::from(r"C:\b"),
+            Box::new(move |r| o.lock().unwrap().push(r)),
+        );
+        assert_eq!(
+            l.requests(),
+            [PathBuf::from(r"C:\a"), PathBuf::from(r"C:\b")]
+        );
+        assert_eq!(*out.lock().unwrap(), [Ok(()), Err(err)]);
+    }
+}

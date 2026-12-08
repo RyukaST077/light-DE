@@ -20,6 +20,13 @@
 //!   TM14 ＝ 10 個で 60 秒待機（CPU ≤ 0.1%、描き直し・タイマーの発火 0）。
 //!   TM15 ＝ 2 つ目に色付き 1 万行 → 閉じる（増加 ≤ 3 MB、閉じた後に残る分 ≤ 0.5 MB）。
 //!   どれも、標本が実際に届いたこと（個数・内容・出力が流れていること）を確かめ、足りなければ「無効」として失敗にする。
+//! - TM16〜TM19（020 ターミナル専用のウィンドウ：specs/020-terminal-window/contracts/perf-cli.md §2）：
+//!   TM16 ＝ IDE のメニュー［新しいターミナルウィンドウ］の実行から専用ウィンドウの READY まで 20 回（中央値 ≤ 100 ms。R-10：
+//!   READY のイベントをリセットして測る。タイムアウトの回は値に数えない＝標本が 20 そろわなければ失敗。プロンプトまでは記録のみ）。
+//!   TM17 ＝ 専用ウィンドウ 1 つの 60 秒待機（PWS ≤ 5 MB、CPU ≤ 0.1%、描き直し・タイマー 0）。
+//!   TM18 ＝ 専用ウィンドウの入力の遅延（TM1 と同じ区間、p95 ≤ 16.7 ms、標本 95 個以上）。
+//!   TM19 ＝ IDE で専用ウィンドウを 10 回開いて閉じた後の、IDE の PWS の増加（≤ 0.5 MB）とスレッド数（元の数）。ハンドル数は記録のみ。
+//!   TM17・TM18 は専用ウィンドウを引数つきで直接起動する（R-10：IDE と同じログファイルを壊し合わない）。
 //!
 //! ターミナルの入出力の文字列は出さない（SC-015）。測定中はマウス・キーボードに触らないこと。
 
@@ -47,11 +54,12 @@ use crate::e2e_term::{
 use crate::e2e_termtabs::{
     activate, add_terminal, open_terminals, run_in_each, tree_of, wait_tree_has,
 };
+use crate::e2e_termwin::{Cx, adopt_ide, attach, child_pids, wait_new_window};
 use crate::input::{self, Button, Mods};
 use crate::latency::{parse_input_log, select_samples};
 use crate::paintprof::{Warm, Warmer};
 use crate::probe::TermInfo;
-use crate::proc;
+use crate::proc::{self, Ide};
 use crate::report::{json_bool, json_num, median, percentile};
 use crate::termchild;
 use crate::watchperf::cpu_pct;
@@ -238,44 +246,50 @@ fn tm1(exe: &Path, tc: &Path, home: &str, warm: Warm) -> Result<Echo, String> {
     let tm = launch(exe, tc, home, None)?;
     let r = (|| {
         open_term(&tm)?;
-        tm.run(&tm.tc_cmd("echo-ready"))?;
-        tm.wait_t("READY", WAIT_MS, |t| t.row_hash.contains(&h("READY")))?;
-        let mut warmer = Warmer::new(warm)?;
-        warmer.before(tm.ed.ide.process_handle());
-        let mut e = Echo {
-            ide_side: Vec::new(),
-            tool_side: Vec::new(),
-        };
-        for i in 0..100 {
-            let pre = tm.t()?;
-            tm.ed.fg()?;
-            let t0 = Instant::now();
-            input::type_text(if i % 2 == 0 { "a" } else { "b" });
-            let end = t0 + Duration::from_secs(2);
-            loop {
-                let t = tm.t()?;
-                if t.cursor.1 > pre.cursor.1
-                    && t.last_output_qpc > pre.last_output_qpc
-                    && t.last_paint_qpc >= t.last_output_qpc
-                {
-                    e.tool_side.push(t0.elapsed().as_secs_f64() * 1000.0);
-                    e.ide_side
-                        .push((t.last_paint_qpc - t.last_output_qpc) as f64 / 1000.0);
-                    break;
-                }
-                if Instant::now() >= end {
-                    break;
-                }
-                sleep(Duration::from_millis(1));
-            }
-            sleep(Duration::from_millis(150));
-        }
-        warmer.after(tm.ed.ide.process_handle());
-        input::tap(VK_RETURN);
-        Ok(e)
+        echo_samples(&tm, warm)
     })();
     close(tm);
     r
+}
+
+/// プロンプトで待っているターミナルに、1 文字ずつ 100 回（間隔 150 ms）。TM1・TM18 が使う（同じ区間）。
+/// 届かなかった標本は数えない（返る個数で呼び出し側が確かめる）
+fn echo_samples(tm: &Term, warm: Warm) -> Result<Echo, String> {
+    tm.run(&tm.tc_cmd("echo-ready"))?;
+    tm.wait_t("READY", WAIT_MS, |t| t.row_hash.contains(&h("READY")))?;
+    let mut warmer = Warmer::new(warm)?;
+    warmer.before(tm.ed.ide.process_handle());
+    let mut e = Echo {
+        ide_side: Vec::new(),
+        tool_side: Vec::new(),
+    };
+    for i in 0..100 {
+        let pre = tm.t()?;
+        tm.ed.fg()?;
+        let t0 = Instant::now();
+        input::type_text(if i % 2 == 0 { "a" } else { "b" });
+        let end = t0 + Duration::from_secs(2);
+        loop {
+            let t = tm.t()?;
+            if t.cursor.1 > pre.cursor.1
+                && t.last_output_qpc > pre.last_output_qpc
+                && t.last_paint_qpc >= t.last_output_qpc
+            {
+                e.tool_side.push(t0.elapsed().as_secs_f64() * 1000.0);
+                e.ide_side
+                    .push((t.last_paint_qpc - t.last_output_qpc) as f64 / 1000.0);
+                break;
+            }
+            if Instant::now() >= end {
+                break;
+            }
+            sleep(Duration::from_millis(1));
+        }
+        sleep(Duration::from_millis(150));
+    }
+    warmer.after(tm.ed.ide.process_handle());
+    input::tap(VK_RETURN);
+    Ok(e)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1128,6 +1142,239 @@ fn tm15(exe: &Path, tc: &Path, home: &str) -> Result<(f64, f64), String> {
 // ---------------------------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------------------------
+// TM16〜TM19（020）
+
+/// TM16 の回数（SC-002）
+const TM16_RUNS: usize = 20;
+/// 専用ウィンドウが READY を立てるまでの上限（これを超えた回は値に数えない）
+const TM16_READY_MS: u32 = 10_000;
+/// TM19 で開いて閉じる回数
+const TM19_CYCLES: usize = 10;
+
+/// 専用ウィンドウの測定の入れ物（`--exe`・作業フォルダはホーム）
+fn win_cx<'a>(exe: &'a Path, tc: &'a Path, home: &'a str) -> Cx<'a> {
+    Cx {
+        exe,
+        shots: None,
+        tc,
+        home,
+    }
+}
+
+/// TM16 の合否（SC-002）：標本が `runs` 個そろい（タイムアウトの回を値に数えない）、すべて有限で、中央値 ≤ 100 ms
+pub(crate) fn tm16_ok(samples: &[f64], runs: usize) -> bool {
+    runs > 0
+        && samples.len() == runs
+        && samples.iter().all(|v| v.is_finite() && *v >= 0.0)
+        && median(samples).is_some_and(|m| m <= 100.0)
+}
+
+struct OpenTimes {
+    /// 実行から READY まで（ms）。タイムアウトの回を含まない
+    ready: Vec<f64>,
+    /// 実行から最初のプロンプトまで（ms。記録のみ。道具側の接続の時間を含む上限の値）
+    prompt: Vec<f64>,
+    timeouts: usize,
+}
+
+/// IDE のメニューから専用ウィンドウを開く操作を 20 回。毎回、開いた専用ウィンドウを閉じて消えたのを待つ
+fn tm16(exe: &Path, tc: &Path, home: &str) -> Result<OpenTimes, String> {
+    let tm = launch(exe, tc, home, None)?;
+    let cx = win_cx(exe, tc, home);
+    let r = (|| {
+        prime_terminal_menu(&tm)?;
+        tm.ed.click_text(0, 4.0, Button::Left)?;
+        let mut o = OpenTimes {
+            ready: Vec::new(),
+            prompt: Vec::new(),
+            timeouts: 0,
+        };
+        for i in 0..TM16_RUNS {
+            let known = child_pids(tm.ed.ide.pid);
+            tm.ed.fg()?;
+            input::chord(Mods::ALT, VK_T);
+            if !tm.ed.wait_popup(true, 2_000) {
+                return Err(format!("run {i}: the Terminal menu did not open"));
+            }
+            // 実行の直前に READY をリセットし、項目のキーを待ちなしで送る（IDE が起動時に立てた READY を数えない）
+            tm.ed.ide.reset_ready();
+            let t0 = proc::qpc();
+            input::tap_now(VK_W);
+            let ready = tm
+                .ed
+                .ide
+                .wait_ready(TM16_READY_MS)
+                .map(|t1| proc::qpc_ms(t0, t1));
+            let (pid, hwnd) = wait_new_window(tm.ed.ide.pid, &known, 10_000)
+                .map_err(|e| format!("run {i}: {e}"))?;
+            let dw = attach(&cx, Ide::attach(pid, hwnd)?, home)?;
+            match ready {
+                Some(ms) => o.ready.push(ms),
+                None => o.timeouts += 1,
+            }
+            if dw.tm.wait_prompt(home, 10_000).is_ok() {
+                o.prompt.push(proc::qpc_ms(t0, proc::qpc()));
+            }
+            // 閉じて消えたのを待つ（次の回の READY・ウィンドウの探索に混ざらないように）
+            if !dw.finish() {
+                return Err(format!(
+                    "run {i}: the terminal window did not close cleanly"
+                ));
+            }
+        }
+        Ok(o)
+    })();
+    close(tm);
+    r
+}
+
+/// TM17 の合否（SC-003・SC-004）：PWS ≤ 5 MB（読めていること）、CPU ≤ 0.1%、描き直し（paints + notifies）・タイマーの発火 0。NaN は不合格
+pub(crate) fn tm17_ok(pws_mb: f64, cpu: f64, paints: u64, fires: u64) -> bool {
+    pws_mb.is_finite() && pws_mb > 0.0 && pws_mb <= 5.0 && cpu <= 0.1 && paints == 0 && fires == 0
+}
+
+struct WinIdle {
+    pws_mb: f64,
+    cpu: f64,
+    paints: u64,
+    timer_fires: u64,
+    wall_s: f64,
+}
+
+/// 専用ウィンドウ（引数つきの直接起動）1 つが待機している 60 秒
+fn tm17(exe: &Path, tc: &Path, home: &str) -> Result<WinIdle, String> {
+    let cx = win_cx(exe, tc, home);
+    let ide = proc::launch_term_window(exe, home, &[(THEME_ENV, "light"), ("PROMPT", "$P$G")])?;
+    let dw = adopt_ide(&cx, ide, home)?;
+    let r = (|| {
+        sleep(Duration::from_secs(10));
+        let pws = pws_max(&dw.tm, 5_000);
+        if !pws.is_finite() || pws <= 0.0 {
+            return Err("the terminal window's PWS could not be read".to_string());
+        }
+        let t0 = dw.t()?;
+        let cpu0 = dw.tm.ed.ide.cpu_100ns().ok_or("cpu")?;
+        let w0 = Instant::now();
+        sleep(Duration::from_secs(60));
+        let cpu1 = dw.tm.ed.ide.cpu_100ns().ok_or("cpu")?;
+        let wall = w0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = dw.t()?;
+        if t1.tabs.len() != 1 || t1.state != "running" {
+            return Err(format!(
+                "the terminal changed during the wait: {}",
+                e2e_term::tabs_brief(&t1)
+            ));
+        }
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        Ok(WinIdle {
+            pws_mb: pws,
+            cpu: cpu_pct(cpu1 - cpu0, wall, cpus),
+            paints: (t1.paints - t0.paints) + (t1.notifies - t0.notifies),
+            timer_fires: t1.frame_timer_fires - t0.frame_timer_fires,
+            wall_s: wall / 1000.0,
+        })
+    })();
+    dw.finish();
+    let v = r?;
+    if v.wall_s < 59.0 {
+        return Err(format!("the window was only {:.1} s", v.wall_s));
+    }
+    Ok(v)
+}
+
+/// TM18 の合否（SC-005）：標本が 95 個以上届き（TM1 と同じ）、描画側の p95 ≤ 16.7 ms。標本が無い・NaN は不合格
+pub(crate) fn tm18_ok(samples: usize, p95_ide_ms: Option<f64>) -> bool {
+    samples >= 95 && p95_ide_ms.is_some_and(|v| v <= 16.7)
+}
+
+/// 専用ウィンドウ（引数つきの直接起動）のターミナルの入力の遅延：TM1 と同じ区間
+fn tm18(exe: &Path, tc: &Path, home: &str, warm: Warm) -> Result<Echo, String> {
+    let cx = win_cx(exe, tc, home);
+    let ide = proc::launch_term_window(exe, home, &[(THEME_ENV, "light"), ("PROMPT", "$P$G")])?;
+    let dw = adopt_ide(&cx, ide, home)?;
+    let r = echo_samples(&dw.tm, warm);
+    dw.finish();
+    r
+}
+
+/// TM19 の合否（SC-007）：IDE の PWS の増加 ≤ 0.5 MB、スレッド数が元と同じ。NaN は不合格
+pub(crate) fn tm19_ok(grow_mb: f64, threads_before: u32, threads_after: u32) -> bool {
+    grow_mb <= 0.5 && threads_before > 0 && threads_after == threads_before
+}
+
+struct Churn {
+    grow_mb: f64,
+    /// 1 回目を開いて閉じた後の増加（記録のみ）
+    first_mb: f64,
+    threads: (u32, u32),
+    handles: (u32, u32),
+}
+
+/// IDE のスレッド総数が `want` に戻るまで最大 `ms`。最後に数えた値を返す（戻らなければ `want` と違う値）
+fn wait_threads(pid: u32, want: u32, ms: u64) -> Result<u32, String> {
+    let end = Instant::now() + Duration::from_millis(ms);
+    loop {
+        let n = crate::e2e_ops::thread_counts(pid)
+            .ok_or("cannot count the IDE threads")?
+            .total;
+        if n == want || Instant::now() >= end {
+            return Ok(n);
+        }
+        sleep(Duration::from_millis(100));
+    }
+}
+
+/// IDE で専用ウィンドウを 10 回開いて閉じる。基準は 1 回も開く前
+fn tm19(exe: &Path, tc: &Path, home: &str) -> Result<Churn, String> {
+    let tm = launch(exe, tc, home, None)?;
+    let cx = win_cx(exe, tc, home);
+    let r = (|| {
+        let pid = tm.ed.ide.pid;
+        prime_terminal_menu(&tm)?;
+        tm.ed.click_text(0, 4.0, Button::Left)?;
+        sleep(Duration::from_secs(10));
+        let mb0 = pws_max(&tm, 3_000);
+        let th0 = crate::e2e_ops::thread_counts(pid)
+            .ok_or("cannot count the IDE threads")?
+            .total;
+        let h0 = tm.ed.ide.handle_count().ok_or("handle count")?;
+        let mut first = f64::NAN;
+        for i in 0..TM19_CYCLES {
+            let known = child_pids(pid);
+            tm.menu(VK_W)?;
+            let (wpid, hwnd) =
+                wait_new_window(pid, &known, 10_000).map_err(|e| format!("cycle {i}: {e}"))?;
+            let dw = adopt_ide(&cx, Ide::attach(wpid, hwnd)?, home)?;
+            if !dw.finish() {
+                return Err(format!(
+                    "cycle {i}: the terminal window did not close cleanly"
+                ));
+            }
+            if i == 0 {
+                sleep(Duration::from_secs(5));
+                first = pws_max(&tm, 2_000) - mb0;
+            }
+        }
+        // スレッドが元の数に戻るのを待ってから測る
+        let th1 = wait_threads(pid, th0, 5_000)?;
+        sleep(Duration::from_secs(10));
+        let mb1 = pws_max(&tm, 3_000);
+        let h1 = tm.ed.ide.handle_count().ok_or("handle count")?;
+        if !mb0.is_finite() || !mb1.is_finite() || mb0 <= 0.0 || mb1 <= 0.0 {
+            return Err("the IDE's PWS could not be read".into());
+        }
+        Ok(Churn {
+            grow_mb: mb1 - mb0,
+            first_mb: first,
+            threads: (th0, th1),
+            handles: (h0, h1),
+        })
+    })();
+    close(tm);
+    r
+}
+
+// ---------------------------------------------------------------------------------------------
 // TM10
 
 /// TM10 の結果：文字入力の遅延 p95（ms）の各回の値
@@ -1457,6 +1704,77 @@ pub fn run(exe: &Path, a: &Args) -> i32 {
             Err(e) => fail("TM15", e, &mut pass),
         }
     }
+    if want(a, "tm16") {
+        match tm16(exe, &tc, &home) {
+            Ok(o) => {
+                let (p, mx) = (median(&o.ready), percentile(&o.ready, 100));
+                eprintln!(
+                    "TM16 open: READY samples {}/{TM16_RUNS} (timeouts {}), median {p:?} ms, max {mx:?} ms; prompt (record only, upper bound) median {:?} ms over {}",
+                    o.ready.len(),
+                    o.timeouts,
+                    median(&o.prompt),
+                    o.prompt.len()
+                );
+                fields.push(format!("\"tm16_ready_p50_ms\":{}", ms(p)));
+                fields.push(format!("\"tm16_ready_max_ms\":{}", ms(mx)));
+                fields.push(format!("\"tm16_prompt_p50_ms\":{}", ms(median(&o.prompt))));
+                fields.push(format!("\"tm16_samples\":{}", o.ready.len()));
+                fields.push(format!("\"tm16_timeouts\":{}", o.timeouts));
+                pass &= tm16_ok(&o.ready, TM16_RUNS);
+            }
+            Err(e) => fail("TM16", e, &mut pass),
+        }
+    }
+    if want(a, "tm17") {
+        match tm17(exe, &tc, &home) {
+            Ok(m) => {
+                eprintln!(
+                    "TM17 terminal window idle {:.1} s: PWS {:.2} MB, cpu {:.3}%, paints+notifies {}, timer fires {}",
+                    m.wall_s, m.pws_mb, m.cpu, m.paints, m.timer_fires
+                );
+                fields.push(format!("\"tm17_pws_mb\":{}", json_num(m.pws_mb)));
+                fields.push(format!("\"tm17_cpu_pct\":{}", json_num(m.cpu)));
+                fields.push(format!("\"tm17_paints\":{}", m.paints));
+                fields.push(format!("\"tm17_timer_fires\":{}", m.timer_fires));
+                pass &= tm17_ok(m.pws_mb, m.cpu, m.paints, m.timer_fires);
+            }
+            Err(e) => fail("TM17", e, &mut pass),
+        }
+    }
+    if want(a, "tm18") {
+        match tm18(exe, &tc, &home, a.warm) {
+            Ok(e) => {
+                let (pa, pb) = (percentile(&e.tool_side, 95), percentile(&e.ide_side, 95));
+                eprintln!(
+                    "TM18 terminal window echo: samples {}, A p95 {pa:?} ms (record only), B p95 {pb:?} ms",
+                    e.tool_side.len()
+                );
+                fields.push(format!("\"tm18_echo_p95_ms\":{}", ms(pb)));
+                fields.push(format!("\"tm18_echo_tool_p95_ms\":{}", ms(pa)));
+                fields.push(format!("\"tm18_samples\":{}", e.tool_side.len()));
+                pass &= tm18_ok(e.tool_side.len(), pb);
+            }
+            Err(e) => fail("TM18", e, &mut pass),
+        }
+    }
+    if want(a, "tm19") {
+        match tm19(exe, &tc, &home) {
+            Ok(c) => {
+                eprintln!(
+                    "TM19 {TM19_CYCLES} windows opened and closed: IDE PWS {:+.2} MB (after the first {:+.2} MB), threads {} -> {}, handles {} -> {} (record only)",
+                    c.grow_mb, c.first_mb, c.threads.0, c.threads.1, c.handles.0, c.handles.1
+                );
+                fields.push(format!("\"tm19_grow_mb\":{}", json_num(c.grow_mb)));
+                fields.push(format!("\"tm19_first_mb\":{}", json_num(c.first_mb)));
+                fields.push(format!("\"tm19_threads_before\":{}", c.threads.0));
+                fields.push(format!("\"tm19_threads_after\":{}", c.threads.1));
+                fields.push(format!("\"tm19_handles_before\":{}", c.handles.0));
+                fields.push(format!("\"tm19_handles_after\":{}", c.handles.1));
+                pass &= tm19_ok(c.grow_mb, c.threads.0, c.threads.1);
+            }
+            Err(e) => fail("TM19", e, &mut pass),
+        }
+    }
     if want(a, "tm10") {
         match tm10(exe) {
             Ok(r) => {
@@ -1546,5 +1864,63 @@ mod tests {
         assert!(!tm15_ok(3.01, 0.0));
         assert!(!tm15_ok(1.0, 0.51));
         assert!(!tm15_ok(f64::NAN, 0.0));
+    }
+
+    #[test]
+    fn tm16_needs_all_samples_and_a_median_within_100_ms() {
+        let ok = vec![60.0; 20];
+        assert!(tm16_ok(&ok, 20));
+        // タイムアウトの回を数えず 19 個しか無い → 不合格（値として数えない）
+        assert!(!tm16_ok(&ok[..19], 20));
+        assert!(!tm16_ok(&[], 20));
+        assert!(!tm16_ok(&[], 0));
+        // 中央値 100 ms は合格、超えれば不合格（平均ではなく中央値）
+        let mut v = vec![100.0; 20];
+        assert!(tm16_ok(&v, 20));
+        for x in v.iter_mut().take(11) {
+            *x = 100.5;
+        }
+        assert!(!tm16_ok(&v, 20));
+        let mut w = vec![40.0; 20];
+        w[0] = 900.0;
+        assert!(tm16_ok(&w, 20));
+        w[1] = f64::NAN;
+        assert!(!tm16_ok(&w, 20));
+    }
+
+    #[test]
+    fn tm17_thresholds_are_the_contract_values() {
+        assert!(tm17_ok(5.0, 0.1, 0, 0));
+        assert!(!tm17_ok(5.01, 0.0, 0, 0));
+        assert!(!tm17_ok(2.0, 0.11, 0, 0));
+        assert!(!tm17_ok(2.0, 0.0, 1, 0));
+        assert!(!tm17_ok(2.0, 0.0, 0, 1));
+        // PWS を読めなかった（0・NaN）は合格にならない
+        assert!(!tm17_ok(0.0, 0.0, 0, 0));
+        assert!(!tm17_ok(f64::NAN, 0.0, 0, 0));
+        assert!(!tm17_ok(2.0, f64::NAN, 0, 0));
+    }
+
+    #[test]
+    fn tm18_needs_samples_and_a_p95_within_16_7_ms() {
+        assert!(tm18_ok(100, Some(16.7)));
+        assert!(tm18_ok(95, Some(3.0)));
+        assert!(!tm18_ok(94, Some(3.0)));
+        assert!(!tm18_ok(0, None));
+        assert!(!tm18_ok(100, None));
+        assert!(!tm18_ok(100, Some(16.71)));
+        assert!(!tm18_ok(100, Some(f64::NAN)));
+    }
+
+    #[test]
+    fn tm19_needs_a_small_growth_and_the_same_thread_count() {
+        assert!(tm19_ok(0.5, 7, 7));
+        assert!(tm19_ok(-0.2, 7, 7));
+        assert!(!tm19_ok(0.51, 7, 7));
+        assert!(!tm19_ok(0.1, 7, 8));
+        assert!(!tm19_ok(0.1, 8, 7));
+        assert!(!tm19_ok(f64::NAN, 7, 7));
+        // スレッドを数えられなかった（0）は合格にならない
+        assert!(!tm19_ok(0.0, 0, 0));
     }
 }

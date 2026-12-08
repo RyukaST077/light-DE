@@ -1,6 +1,6 @@
 # M-036 ui_messages
 
-← SCR-005、SCR-006、SCR-007、SCR-008、SCR-009、SCR-010、SCR-011、SCR-012、SCR-013、SCR-014、SCR-018、SCR-001（ステータスバー）、FNC-003、FNC-006、FNC-007、FNC-009、FNC-013、FNC-014、FNC-022、FNC-025、FNC-026、FNC-027、FNC-028、FNC-029、FNC-032、FNC-035、FR-009 ／ 画面 → [00_Screen_Common](../07_Screen_Design/00_Screen_Common.md) §3.2（メッセージ一覧・原因文・名前の理由）、§3.13 ／ IF → [00_Interface_Common](../08_Interface_Design/00_Interface_Common.md) §2.3 ／ → M-025、M-029、M-002
+← SCR-005、SCR-006、SCR-007、SCR-008、SCR-009、SCR-010、SCR-011、SCR-012、SCR-013、SCR-014、SCR-018、SCR-019、SCR-001（ステータスバー）、FNC-003、FNC-006、FNC-007、FNC-009、FNC-013、FNC-014、FNC-022、FNC-025、FNC-026、FNC-027、FNC-028、FNC-029、FNC-032、FNC-035、FR-009 ／ 画面 → [00_Screen_Common](../07_Screen_Design/00_Screen_Common.md) §3.2（メッセージ一覧・原因文・名前の理由）、§3.13 ／ IF → [00_Interface_Common](../08_Interface_Design/00_Interface_Common.md) §2.3 ／ → M-025、M-029、M-002
 
 ## 1. 概要
 利用者に見せる文言を一か所に集める（03 §10.2「文言は ui が型から決める」）。
@@ -22,7 +22,7 @@
 | -- | -- | -- |
 | 確認 | C-001、C-002、C-003、C-004、C-005、C-006、C-007、C-008、C-009 | TaskDialog（`TaskDialogSpec`） |
 | 確認（バー） | C-010 | ConflictBar（M-033） |
-| エラー | E-101、E-102、E-103、E-104、E-201、E-202、E-203、E-301、E-401、E-402、E-901 | TaskDialog（エラーアイコン、［OK］のみ）：SCR-018 |
+| エラー | E-101、E-102、E-103、E-104、E-201、E-202、E-203、E-301、E-302、E-401、E-402、E-901 | TaskDialog（エラーアイコン、［OK］のみ）：SCR-018 |
 | 警告 | W-001、W-002、W-101、W-102、W-103、W-104、W-201 | ステータスバー（消えない：仮置き S-02） |
 | 情報 | I-001、I-002、I-003、I-004、I-005、I-006、I-007、I-008、I-009、I-301 | ステータスバー（5 秒：仮置き S-03。I-002・I-009 は完了まで）、I-003・I-005 は SCR-002 内、I-004 は SCR-003 内、I-301 はターミナルの最終行 |
 
@@ -76,7 +76,7 @@
 ## 5. 内部構造
 ```rust
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MessageId { C001, C002, /* … */ C010, E101, E102, E103, E104, E201, E202, E203, E301, E401, E402, E901,
+pub enum MessageId { C001, C002, /* … */ C010, E101, E102, E103, E104, E201, E202, E203, E301, E302, E401, E402, E901,
                      W001, W002, W101, W102, W103, W104, W201,
                      I001, I002, I003, I004, I005, I006, I007, I008, I009, I301 }
 pub enum Display { Dialog, Bar, Status { sticky: bool }, InOverlay, TerminalLine }
@@ -85,6 +85,11 @@ pub enum Operation { Open, Save, SaveAs, OpenFolder, CreateFile, CreateFolder, R
                      SpawnShell, ApplySettings, SaveSettings, Restore, Snapshot }
 ```
 - `Message::text()` は `{name}` 等の差し込みを行い、未定義の差し込みは空文字にする。
+
+- 単位 #20 の注記（specs/020-terminal-window、contracts/launch.md §3）：
+  - **E-302**（新しいターミナルウィンドウを開けない）：`e302_task(kind, code)` が M-025 に渡す仕様を作る。主文「新しいターミナルウィンドウを開けませんでした。」、補足に原因文（§4.2 の {cause}。起動の失敗は `Spawn`）、詳細に `コード: E-302 ／ 種別: {kind} ／ OS エラー: 0x{code}`、［OK］だけ。作業フォルダ・コマンドは載せない。`Operation` の変換表には載せず、app が起動の失敗（`PlatformError` の `kind`・`code`）から直接作る（M-002 §4.6）。ダイアログの tag は `LAUNCH_ERROR_TAG = 21`（既存の 16〜20 と重ならない。E-301 と同じく、OK を押した後の処理は無い）。
+  - `term_window_title(front, folder)`：専用ウィンドウのタイトル。「{番号}: {シェル} — {フォルダ名} — ターミナル — Ultra Lightweight IDE」。フォルダ名が取れないときはその区切りを省き、ターミナルが 1 つも無いときは「ターミナル — Ultra Lightweight IDE」。表示する名前の制御文字は §4.4 と同じ置き換え。ドライブの直下（`C:\`）はパスをそのまま使う。
+  - `TERM_WINDOW_MENU_LABELS`：専用ウィンドウのメニューバーの見出し（［ターミナル(T)］の 1 つだけ）。
 
 ## 6. エラーハンドリング
 - 変換表に無い組み合わせは E-901 にする（落とさない）。単体テストで `Operation × ErrorKind` の全組み合わせが何らかの ID になることを確認する。

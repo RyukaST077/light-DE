@@ -1,6 +1,6 @@
 # M-029 ui_shell
 
-← SCR-001、SCR-005、SCR-006、SCR-018、FNC-001、FNC-002、FNC-022、FNC-034、FR-001、FR-002、FR-031、NFR-004、NFR-020、ADR-018、ASM-107 ／ 画面 → [00_Screen_Common](../07_Screen_Design/00_Screen_Common.md) §3.1、§3.3、§3.5、§3.7、§3.9、[SCR-001](../07_Screen_Design/SCR-001_メインウィンドウ.md) ／ → M-002、M-030〜M-036、M-020（`Renderer`、`Window`）
+← SCR-001、SCR-005、SCR-006、SCR-018、SCR-019、FNC-001、FNC-002、FNC-022、FNC-034、FR-001、FR-002、FR-031、NFR-004、NFR-020、ADR-018、ASM-107 ／ 画面 → [00_Screen_Common](../07_Screen_Design/00_Screen_Common.md) §3.1、§3.3、§3.5、§3.7、§3.9、[SCR-001](../07_Screen_Design/SCR-001_メインウィンドウ.md) ／ → M-002、M-030〜M-036、M-020（`Renderer`、`Window`）
 
 ## 1. 概要
 メインウィンドウ（SCR-001）の枠を受け持つ。領域の配置（レイアウト）、メニューバー、タブバー、ステータスバー、分割線、フォーカスの移動、パネルの開閉、通知（W-／I-）の表示時間を管理し、各領域の描画・入力を子のビュー（M-030〜M-033）へ振り分ける。状態は M-002 の `AppState` を読むだけで、変更は `Command`（M-034）を返して M-002 に依頼する。
@@ -109,6 +109,15 @@
 ### 4.6 `Shell::title_text`
 - 「{表示名}{未保存なら ●} — {ワークスペース名} — Ultra Lightweight IDE」（SCR-001 §6）。変化したときだけ `SetWindowTextW` を依頼する。
 
+### 4.7 単位 #20 の注記：ターミナル専用のウィンドウ（`term_only`：specs/020-terminal-window、R-01・R-04・R-05）
+- `Shell::new_terminal_only(theme)` で作る（`Shell::new` は `term_only = false`）。`term_only` は作るときに決め、変わらない。不変条件：`panels.tree_visible == false`、`panels.term_visible == true`、`focus ∈ {Terminal, MenuBar}`。IDE の形（レイアウト・描画・キー）は変えない（SW04）。
+- **レイアウト**（`layout_term_only`）：上からメニューバー（高さ 26）、ターミナルの見出し（高さ 22）、本体（残り全部）。ツリー・分割線・競合バーは `None`、タブバー・エディタ・ステータスバーは大きさ 0。クライアントが小さくても矩形は負にならない。
+- **描画**：メニュー・見出し・本体だけ。エディタの案内文・ステータスの文字・ツリーの文字は描かない。全面に塗り残しがない（本体は app がターミナルの画面を描く）。
+- **フォーカス**：どこをクリックしても、ターミナルかメニューバー。`Editor`・`Tree` を指定しても `Terminal` になる。メニューバーを出ると `Terminal` へ戻る。`ViewToggleTree`・`ViewToggleTerminal`・`ViewResizePanel`・`ViewFocusNext`／`Prev` は何もしない。
+- **キー**：`keymap::term_window_lookup`（M-034）だけを引く。表に無いキー（Ctrl+K・F6・Ctrl+Shift+←→・Ctrl+J など）はシェルへ渡り、Ctrl+K の 2 段のキーの待機も起こさない。Alt・F10・Alt+T・Alt+F4 は表より前の今の経路で働く。`KeyEvent::repeat` が立った `TerminalNewWindow` は処理済みにするだけでコマンドを出さない（押し続けで開き続けない）。
+- **メニュー**：`menus()` と `menu_labels()` が `term_only` で切り替わる（IDE は 5 つ、専用は［ターミナル(T)］の 1 つ。`←→` でも同じ見出し）。アクセスキーは Alt+T だけで、Alt+F・E・W・V ではメニューが開かない。
+- **ターミナルの見出しのタブ**（`termbar`）は IDE と同じ部品を使う。
+
 ## 5. 内部構造
 ```rust
 pub struct Shell {
@@ -120,6 +129,7 @@ pub struct Shell {
     termbar: TermBar,            // ターミナルの見出しのタブ（単位 #19）
     status: StatusSlot,          // 左端の通知
     drag: Option<SplitterDrag>,
+    term_only: bool,            // ターミナル専用のウィンドウ（単位 #20。作るときに決め、変わらない）
 }
 pub struct PanelState { pub tree_visible: bool, pub tree_width: f32,
                         pub term_visible: bool, pub term_height: Option<f32> } // None＝初回は 30%
@@ -139,3 +149,4 @@ enum StatusSlot { Empty, Warning(Message), Info { msg: Message, sticky: bool } }
 | -- | -- | -- | -- |
 | 1.1 | 2026-11-28 | 単位 #1（001-app-shell-skeleton）の実装に合わせて具体化を注記（InputResult、Alt 押下状態の解除） | — |
 | 1.2 | 2026-12-07 | 単位 #19（specs/019-terminal-tabs）：ターミナルの見出しのタブ（`shell/termbar.rs`、追加ボタン、× ・中クリック）を注記 | — |
+| 1.3 | 2026-12-08 | 単位 #20（specs/020-terminal-window）：`term_only`（専用のレイアウト・描画・フォーカス・キー・メニューバー）を注記（§4.7） | PO（2026-12-08、specs/020 の承認） |

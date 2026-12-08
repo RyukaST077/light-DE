@@ -58,7 +58,7 @@ fn item_counts_and_separator_positions() {
         (13, &[2, 7, 10]),
         (4, &[]),
         (8, &[2, 5]),
-        (5, &[2]),
+        (6, &[3]),
     ];
     for (i, (n, seps)) in want.iter().enumerate() {
         assert_eq!(MENUS[i].items.len(), *n, "{}", MENUS[i].title);
@@ -112,6 +112,7 @@ fn item_labels_match_design() {
         labels(4),
         [
             Some("新しいターミナル(N)"),
+            Some("新しいターミナルウィンドウ(W)"),
             Some("ターミナルを閉じる(C)"),
             None,
             Some("コピー(Y)"),
@@ -254,6 +255,8 @@ fn only_twenty_items_enabled_in_this_unit() {
             Command::ViewFocusPrev,
             // 単位 #12（TF29）：未起動は［新しいターミナル］だけ（［閉じる］［コピー］［貼り付け］はセッションがあるとき）
             Command::TerminalNew,
+            // 020：専用ウィンドウを開くのは常に有効
+            Command::TerminalNewWindow,
         ]
     );
 }
@@ -389,7 +392,8 @@ fn popup_enabled_set_for_this_unit() {
             "ターミナル(M)",
             "次の領域へ(F)",
             "前の領域へ(B)",
-            "新しいターミナル(N)"
+            "新しいターミナル(N)",
+            "新しいターミナルウィンドウ(W)"
         ]
     );
 }
@@ -449,4 +453,172 @@ fn cm05_workspace_menu_items_follow_cm01_to_cm04() {
         assert_eq!(en, want, "{cx:?}");
     }
     assert!(Command::FileOpenFolder.is_enabled(&item) && Command::FileQuickOpen.is_enabled(&item));
+}
+
+// ---- 020：ターミナル専用のウィンドウのメニュー（contracts/ui-app.md §2：MW01〜MW03）
+
+fn term_window_shell() -> ulide_ui::Shell {
+    use ulide_platform::fake::RecordingRenderer;
+    use ulide_platform::ui::{RectDip, SizeDip};
+    let mut s = ulide_ui::Shell::new_terminal_only(&ulide_ui::theme::LIGHT);
+    s.set_client_size(SizeDip { w: 960.0, h: 600.0 });
+    let mut rr = RecordingRenderer::new();
+    s.paint(
+        &mut rr,
+        RectDip {
+            x: 0.0,
+            y: 0.0,
+            w: 960.0,
+            h: 600.0,
+        },
+    );
+    s
+}
+
+#[test]
+fn term_window_menu_is_one_terminal_menu_with_close_window() {
+    use ulide_ui::keymap::TERM_WINDOW_MENUS;
+    assert_eq!(TERM_WINDOW_MENUS.len(), 1);
+    let m = &TERM_WINDOW_MENUS[0];
+    assert_eq!((m.title, m.access), ("ターミナル", 'T'));
+    assert_eq!(messages::TERM_WINDOW_MENU_LABELS[0], "ターミナル(T)");
+    let got: Vec<_> = m
+        .items
+        .iter()
+        .map(|i| match i {
+            MenuItem::Item {
+                label,
+                shortcut,
+                cmd,
+                ..
+            } => Some((*label, *shortcut, *cmd)),
+            MenuItem::Separator => None,
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            Some((
+                "新しいターミナル(N)",
+                Some("Ctrl+Shift+@"),
+                Command::TerminalNew
+            )),
+            Some((
+                "新しいターミナルウィンドウ(W)",
+                Some("Ctrl+Alt+Shift+@"),
+                Command::TerminalNewWindow
+            )),
+            Some(("ターミナルを閉じる(C)", None, Command::TerminalClose)),
+            Some(("ウィンドウを閉じる(X)", Some("Alt+F4"), Command::AppExit)),
+            None,
+            Some(("コピー(Y)", Some("Ctrl+Shift+C"), Command::TerminalCopy)),
+            Some(("貼り付け(P)", Some("Ctrl+Shift+V"), Command::TerminalPaste)),
+        ]
+    );
+    // 表示のショートカットは IDE の表と一致する（専用ウィンドウだけの束縛は表示が同じ）
+    for it in m.items {
+        if let MenuItem::Item { shortcut, cmd, .. } = it
+            && !matches!(cmd, Command::TerminalNext | Command::TerminalPrev)
+        {
+            assert_eq!(shortcut.map(str::to_owned), shortcut_text(*cmd), "{cmd:?}");
+        }
+    }
+}
+
+#[test]
+fn mw01_term_window_opens_only_the_terminal_menu() {
+    use ulide_platform::ui::KeyEvent;
+    use ulide_ui::{InputResult, MenuBarState, Shell};
+    let cx = CommandContext::for_this_unit();
+    let ke = |vk: u16, mods: &str| KeyEvent {
+        vk,
+        ctrl: mods.contains('C'),
+        shift: mods.contains('S'),
+        alt: mods.contains('A'),
+        repeat: false,
+        composing: false,
+    };
+    let down = |s: &mut Shell, vk, mods| -> InputResult { s.on_key_down(&ke(vk, mods), &cx) };
+    let items = |r: &InputResult| r.open_menu.as_ref().expect("メニューが開く").items.len();
+
+    // Alt+T
+    let mut s = term_window_shell();
+    let r = down(&mut s, 0x54, "A");
+    assert!(r.handled);
+    assert_eq!(items(&r), 7);
+    assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 0 });
+    // F10 → Enter
+    let mut s = term_window_shell();
+    down(&mut s, 0x79, "");
+    assert_eq!(s.menu_bar_state(), MenuBarState::Focused { index: 0 });
+    let r = down(&mut s, 0x0D, "");
+    assert_eq!(items(&r), 7);
+    // Alt 単独 → ←→ でも同じ見出し
+    let mut s = term_window_shell();
+    down(&mut s, 0x12, "A");
+    s.on_key_up(&ke(0x12, ""), &cx);
+    assert_eq!(s.menu_bar_state(), MenuBarState::Focused { index: 0 });
+    for vk in [0x25, 0x27] {
+        down(&mut s, vk, "");
+        assert_eq!(s.menu_bar_state(), MenuBarState::Focused { index: 0 });
+    }
+    // ポップアップの ←→ も同じメニューを開き直す
+    down(&mut s, 0x28, "");
+    let r = s.on_menu_result(ulide_platform::ui::MenuOutcome::MoveRight, &cx);
+    assert_eq!(items(&r), 7);
+}
+
+#[test]
+fn mw02_term_window_alt_f_e_w_v_do_not_open_a_menu() {
+    use ulide_platform::ui::KeyEvent;
+    use ulide_ui::MenuBarState;
+    let cx = CommandContext::for_this_unit();
+    for vk in [0x46, 0x45, 0x57, 0x56] {
+        let mut s = term_window_shell();
+        let r = s.on_key_down(
+            &KeyEvent {
+                vk,
+                ctrl: false,
+                shift: false,
+                alt: true,
+                repeat: false,
+                composing: false,
+            },
+            &cx,
+        );
+        assert!(r.open_menu.is_none() && !r.handled, "vk={vk:#X}");
+        assert_eq!(s.menu_bar_state(), MenuBarState::Inactive);
+    }
+}
+
+#[test]
+fn mw03_focus_returns_to_the_terminal_after_esc_and_after_running_an_item() {
+    use ulide_platform::ui::{KeyEvent, MenuOutcome};
+    use ulide_ui::Area;
+    let cx = CommandContext::for_this_unit();
+    let ke = |vk: u16, alt: bool| KeyEvent {
+        vk,
+        ctrl: false,
+        shift: false,
+        alt,
+        repeat: false,
+        composing: false,
+    };
+    // Esc（メニューバーの見出しを選択中）
+    let mut s = term_window_shell();
+    s.on_key_down(&ke(0x79, false), &cx);
+    assert_eq!(s.focus(), Area::MenuBar);
+    s.on_key_down(&ke(0x1B, false), &cx);
+    assert_eq!(s.focus(), Area::Terminal);
+    // ポップアップを取り消す → 見出し → Esc
+    s.on_key_down(&ke(0x54, true), &cx);
+    s.on_menu_result(MenuOutcome::Cancelled, &cx);
+    assert_eq!(s.focus(), Area::MenuBar);
+    s.on_key_down(&ke(0x1B, false), &cx);
+    assert_eq!(s.focus(), Area::Terminal);
+    // 項目の実行（［新しいターミナルウィンドウ］は 2 番目）
+    s.on_key_down(&ke(0x54, true), &cx);
+    let r = s.on_menu_result(MenuOutcome::Selected(2), &cx);
+    assert_eq!(r.commands, [Command::TerminalNewWindow]);
+    assert_eq!(s.focus(), Area::Terminal);
 }

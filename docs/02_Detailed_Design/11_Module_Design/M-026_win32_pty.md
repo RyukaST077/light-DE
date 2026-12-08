@@ -1,6 +1,6 @@
 # M-026 win32_pty
 
-← FNC-004、FNC-029、FNC-030、FNC-032、SCR-001、SCR-006、SCR-014、SCR-018、IF-001、FR-005、FR-052、FR-055、FR-058、FR-059、FR-060、BRL-013、BRL-015、ADR-008、ASM-049、ASM-050、ASM-110、仮置き I-06、I-21、S-28、S-40 ／ → [M-020](M-020_platform.md)、M-019、M-001
+← FNC-004、FNC-029、FNC-030、FNC-032、SCR-001、SCR-006、SCR-014、SCR-018、SCR-019、IF-001、FR-005、FR-052、FR-055、FR-058、FR-059、FR-060、BRL-013、BRL-015、ADR-008、ASM-049、ASM-050、ASM-110、仮置き I-06、I-21、S-28、S-40 ／ → [M-020](M-020_platform.md)、M-019、M-001
 
 ## 1. 概要
 IF-001 の疑似コンソール（ConPTY）・プロセス起動・ジョブオブジェクトを実装する（`Pty`・`PtyControl` トレイト）。出力の読み取り・入力の書き込みのスレッドは M-019 が持ち、このモジュールは `Read`／`Write` を実装したパイプの端と、サイズ変更・実行中判定・終了の操作を提供する。
@@ -10,7 +10,7 @@ IF-001 の疑似コンソール（ConPTY）・プロセス起動・ジョブオ�
 
 ## 2. パッケージ/配置
 - **Package**：`ulide-platform-win32`
-- **File**：`crates/platform-win32/src/pty.rs`、`job.rs`
+- **File**：`crates/platform-win32/src/pty.rs`、`job.rs`、`launcher.rs`（新しいターミナルウィンドウの起動：単位 #20、§4.8）
 
 ## 3. 依存関係 (Dependencies)
 - `windows`（`Win32_System_Console`、`Win32_System_Threading`、`Win32_System_JobObjects`、`Win32_System_Pipes`、`Win32_Storage_FileSystem`、`Win32_System_Diagnostics_ToolHelp`（子プロセス名））
@@ -69,6 +69,18 @@ IF-001 の疑似コンソール（ConPTY）・プロセス起動・ジョブオ�
 - IDE の終了のとき（M-001）、全セッションに `close` を出した後で呼ぶ。生きているセッションの `done` を、1 つの期限（合計で最大 `ms`）の中で順に待つ。無ければすぐ `true`。片付けは各セッションの制御スレッドで並行して進むので、全体の時間は最も遅い 1 つ分で、ターミナルの数に比例して延びない。時間切れでも、外側のジョブが残りを終わらせる。
 - `start` のたびに、消えたセッションの `Weak` を一覧から除く（終わったセッションのメモリを持ち続けない）。
 
+### 4.8 `Win32Launcher`（新しいターミナルウィンドウの起動：単位 #20）
+#### 概要
+`WindowLauncher`（M-020）の Win32 実装（`launcher.rs`）。利用者が「新しいターミナルウィンドウ」を操作したときに、動いている製品自身を `--terminal-window "<作業フォルダ>"` つきで別のプロセスとして起動する（BRL-017・ASM-031 の例外：PO 承認 2026-12-08。specs/020 R-02・R-03、contracts/launch.md §2）。製品が `CreateProcessW` を呼ぶのは、ここと `pty.rs` だけ（`crates/app/tests/no_exec.rs` が許す数を固定する。実行ファイルを引数で受け取る口は作らない）。
+#### 処理フロー
+1. `open_terminal_window(cwd, done)`：`GetModuleFileNameW(None)` で自分の実行ファイルの絶対パスを得る（バッファは 512 文字から、足りなければ倍にして 65,536 文字まで）。得られなければ `done(Err(Spawn, OS のコード))`。
+2. 小さなスレッド `ulide-launch`（スタック 64 KiB）を 1 つ作り、UI スレッドでは待たない。作れなければ `done(Err)`。
+3. スレッドで `CreateProcessW` を呼ぶ。`lpApplicationName` は手順 1 の絶対パスだけ（検索パスを使わないので、ワークスペースの中の同名の実行ファイルを実行しない：BRL-017）。コマンドラインは UTF-16 のまま `"<exe>" --terminal-window "<フォルダ>"`。フォルダの末尾の連続する `\` は閉じの `"` を打ち消すので 2 倍にする（`C:\`、`\server\share` も往復する）。フォルダが空なら引数ごと省く。受け側は `args_os` で読む（日本語・空白・不正なサロゲートも保つ：M-001）。
+4. `bInheritHandles = false`、標準ハンドルなし、`CREATE_UNICODE_ENVIRONMENT`。環境変数と現在のフォルダは引き継ぐ（作業フォルダは引数で渡す。現在のフォルダで渡すと、そのプロセスがフォルダをつかみ続けて名前の変更・削除を妨げる）。プロセス・スレッドのハンドルはすぐ閉じる。ジョブには入れない（開いた後のつながりを残さない：IDE のジョブに入っているのはシェルだけ）。
+5. 結果を `done` へ 1 回だけ渡してスレッドを終える（終わればスレッドもメモリも残らない）。失敗は `PlatformError { kind: Spawn, code }`（フォルダは載せない）で、app が E-302（M-036）にする。
+- 制限：IDE 自体がジョブの中にある場合（例：IDE のターミナルから別の IDE を起動した）は、専用ウィンドウも同じジョブに入り、外側の IDE の終了で終わる。ターミナルから起動したプログラムの今の扱いと同じ。
+- 単体試験：LA01〜LA04（絶対パスだけを使う、継承しない、失敗で `done(Err)` が 1 回、UI スレッドで待たず終了後にスレッドが残らない）、ST02（空白・日本語・`&`・`%`・末尾の `\`・`C:\`・`\server\share`・不正なサロゲートが、OS の分解（`CommandLineToArgvW`）を通して元に戻る）。
+
 ## 5. 内部構造 (Struct/Member)
 ```rust
 pub struct Win32Pty {
@@ -102,3 +114,4 @@ pub enum CloseResult { Exited(u32), ForceKilled }
 | -- | -- | -- | -- |
 | 1.1 | 2026-12-03 | 単位 #12：スレッド 2 本・Job・閉じる手順・`wait_active`・測定の入口（A-021・A-022・A-028） | — |
 | 1.2 | 2026-12-07 | 単位 #19（specs/019-terminal-tabs）：ジョブを外側（ウィンドウ）と内側（セッション）の 2 段に、閉じるときは残った子も終わらせる、`wait_active` を `wait_all` に（§4.4〜§4.7） | — |
+| 1.3 | 2026-12-08 | 単位 #20（specs/020-terminal-window）：`Win32Launcher`（`launcher.rs`、§4.8）を足す。製品が自分自身を別プロセスとして起動する唯一の経路（BRL-017・ASM-031 の改訂） | PO（2026-12-08、specs/020 の承認） |

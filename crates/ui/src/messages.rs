@@ -70,6 +70,9 @@ pub const MENU_BAR_LABELS: [&str; 5] = [
     "ターミナル(T)",
 ];
 
+/// ターミナル専用のウィンドウのメニューバーの見出し（［ターミナル(T)］だけ：020）。
+pub const TERM_WINDOW_MENU_LABELS: [&str; 1] = ["ターミナル(T)"];
+
 /// メニューの見出し（アクセスキーなし）。
 pub const MENU_TITLES: [&str; 5] = ["ファイル", "編集", "ワークスペース", "表示", "ターミナル"];
 
@@ -733,6 +736,43 @@ pub fn e301_task(shell: &str, kind: ErrorKind, code: u32) -> TaskSpec {
         buttons: vec![(BTN_OK, "OK".to_string())],
         default: BTN_OK,
         on_cancel: Some(BTN_OK),
+    }
+}
+
+/// E-302 のダイアログの tag（既存の tag と重ならない値：020）。
+pub const LAUNCH_ERROR_TAG: u32 = 21;
+
+/// E-302（新しいターミナルウィンドウを起動できない。OK だけ：contracts/launch.md §3）。
+/// 本文に原因、詳細欄にコード・種別・OS エラー（フォルダ・コマンドは載せない）。
+pub fn e302_task(kind: ErrorKind, code: u32) -> TaskSpec {
+    ok_error_task(
+        "新しいターミナルウィンドウを開けませんでした。".to_string(),
+        cause_text(kind, code),
+        Some(format!(
+            "コード: E-302 ／ 種別: {} ／ OS エラー: 0x{code:08X}",
+            kind.name()
+        )),
+    )
+}
+
+/// ターミナル専用のウィンドウのタイトル：「{番号}: {シェル} — {フォルダ名} — ターミナル — 製品名」（TW13）。
+/// `folder` は表示するフォルダ名（ドライブの直下はパスそのまま）。ターミナルが無いとき（`None`）は
+/// 「ターミナル — 製品名」。
+pub fn term_window_title(front: Option<(u32, &str)>, folder: &str) -> String {
+    match front {
+        // フォルダ名が取れない（ホームも無い）ときは、その区切りを省く
+        Some((n, shell)) if folder.is_empty() => {
+            format!(
+                "{n}: {} — ターミナル — {PRODUCT_NAME}",
+                escape_display(shell)
+            )
+        }
+        Some((n, shell)) => format!(
+            "{n}: {} — {} — ターミナル — {PRODUCT_NAME}",
+            escape_display(shell),
+            escape_display(folder)
+        ),
+        None => format!("ターミナル — {PRODUCT_NAME}"),
     }
 }
 

@@ -1,15 +1,17 @@
 # M-020 platform
 
-← ADR-001、ADR-005、CON-007、IF-001、IF-002、IF-003、IF-004、IF-005、IF-007、IF-008、IF-009、TBL-004 §2.1、08 共通 §2.3 ／ → 実装 [M-021](M-021_win32_window.md)〜[M-028](M-028_win32_fs.md)、利用 M-009、M-011、M-013、M-014、M-015、M-019、M-029〜M-033
+← ADR-001、ADR-005、CON-007、IF-001、IF-002、IF-003、IF-004、IF-005、IF-007、IF-008、IF-009、SCR-019、TBL-004 §2.1、08 共通 §2.3 ／ → 実装 [M-021](M-021_win32_window.md)〜[M-028](M-028_win32_fs.md)、利用 M-009、M-011、M-013、M-014、M-015、M-019、M-029〜M-033
 
 ## 1. 概要
 OS の機能を抽象化したトレイト（インターフェース）と、共通のエラー型・偽実装を持つ crate。`core`・`term`・`ui` はこの crate のトレイトだけを使い、`platform-win32`（M-021〜M-028）が実装を提供する（ADR-001）。単体テストでは偽実装に差し替えて OS の失敗を再現する（00_Module_Common §1.7）。`unsafe` は書かない（`#![forbid(unsafe_code)]`）。
 - 単位 #12 の注記（specs/013-integrated-terminal、A-021、A-022）：`pty` モジュールを足す（`PtySpec`・`SpawnInfo`・`PtyEnd`／`EndReason`・`PtySink`・`PtyControl`・`Pty: Send + Sync`。§の `PtyParts { reader, writer, control }` の代わり）。`TextShaper::shape_grid_line`（セルの格子にそろえた整形）、`layout_owner::TERMINAL = 0x04`（`terminal_owner(n)`）、`Paths::home_dir`（既定 `None`、Win32 は `%USERPROFILE%`）、測定用の `WindowHandler::probe_terminal`・`perf_term` と `TerminalProbe`（行は FNV-1a のハッシュだけ：FR-040）を足す。
 - 単位 #13 の注記（specs/014-settings-theme-font、A-012、R-08）：`FontRole::Terminal` を足す（ターミナルは自前のフォントの枠を持つ）。`Window::set_fonts(&FontConfig)`、`Display::font_exists`・`font_families` を実装する。文字列のキャッシュは既存の予算の中で Ui 1 MB／Editor 384 KB／Terminal 128 KB に分ける。フォントの代替は Cascadia Mono → Consolas。
 
+- 単位 #20 の注記（specs/020-terminal-window、R-02・R-03、data-model §2）：`launch` モジュールを足す。`WindowLauncher: Send + Sync`（`open_terminal_window(cwd: PathBuf, done: Box<dyn FnOnce(Result<(), PlatformError>) + Send>)`。待たずに戻り、結果は別のスレッドから `done` へ 1 回だけ）と、専用ウィンドウを示す引数名の定数 `TERMINAL_WINDOW_ARG = "--terminal-window"`（起動する側 M-026 と受け取る側 M-001 で共有する）。偽実装は `FakeLauncher`（依頼されたフォルダを記録し、設定した失敗かその場の成功を返す）。
+
 ## 2. パッケージ/配置
 - **Package**：`ulide-platform`
-- **File**：`crates/platform/src/lib.rs`（エラー型・共通型）、`fs.rs`、`watch.rs`、`pty.rs`、`ui.rs`（Window／Renderer／Ime／Clipboard／Dialogs／Display）、`fake/`（偽実装。`feature = "fake"` で公開し、各 crate の dev-dependencies から使う）
+- **File**：`crates/platform/src/lib.rs`（エラー型・共通型）、`fs.rs`、`watch.rs`、`pty.rs`、`launch.rs`（新しいターミナルウィンドウの起動：単位 #20）、`ui.rs`（Window／Renderer／Ime／Clipboard／Dialogs／Display）、`fake/`（偽実装。`feature = "fake"` で公開し、各 crate の dev-dependencies から使う）
 
 ## 3. 依存関係 (Dependencies)
 - 外部 crate：なし（std のみ）
@@ -72,6 +74,7 @@ OS の機能を抽象化したトレイト（インターフェース）と、�
 | `FakeRecycle` | 結果（移動した／移動できない／エラー）を台本どおり返す |
 | `FakeWatch` | テストから変更通知を送れる |
 | `FakePty` | 出力バイト列を台本どおり返し、入力を記録する。`process_count` を設定できる |
+| `FakeLauncher` | 新しいターミナルウィンドウの依頼（フォルダ）を記録し、設定した失敗かその場の成功を返す（単位 #20） |
 | `FakeClipboard`、`FakeDialogs` | 応答を台本どおり返し、呼び出しを記録（確認ダイアログの順序の検査：BRL-006） |
 | `FakeWindow`、`NullRenderer` | タイマー・無効化の記録、描画は何もしない |
 
@@ -175,3 +178,4 @@ pub enum PickResult { Selected(PathBuf), Cancelled }
 | 1.6 | 2026-12-03 | 単位 #11（specs/011-recovery-errlog）の実装に合わせて注記（`FsOps::write_atomic_parts` A-021・`write_atomic_stream` deviations.md #25、`LockClaim::Missing` A-027、`Clock`（`now_unix_ms`・`local_parts`）、`WindowHandler` の `session_ending`・`perf_fault`・`probe_recovery`・`probe_errlog`、タイマー番号 4＝退避） | — |
 | 1.7 | 2026-12-03 | 単位 #12：`pty` モジュール・`shape_grid_line`・`layout_owner::TERMINAL`・`home_dir`・`TerminalProbe`（A-021・A-022） | — |
 | 1.8 | 2026-12-03 | 単位 #13（specs/014-settings-theme-font）の実装に合わせて注記（`FontRole::Terminal`・`set_fonts`・`Display::font_exists`／`font_families`・キャッシュの分割） | — |
+| 1.9 | 2026-12-08 | 単位 #20（specs/020-terminal-window）：`launch` モジュール（`WindowLauncher`、`TERMINAL_WINDOW_ARG`）と `FakeLauncher` | PO（2026-12-08、specs/020 の承認） |

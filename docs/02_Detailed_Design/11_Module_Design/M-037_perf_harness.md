@@ -121,6 +121,8 @@ Release ビルドの IDE を別プロセスとして起動し、TBL-005 §2.6 �
 
 - 単位 #19 の注記（specs/019-terminal-tabs contracts/perf-cli.md、R-09）：`e2e --only termtabs`（E323〜E340：複数ターミナルの追加・切り替え・閉じる・終了・キー・起動失敗・あふれ・大きさの変更）を足す。`termperf` に TM11〜TM15（1 つ追加ごとのメモリ、切り替えの遅延、後ろが大量出力中の入力遅延、10 個での待機の CPU、色付き 1 万行の増加と閉じた後の残り）を足し、TM8 を 3 つのターミナルでの個別に閉じる・終了・強制終了の残留確認に広げる。目標は 1 つ追加ごとに ≤ 1 MB（10 個で ≤ 10 MB）、切り替えの p95 ≤ 16.7 ms、後ろが 10 万行中の入力の p95 ≤ 100 ms、10 個で待機中の CPU ≤ 0.1%、終了から 4 秒で残るべきでないプロセス 0（2026-12-08 の測定ですべて目標内：specs/019-terminal-tabs/e2e-report.md §3）。probe（`TerminalProbe`）の末尾に、`tabs`（番号・状態・シェルの PID・矩形）・`active_number`・`closing`・`add_rect` を足す（文字の内容は出さない）。既存の項目は前面のターミナルの値で、並びが空なら `state` は `none`。メニューの［ターミナルを開く(O)］を押す手順（Alt+T → O）は、［新しいターミナル(N)］（Alt+T → N）に直す。`toggle_terminal` は、S4 の基準値と比べられるように、これまでどおりメニュー経由のままにする。基準機（101 配列＋日本語 IME）は `VK_OEM_3` を送れないので、Ctrl+Shift+@ は表駆動の単体テストとメニューの経路で、Ctrl+J は実際のキーで確かめる。
 
+- 単位 #20 の注記（specs/020-terminal-window contracts/perf-cli.md、R-10）：`e2e --only termwin`（E341〜E358：開く・作業フォルダ・複数の窓・画面・タブ・閉じる・大きさ・IDE との独立・退避に触れない・キー・起動の失敗）と、`termperf` の TM16〜TM19 を足す。専用ウィンドウは「IDE の子で、`ULIDE.Main` を持つ新しい PID」として見つけて記録し、終了させるのは記録した PID だけ。TM16 はメニューの項目を実行してから専用ウィンドウが READY を立てるまで（測定ツールが READY のイベントをリセットしてから測る。製品に測定用の入口を足さない）、TM17 は専用ウィンドウ 1 つの待機 60 秒のメモリ・CPU・描画・タイマー、TM18 は専用ウィンドウでの入力の遅延（標本が目的のウィンドウに届いたことを確かめる）、TM19 は IDE で開いて閉じる 10 回の後の IDE のメモリ・ハンドル・スレッドの増加。専用ウィンドウは `ULIDE_PERF_OPEN`・`ULIDE_PERF_WORKSPACE` を読まないので、入力ログ・描画ログを使う測定（IDE と専用ウィンドウが同じファイルに書いて壊し合う）では、専用ウィンドウを引数つきで直接起動する。目標は 01 §7.3.1（開くまでの中央値 ≤ 100 ms、メモリ ≤ 5 MB、待機中の CPU ≤ 0.1%、入力の p95 ≤ 16.7 ms、閉じて 4 秒後のプロセス 0、開閉後の IDE の増加 ≤ 0.5 MB）。TM16〜TM19 は目標をすべて満たした（2026-12-08、specs/020-terminal-window/e2e-report.md）。
+
 ### 4.5 `fixtures`（測定用ファイルの生成）
 | 名前 | 内容 |
 | -- | -- |
@@ -165,3 +167,4 @@ pub struct RawMetric { pub metric: &'static str, pub scenario: &'static str, pub
 | 1.10 | 2026-12-04 | `e2e --only keys`（E300〜E306：AC-076・AC-105 の補い）と TM8（b）の終了の確認への応答を注記 | — |
 | 1.11 | 2026-12-04 | §4.6 に回帰の再測定（回帰になったシナリオを 1 回測り直し、2 回続けて超えたときだけ回帰）を追記 | PO |
 | 1.12 | 2026-12-07 | 単位 #19（specs/019-terminal-tabs）の測定を注記（`e2e --only termtabs` の E323〜E340、`termperf` の TM11〜TM15・TM8 の拡張、probe の `tabs`・`active_number`・`closing`・`add_rect`、メニューのキー O → N） | — |
+| 1.13 | 2026-12-08 | 単位 #20（specs/020-terminal-window）の測定を注記（`e2e --only termwin` の E341〜E358、`termperf` の TM16〜TM19） | PO（2026-12-08、specs/020 の承認） |

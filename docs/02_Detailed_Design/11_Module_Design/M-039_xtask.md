@@ -31,7 +31,7 @@
 | -- | -- | -- |
 | `unsafe` の使用 | `crates/platform-win32`・`crates/perf`・`xtask` 以外の `.rs`。加えて該当 crate の `lib.rs`／`main.rs` に `#![forbid(unsafe_code)]` があること | 失敗 |
 | レジストリ書き込み系 API | 識別子 `Reg(Set\|Create\|Delete\|Rename\|Copy\|Load\|Save\|Replace\|Restore\|Unload\|Flush)\w*`、`SHSetValue\w*`、`SHDeleteKey\w*`、`SHRegSet\w*` | 失敗（NFR-017、仮置き I-02）。読み取りは `RegGetValueW` だけを `crates/platform-win32/src/window.rs` で許可（M-021 の IF-008 の実装位置） |
-| 実行系 API | `ShellExecute\w*`、`WinExec`、`CreateProcess\w*`（`crates/platform-win32/src/pty.rs` 以外） | 失敗（FR-068、08 共通 §2.1） |
+| 実行系 API | `ShellExecute\w*`、`WinExec`、`CreateProcess\w*`（`crates/platform-win32/src/pty.rs` と、製品自身だけを起動する `launcher.rs`（単位 #20、BRL-017）以外） | 失敗（FR-068、08 共通 §2.1） |
 | ネットワーク系 | `std::net`、`WSAStartup`、`WinHttp\w*`、`Internet(Open\|Connect)\w*`、`URLDownloadToFile\w*` | 失敗（NFR-013） |
 | `windows` crate の feature | `Win32_Networking_*`、`Win32_System_Com_Urlmon` 等ネットワーク系の feature | 失敗 |
 

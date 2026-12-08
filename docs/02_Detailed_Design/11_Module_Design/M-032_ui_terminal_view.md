@@ -54,7 +54,7 @@
 | Home／End | `ESC[H`／`ESC[F` |
 | Insert／Delete／PageUp／PageDown | `ESC[2~`／`ESC[3~`／`ESC[5~`／`ESC[6~` |
 | F1〜F4 | `ESC O P`〜`ESC O S` |
-| F5、F7〜F9、F11、F12 | `ESC[15~`、`ESC[18~`〜`ESC[20~`、`ESC[23~`、`ESC[24~`（F6・F10 は IDE の操作：07 共通 §3.6） |
+| F5〜F9、F11、F12 | `ESC[15~`、`ESC[17~`〜`ESC[20~`、`ESC[23~`、`ESC[24~`（F10 はメニュー。IDE では F6・Shift+F6 を領域の移動が先に処理し、シェルへ渡るのは専用ウィンドウ：07 共通 §3.6、SCR-019） |
 | Shift／Ctrl＋矢印 | `ESC[1;2A` 等（修飾コード 2＝Shift、5＝Ctrl）（仮置き M-52: xterm 互換の修飾表記。PowerShell の単語移動で使われる） |
 
 - どのキーをシェルへ渡し、どれを IDE が処理するかは M-034 の判定（仮置き S-07）。終了済み・未起動のときはキー入力を捨てる。

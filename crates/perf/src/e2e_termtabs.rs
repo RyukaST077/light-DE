@@ -128,7 +128,7 @@ pub fn number_of_row(hash: u64, max: u32) -> Option<u32> {
 // ---------------------------------------------------------------------------------------------
 // 道具
 
-fn ensure(cond: bool, msg: impl FnOnce() -> String) -> Result<(), String> {
+pub(crate) fn ensure(cond: bool, msg: impl FnOnce() -> String) -> Result<(), String> {
     if cond { Ok(()) } else { Err(msg()) }
 }
 
@@ -142,15 +142,15 @@ fn mk(id: &'static str, r: R) -> Step {
     }
 }
 
-fn numbers(t: &TermInfo) -> Vec<u64> {
+pub(crate) fn numbers(t: &TermInfo) -> Vec<u64> {
     t.tabs.iter().map(|x| x.number).collect()
 }
 
-fn lines_of(t: &TermInfo) -> u64 {
+pub(crate) fn lines_of(t: &TermInfo) -> u64 {
     total_lines(t.scrollback, t.cursor.0)
 }
 
-fn pid_of(t: &TermInfo, number: u64) -> Result<u32, String> {
+pub(crate) fn pid_of(t: &TermInfo, number: u64) -> Result<u32, String> {
     t.tabs
         .iter()
         .find(|x| x.number == number)
@@ -197,7 +197,7 @@ pub(crate) fn add_terminal(tm: &Term) -> Result<TermInfo, String> {
 }
 
 /// `before`（足す前の番号）から 1 つ増え、新しいものが前面で動き出し、パネルが見えるまで待つ
-fn wait_added(tm: &Term, before: &[u64]) -> Result<TermInfo, String> {
+pub(crate) fn wait_added(tm: &Term, before: &[u64]) -> Result<TermInfo, String> {
     let n = before.len();
     let b = before.to_vec();
     tm.wait_t("a new terminal is the front tab", WAIT_MS, move |t| {
@@ -223,7 +223,7 @@ pub(crate) fn open_terminals(tm: &Term, n: usize) -> Result<TermInfo, String> {
 }
 
 /// 番号のタブを `button` でクリックする（`t` は直前の probe）。見出しのタブ領域に見えている位置だけを押す
-fn click_tab(
+pub(crate) fn click_tab(
     tm: &Term,
     t: &TermInfo,
     number: u64,
@@ -250,7 +250,7 @@ fn click_tab(
 }
 
 /// 追加ボタン（＋）を実際にクリックする
-fn click_add(tm: &Term, t: &TermInfo) -> Result<(), String> {
+pub(crate) fn click_add(tm: &Term, t: &TermInfo) -> Result<(), String> {
     let [x, y, w, hh] = t.add_rect;
     ensure(w > 0.0 && hh > 0.0, || {
         "the add button has no rectangle".into()
@@ -307,7 +307,7 @@ fn copy_selection() -> Option<String> {
     }
 }
 
-fn alt_f4(tm: &Term) -> Result<(), String> {
+pub(crate) fn alt_f4(tm: &Term) -> Result<(), String> {
     tm.ed.fg()?;
     input::chord(Mods::ALT, VK_F4);
     Ok(())
@@ -374,7 +374,7 @@ impl<'a> G<'a> {
 }
 
 /// 並びのシェルとその子を、失敗しても残さない対象として記録する
-fn remember(sweep: &mut Sweep, t: &TermInfo) {
+pub(crate) fn remember(sweep: &mut Sweep, t: &TermInfo) {
     for x in &t.tabs {
         if x.shell_pid != 0 {
             remember_all(sweep, &tree_of(x.shell_pid));
@@ -382,7 +382,7 @@ fn remember(sweep: &mut Sweep, t: &TermInfo) {
     }
 }
 
-fn remember_all(sweep: &mut Sweep, tree: &[(u32, String)]) {
+pub(crate) fn remember_all(sweep: &mut Sweep, tree: &[(u32, String)]) {
     for p in tree {
         if !sweep.0.contains(p) {
             sweep.0.push(p.clone());

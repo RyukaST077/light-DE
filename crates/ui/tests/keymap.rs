@@ -784,3 +784,67 @@ fn k108_next_and_prev_do_nothing_with_a_single_terminal() {
         }
     }
 }
+
+// ---- 020：ターミナル専用のウィンドウ（contracts/ui-app.md §1：KW01・KW02）
+
+#[test]
+fn kw01_ctrl_alt_shift_oem3_opens_a_terminal_window_everywhere() {
+    use ulide_ui::keymap::{BINDINGS, shortcut_text};
+    matrix(0xC0, "CAS", |_| run(TerminalNewWindow));
+    assert_eq!(BINDINGS.len(), 43);
+    assert_eq!(TerminalNewWindow.name(), "terminal.new_window");
+    assert_eq!(
+        shortcut_text(TerminalNewWindow).as_deref(),
+        Some("Ctrl+Alt+Shift+@")
+    );
+    // 2 段階のキーの先頭とは重ならない
+    assert_ne!(chord(0xC0, "CAS"), ulide_ui::keymap::CHORD_LEAD);
+}
+
+#[test]
+fn kw02_term_window_runs_only_the_listed_keys() {
+    use ulide_ui::keymap::{BINDINGS, TERM_WINDOW_BINDINGS, term_window_lookup};
+    let want = [
+        (0xC0, "CS", TerminalNew),
+        (0xC0, "CAS", TerminalNewWindow),
+        (0x22, "C", TerminalNext),
+        (0x09, "C", TerminalNext),
+        (0x21, "C", TerminalPrev),
+        (0x09, "CS", TerminalPrev),
+        (0x43, "CS", TerminalCopy),
+        (0x56, "CS", TerminalPaste),
+    ];
+    assert_eq!(TERM_WINDOW_BINDINGS.len(), want.len());
+    let expect = |c: KeyChord| {
+        want.iter()
+            .find(|(v, m, _)| chord(*v, m) == c)
+            .map_or(KeyAction::PassToShell, |(_, _, cmd)| run(*cmd))
+    };
+    // IDE の表の全部のキー：表にあるものだけコマンド、残りはシェルへ。変換中は実行しない
+    for b in &BINDINGS {
+        assert_eq!(
+            term_window_lookup(b.chord, false),
+            expect(b.chord),
+            "{:?}",
+            b.chord
+        );
+        assert_eq!(term_window_lookup(b.chord, true), KeyAction::PassToView);
+    }
+    for (v, m, cmd) in want {
+        assert_eq!(term_window_lookup(chord(v, m), false), run(cmd));
+        assert_eq!(term_window_lookup(chord(v, m), true), KeyAction::PassToView);
+    }
+    // 表にない近いキー・IDE 専用のキー
+    for (v, m) in [
+        (0x4B, "C"),
+        (0x75, ""),
+        (0x25, "CS"),
+        (0x4A, "C"),
+        (0xC0, "C"),
+    ] {
+        assert_eq!(
+            term_window_lookup(chord(v, m), false),
+            KeyAction::PassToShell
+        );
+    }
+}

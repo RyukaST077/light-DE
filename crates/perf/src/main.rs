@@ -3,7 +3,7 @@
 //! ```text
 //! ulide-perf startup [--runs 20] [--rammap <path> | --cold] [--exe <path>]
 //! ulide-perf idle    [--tabs <n> [--dirty <k>] | --s2 | --s2d] [--exe <path>]
-//! ulide-perf e2e     [--only shell|edit|file|tab|clip|ime|syntax|find|tree|ops|repaint|watch|recovery|terminal|settings|exit|keys|termtabs] [--exe <path>] [--shots <dir>]
+//! ulide-perf e2e     [--only shell|edit|file|tab|clip|ime|syntax|find|tree|ops|repaint|watch|recovery|terminal|settings|exit|keys|termtabs|termwin] [--exe <path>] [--shots <dir>]
 //! ulide-perf latency [--samples 100] [--lines 1000] [--during-open <path> | --tab-switch | --page [--two-tabs] | --file [<path>] | --s2] [--warm none|pin|sibling|other] [--exe <path>]
 //! ulide-perf tabmem  [--exe <path>]
 //! ulide-perf synmem  [--exe <path>]
@@ -54,6 +54,7 @@ mod e2e_syntax;
 mod e2e_tab;
 mod e2e_term;
 mod e2e_termtabs;
+mod e2e_termwin;
 mod e2e_tree;
 mod e2e_watch;
 mod exitperf;
@@ -101,7 +102,7 @@ use windows::Win32::UI::HiDpi::{
 const USAGE: &str = "usage:
   ulide-perf startup [--runs N] [--rammap <path> | --cold] [--exe <path>]
   ulide-perf idle    [--tabs N [--dirty K] | --s2 | --s2d] [--exe <path>]
-  ulide-perf e2e     [--only shell|edit|file|tab|clip|ime|syntax|find|tree|ops|repaint|watch|recovery|terminal|settings|exit|keys|termtabs] [--exe <path>] [--shots <dir>]
+  ulide-perf e2e     [--only shell|edit|file|tab|clip|ime|syntax|find|tree|ops|repaint|watch|recovery|terminal|settings|exit|keys|termtabs|termwin] [--exe <path>] [--shots <dir>]
   ulide-perf latency [--samples N] [--lines N] [--during-open <path> | --tab-switch | --page [--two-tabs] | --file [<path>] | --s2] [--warm none|pin|sibling|other] [--exe <path>]
   ulide-perf tabmem  [--exe <path>]
   ulide-perf synmem  [--exe <path>]
@@ -119,7 +120,7 @@ const USAGE: &str = "usage:
   ulide-perf termbench [--bytes N] [--runs N]
   ulide-perf settingsperf [--exe <path>] [--baseline <path>] [--only sp1,...,sp6]
   ulide-perf exitperf  [--exe <path>] [--baseline <path>] [--only ex1,ex2]
-  ulide-perf termperf  [--warm none|other] [--only tm1,...,tm8,tm10,...,tm15] [--exe <path>]
+  ulide-perf termperf  [--warm none|other] [--only tm1,...,tm8,tm10,...,tm19] [--exe <path>]
   ulide-perf append baseline --source <MR-id>[,<MR-id>...] --machine <id> --reason <text> [--records <remote>] [--no-push]
   ulide-perf append correction --target <id> --reason <text> [--records <remote>] [--no-push]
   ulide-perf append raw <file> [--records <remote>] [--no-push]
@@ -171,6 +172,7 @@ enum Only {
     Recovery,
     /// 複数ターミナルのタブ（E323〜E340：単位 #19）
     Termtabs,
+    Termwin,
 }
 
 #[derive(Debug, PartialEq)]
@@ -421,9 +423,10 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
                     "exit" => Only::Exit,
                     "keys" => Only::Keys,
                     "termtabs" => Only::Termtabs,
+                    "termwin" => Only::Termwin,
                     other => {
                         return Err(format!(
-                            "--only: shell, edit, file, tab, clip, ime, syntax, find, repaint, tree, ops, watch, recovery, terminal, settings, exit, keys or termtabs expected: {other}"
+                            "--only: shell, edit, file, tab, clip, ime, syntax, find, repaint, tree, ops, watch, recovery, terminal, settings, exit, keys, termtabs or termwin expected: {other}"
                         ));
                     }
                 }
@@ -945,6 +948,12 @@ fn e2e(exe: PathBuf, shots: Option<PathBuf>, only: Only) -> i32 {
     }
     if both || only == Only::Termtabs {
         match e2e_termtabs::run(&exe, shots.as_deref()) {
+            Ok(s) => steps.extend(s),
+            Err(e) => return cannot_measure("e2e", &format!("phase {}: {e}", steps.len())),
+        }
+    }
+    if both || only == Only::Termwin {
+        match e2e_termwin::run(&exe, shots.as_deref()) {
             Ok(s) => steps.extend(s),
             Err(e) => return cannot_measure("e2e", &format!("phase {}: {e}", steps.len())),
         }
@@ -1983,7 +1992,10 @@ mod tests {
         assert!(parse_args(&a(&["e2e", "--only", "op"])).is_err());
         assert!(parse_args(&a(&["idle", "--only", "ops"])).is_err());
         let err = parse_args(&a(&["e2e", "--only", "x"])).unwrap_err();
-        assert!(err.contains("settings, exit, keys or termtabs"), "{err}");
+        assert!(
+            err.contains("settings, exit, keys, termtabs or termwin"),
+            "{err}"
+        );
         assert!(USAGE.contains("syntax|find|tree|ops"));
     }
 
@@ -1997,7 +2009,9 @@ mod tests {
                 only: Only::Repaint
             })
         );
-        assert!(USAGE.contains("|repaint|watch|recovery|terminal|settings|exit|keys|termtabs]"));
+        assert!(
+            USAGE.contains("|repaint|watch|recovery|terminal|settings|exit|keys|termtabs|termwin]")
+        );
         assert!(matches!(
             parse_args(&a(&["paintprof", "--scenario", "page"])),
             Ok(Cmd::Paintprof(_))
@@ -2016,7 +2030,9 @@ mod tests {
             })
         );
         assert!(parse_args(&a(&["e2e", "--only", "Watch"])).is_err());
-        assert!(USAGE.contains("|repaint|watch|recovery|terminal|settings|exit|keys|termtabs]"));
+        assert!(
+            USAGE.contains("|repaint|watch|recovery|terminal|settings|exit|keys|termtabs|termwin]")
+        );
         assert_eq!(
             parse_args(&a(&["watchperf"])),
             Ok(Cmd::Watchperf { exe: None })
@@ -2334,8 +2350,19 @@ mod tests {
             })
         );
         assert!(parse_args(&a(&["e2e", "--only", "Termtabs"])).is_err());
+        assert_eq!(
+            parse_args(&a(&["e2e", "--only", "termwin"])),
+            Ok(Cmd::E2e {
+                exe: None,
+                shots: None,
+                only: Only::Termwin
+            })
+        );
+        assert!(parse_args(&a(&["e2e", "--only", "Termwin"])).is_err());
         assert!(parse_args(&a(&["e2e", "--only"])).is_err());
-        assert!(USAGE.contains("repaint|watch|recovery|terminal|settings|exit|keys|termtabs]"));
+        assert!(
+            USAGE.contains("repaint|watch|recovery|terminal|settings|exit|keys|termtabs|termwin]")
+        );
         assert_eq!(
             parse_args(&a(&["e2e", "--only", "terminal"])),
             Ok(Cmd::E2e {

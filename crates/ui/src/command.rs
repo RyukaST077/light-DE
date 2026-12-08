@@ -118,6 +118,8 @@ pub enum Command {
     TreeCopyPath,
     /// ターミナルを新しく開く（旧 `TerminalOpen`：019）。
     TerminalNew,
+    /// ターミナルだけの新しいウィンドウを開く（020）。
+    TerminalNewWindow,
     TerminalClose,
     /// ターミナル ID を指定する版（タブのクリック・×・中クリック用：019）。
     TerminalActivate(u32),
@@ -130,7 +132,7 @@ pub enum Command {
 
 impl Command {
     /// 全列挙子（`ViewResizePanel`・`Tab*Id` は引数 0 の代表）。表駆動テスト・メニュー定義用。
-    pub const ALL: [Command; 49] = [
+    pub const ALL: [Command; 50] = [
         Command::FileNew,
         Command::FileOpen,
         Command::FileOpenFolder,
@@ -173,6 +175,7 @@ impl Command {
         Command::TreeOpen,
         Command::TreeCopyPath,
         Command::TerminalNew,
+        Command::TerminalNewWindow,
         Command::TerminalClose,
         Command::TerminalActivate(0),
         Command::TerminalCloseId(0),
@@ -227,6 +230,7 @@ impl Command {
             Command::TreeOpen => "tree.open",
             Command::TreeCopyPath => "tree.copy_path",
             Command::TerminalNew => "terminal.new",
+            Command::TerminalNewWindow => "terminal.new_window",
             Command::TerminalClose => "terminal.close",
             Command::TerminalActivate(_) => "terminal.activate",
             Command::TerminalCloseId(_) => "terminal.close_id",
@@ -283,6 +287,7 @@ impl Command {
                 | Command::ConflictReload
                 | Command::TabCopyPath(_)
                 | Command::TerminalNew
+                | Command::TerminalNewWindow
                 | Command::TerminalClose
                 | Command::TerminalActivate(_)
                 | Command::TerminalCloseId(_)
@@ -411,6 +416,7 @@ mod tests {
                 Command::ViewFocusPrev,
                 Command::ViewResizePanel(0),
                 Command::TerminalNew,
+                Command::TerminalNewWindow,
             ]
         );
         assert!(enabled.iter().all(Command::is_available));
@@ -586,7 +592,7 @@ mod tests {
 
     #[test]
     fn cm09_all_commands_have_unique_names() {
-        assert_eq!(Command::ALL.len(), 49);
+        assert_eq!(Command::ALL.len(), 50);
         let mut names: Vec<&str> = Command::ALL.iter().map(Command::name).collect();
         names.sort_unstable();
         names.dedup();
@@ -659,6 +665,20 @@ mod tests {
             assert!(c.is_available() && !c.is_enabled(&none), "{}", c.name());
             assert!(!c.is_enabled(&one) && c.is_enabled(&two), "{}", c.name());
         }
+    }
+
+    #[test]
+    fn kw00_new_window_is_always_available_and_enabled() {
+        // 020：専用ウィンドウを開くのは状態に依らず有効
+        assert_eq!(Command::TerminalNewWindow.name(), "terminal.new_window");
+        assert!(Command::TerminalNewWindow.is_available());
+        assert!(Command::TerminalNewWindow.is_enabled(&CommandContext::for_this_unit()));
+        let none = CommandContext {
+            has_tabs: false,
+            tab_count: 0,
+            ..CommandContext::for_this_unit()
+        };
+        assert!(Command::TerminalNewWindow.is_enabled(&none));
     }
 
     #[test]

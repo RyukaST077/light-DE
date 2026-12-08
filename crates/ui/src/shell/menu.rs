@@ -7,7 +7,7 @@
 
 use super::{InputResult, MENU_PAD, PopupOwner, Shell, rect, tabbar};
 use crate::command::{Command, CommandContext};
-use crate::keymap::{self, MENUS, MenuItem, vk};
+use crate::keymap::{self, MENUS, MenuDef, MenuItem, TERM_WINDOW_MENUS, vk};
 use crate::messages;
 use ulide_platform::ui::{
     Color, FontRole, KeyEvent, MenuOutcome, MenuStyle, PointDip, PopupEntry, PopupItemProbe,
@@ -180,9 +180,25 @@ impl MenuBar {
     }
 }
 
-const N: usize = MENUS.len();
-
 impl Shell {
+    /// メニューの並び（IDE は 5 つ、ターミナル専用は 1 つ）。
+    pub(super) fn menus(&self) -> &'static [MenuDef] {
+        if self.term_only {
+            &TERM_WINDOW_MENUS
+        } else {
+            &MENUS
+        }
+    }
+
+    /// メニューバーの見出しの文言（`menus()` と同じ並び）。
+    pub(super) fn menu_labels(&self) -> &'static [&'static str] {
+        if self.term_only {
+            &messages::TERM_WINDOW_MENU_LABELS
+        } else {
+            &messages::MENU_BAR_LABELS
+        }
+    }
+
     pub fn menu_bar_state(&self) -> MenuBarState {
         self.menubar.state
     }
@@ -215,13 +231,19 @@ impl Shell {
             let back = self.menubar.return_focus;
             let hidden = (back == Area::Tree && !self.panels.tree_visible)
                 || (back == Area::Terminal && !self.panels.term_visible);
-            self.focus = if hidden { Area::Editor } else { back };
+            self.focus = if self.term_only {
+                Area::Terminal
+            } else if hidden {
+                Area::Editor
+            } else {
+                back
+            };
         }
     }
 
     /// `index` 番のメニューを開き、ポップアップの記述を返す（メニュー見出しのクリック用）。
     pub fn open_menu_at(&mut self, index: usize, ctx: &CommandContext) -> Option<PopupMenu> {
-        if index >= N {
+        if index >= self.menus().len() {
             return None;
         }
         self.popup_owner = PopupOwner::MenuBar;
@@ -273,7 +295,7 @@ impl Shell {
     /// `MenuDef` → `PopupMenu`：`id`＝コマンド項目の通し番号（1 始まり、0＝取り消し）、
     /// `enabled`＝`is_enabled(ctx)`、`anchor`＝見出しの左下。
     fn popup_for(&self, index: usize, ctx: &CommandContext) -> PopupMenu {
-        let def = &MENUS[index];
+        let def = &self.menus()[index];
         let mut next = 1;
         let items = def
             .items
@@ -346,7 +368,7 @@ impl Shell {
         if e.alt
             && !e.ctrl
             && !e.shift
-            && let Some(index) = keymap::menu_for_access_vk(e.vk)
+            && let Some(index) = keymap::menu_for_access_vk(self.menus(), e.vk)
         {
             out.open_menu = self.open_menu_at(index, ctx);
             out.repaint = true;
@@ -355,6 +377,7 @@ impl Shell {
         let MenuBarState::Focused { index } = self.menubar.state else {
             return false;
         };
+        let n = self.menus().len();
         // 以降は `Focused` 中。修飾キーだけの押下では抜けない。
         if vk::is_modifier(e.vk) {
             return false;
@@ -363,14 +386,14 @@ impl Shell {
             match e.vk {
                 vk::LEFT => {
                     self.menubar.state = MenuBarState::Focused {
-                        index: (index + N - 1) % N,
+                        index: (index + n - 1) % n,
                     };
                     out.repaint = true;
                     return true;
                 }
                 vk::RIGHT => {
                     self.menubar.state = MenuBarState::Focused {
-                        index: (index + 1) % N,
+                        index: (index + 1) % n,
                     };
                     out.repaint = true;
                     return true;
@@ -386,7 +409,7 @@ impl Shell {
                     return true;
                 }
                 v => {
-                    if let Some(i) = keymap::menu_for_access_vk(v) {
+                    if let Some(i) = keymap::menu_for_access_vk(self.menus(), v) {
                         out.open_menu = self.open_menu_at(i, ctx);
                         out.repaint = true;
                         return true;
@@ -511,17 +534,18 @@ impl Shell {
             }
             MenuOutcome::Selected(id) => {
                 self.leave_bar();
-                if let Some(cmd) = MENUS[index].command_for_id(id)
+                if let Some(cmd) = self.menus()[index].command_for_id(id)
                     && cmd.is_enabled(ctx)
                 {
                     self.run_or_queue(cmd, &mut out);
                 }
             }
             MenuOutcome::MoveLeft | MenuOutcome::MoveRight => {
+                let n = self.menus().len();
                 let next = if r == MenuOutcome::MoveLeft {
-                    (index + N - 1) % N
+                    (index + n - 1) % n
                 } else {
-                    (index + 1) % N
+                    (index + 1) % n
                 };
                 out.open_menu = self.open_menu_at(next, ctx);
             }
@@ -549,10 +573,8 @@ impl Shell {
         };
         let underline = self.menubar.underline();
         let y = bar.y + ((bar.h - self.line_h) / 2.0).max(0.0);
-        for (i, (label, &(x0, x1))) in messages::MENU_BAR_LABELS
-            .iter()
-            .zip(&self.menu_ranges)
-            .enumerate()
+        let menus = self.menus();
+        for (i, (label, &(x0, x1))) in self.menu_labels().iter().zip(&self.menu_ranges).enumerate()
         {
             if selected == Some(i) {
                 r.fill_rect(rect(x0, bar.y, x1 - x0, bar.h), t.chrome_hover);
@@ -563,14 +585,7 @@ impl Shell {
             };
             r.draw_text(label, FontRole::Ui, o, t.chrome_fg);
             if underline {
-                paint_access_underline(
-                    r,
-                    label,
-                    messages::MENU_ACCESS[i],
-                    o,
-                    self.line_h,
-                    t.chrome_fg,
-                );
+                paint_access_underline(r, label, menus[i].access, o, self.line_h, t.chrome_fg);
             }
         }
     }
@@ -760,7 +775,7 @@ mod tests {
 
     #[test]
     fn m04_alt_e_w_v_t_open_their_menus() {
-        for (v, index, n) in [(0x45, 1, 13), (0x57, 2, 4), (0x56, 3, 8), (0x54, 4, 5)] {
+        for (v, index, n) in [(0x45, 1, 13), (0x57, 2, 4), (0x56, 3, 8), (0x54, 4, 6)] {
             let mut s = shell();
             let r = down(&mut s, v, "A");
             assert!(r.handled, "vk={v:#X}");
@@ -880,7 +895,7 @@ mod tests {
         assert_eq!(r.open_menu.expect("次のポップアップ").items.len(), 13);
         let r = s.on_menu_result(MenuOutcome::MoveLeft, &CX);
         assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 4 });
-        assert_eq!(r.open_menu.expect("前のポップアップ").items.len(), 5);
+        assert_eq!(r.open_menu.expect("前のポップアップ").items.len(), 6);
         let r = s.on_menu_result(MenuOutcome::MoveLeft, &CX);
         assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 3 });
         assert_eq!(r.open_menu.expect("前のポップアップ").items.len(), 8);

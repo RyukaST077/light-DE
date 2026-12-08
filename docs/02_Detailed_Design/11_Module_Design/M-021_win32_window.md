@@ -1,6 +1,6 @@
 # M-021 win32_window
 
-← FNC-001、FNC-002、FNC-005、FNC-024、FNC-034、SCR-001、IF-008、FR-001、FR-041、FR-069、NFR-001、NFR-004、ADR-002、ADR-018、03 §6.2（起動予算）、仮置き M-06、I-01 ／ → [M-020](M-020_platform.md)、[M-022](M-022_win32_render.md)、[M-023](M-023_win32_ime.md)、M-001、M-029
+← FNC-001、FNC-002、FNC-005、FNC-024、FNC-034、SCR-001、SCR-019、IF-008、FR-001、FR-041、FR-069、NFR-001、NFR-004、ADR-002、ADR-018、03 §6.2（起動予算）、仮置き M-06、I-01 ／ → [M-020](M-020_platform.md)、[M-022](M-022_win32_render.md)、[M-023](M-023_win32_ime.md)、M-001、M-029
 
 ## 1. 概要
 メインウィンドウの作成、ウィンドウプロシージャ、メッセージループ、タイマー、DPI 変更、UI スレッドへの通知（`UiWaker`）を実装する。受け取った入力・イベントは OS に依存しない形（`WinEvent`）に変換して `WindowHandler`（`ui` 側が実装：M-029）へ渡す。
@@ -32,6 +32,11 @@
 3. `CreateWindowExW(WS_OVERLAPPEDWINDOW)` を **非表示のまま** 作る（仮置き M-38: 最初のフレームを描く前に表示すると白い画面が一瞬出る）。
 4. `DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE, dark)`。
 5. `GWLP_USERDATA` に `WindowState`（handler・タイマー表など）を結び付ける。
+
+- 単位 #20 の注記（specs/020-terminal-window、R-09）：ターミナル専用のウィンドウ用に `Win32Window::create_terminal_window(handler, dark, fonts)` を足す（`create` と同じ処理で、手順 2 の位置・大きさだけが違う）。位置は `CW_USEDEFAULT`（OS に任せる。IDE や前の専用ウィンドウにぴったり重ならない）、大きさも `CW_USEDEFAULT` で作る。大きさは 960 × 600 DIP（作業領域の 80% まで）で、作った後のウィンドウの DPI で `term_window_size(作業領域, dpi)` を計算し、`SetWindowPos(SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)` で表示の前に 1 回だけ合わせる。作業領域は `MonitorFromWindow` のモニターのもの。
+  - **順序（変えない）**：`CreateWindowExW`（非表示）→ 保持 DPI の設定（`GetDpiForWindow`、整形器の `set_dpi`）→ タイトルバー → 描画器（M-022）の作成 → 大きさの調整。大きさの調整は `WM_SIZE` をその場で送り、ハンドラーの `resized` が最初のターミナルを起動する（M-002 §4.6）。このとき DPI と描画器が未設定だと、桁数・行数が誤ったまま起動する（あるいは描けない）ので、最後に行う。
+  - 作成は 1 回だけ（`create` と同様、スレッドごとのウィンドウの状態 `INNER` は 1 つ）。
+  - 単体試験：`term_window_size`（96 dpi で 960 × 600、144 dpi で 1440 × 900、作業領域が小さければ 80%、DPI 0 は 96、空でも負にならない）。
 
 ### 4.2 `show_and_first_paint`
 #### 概要
@@ -163,3 +168,4 @@ struct WindowState {
 | 1.4 | 2026-11-29 | 単位 #5（specs/005-clipboard-ime）の実装に合わせて注記（マウス押下・WM_KILLFOCUS の前の CPS_COMPLETE、focus_changed、ime_complete の後回し、`WM_APP + 0x52` A-019） | — |
 | 1.5 | 2026-11-30 | 単位 #16（specs/012-fast-full-repaint）の実装に合わせて注記：`WM_PAINT` の段階別の記録（`ULIDE_PERF_PAINT_LOG`、測定モードだけ） | — |
 | 1.6 | 2026-12-03 | 単位 #11（specs/011-recovery-errlog）の実装に合わせて注記（`WM_QUERYENDSESSION` の `session_ending`、測定時だけの `WM_APP + 0x54`＝内部エラーの注入 A-011・A-030） | — |
+| 1.7 | 2026-12-08 | 単位 #20（specs/020-terminal-window）：`create_terminal_window`（位置は OS 任せ、大きさは DPI と描画器の用意の後に 960 × 600 DIP に合わせる。§4.1 の注記） | PO（2026-12-08、specs/020 の承認） |

@@ -8,6 +8,7 @@ pub mod clock;
 #[cfg(feature = "fake")]
 pub mod fake;
 pub mod fs;
+pub mod launch;
 pub mod pty;
 pub mod ui;
 pub mod watch;

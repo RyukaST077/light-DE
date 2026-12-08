@@ -1778,3 +1778,930 @@ fn mt24_probe_with_an_empty_list_is_state_none_not_missing() {
     assert!(!p.panel_visible && !p.focused);
     assert_eq!(p.closing, 1, "終了待ちは数える");
 }
+
+// ---------------------------------------------------------------------------
+// 単位 #20：ターミナル専用のウィンドウ（contracts/ui-app.md §4 の TW01〜TW15、T013 のキー）
+
+mod window {
+    use super::*;
+    use std::sync::Mutex;
+
+    use ulide_core::Eol;
+    use ulide_core::settings::{BrokenKind, LoadResult, Notice, Settings};
+    use ulide_platform::ErrorKind;
+    use ulide_platform::fake::{DrawOp, FakeLauncher, RecordingRenderer};
+    use ulide_platform::launch::WindowLauncher;
+    use ulide_platform::ui::{DialogRequest, MouseButton};
+
+    const PROJ: &str = r"C:\proj";
+    const DATA: &str = r"C:\data";
+
+    /// 専用ウィンドウ（`with_terminal_window`）。
+    struct Tw {
+        h: AppHandler,
+        w: FakeWindow,
+        pty: FakePtyHandle,
+        launcher: FakeLauncher,
+        fs: Arc<FakeFs>,
+    }
+
+    fn handler(fs: &Arc<FakeFs>, pty: FakePty, launcher: &FakeLauncher) -> AppHandler {
+        let paths = FakePaths::with_home_dir(HOME);
+        paths.set_data_dir(Some(PathBuf::from(DATA)));
+        AppHandler::new(
+            &LIGHT,
+            fs.clone(),
+            Arc::new(paths),
+            Arc::new(FakeRecycle::new(fs.clone())),
+        )
+        .with_pty(Arc::new(pty))
+        .with_launcher(Arc::new(launcher.clone()))
+    }
+
+    fn big() -> SizeDip {
+        SizeDip {
+            w: 1200.0,
+            h: 800.0,
+        }
+    }
+
+    fn data_fs() -> Arc<FakeFs> {
+        let fs = Arc::new(FakeFs::new());
+        fs.put_dir(DATA);
+        fs.put_dir(format!(r"{DATA}\recovery")); // IDE なら最初の描画の後に確認する跡
+        fs
+    }
+
+    impl Tw {
+        /// 最初の `resized` を呼ぶ前の状態。
+        fn unsized_with(cwd: &str, f: impl FnOnce(AppHandler) -> AppHandler) -> Self {
+            let fs = data_fs();
+            let (pty, pty_handle) = FakePty::new();
+            let launcher = FakeLauncher::new();
+            let h = f(handler(&fs, pty, &launcher).with_terminal_window(PathBuf::from(cwd)));
+            let w = FakeWindow::default();
+            w.client_size.set(big());
+            Tw {
+                h,
+                w,
+                pty: pty_handle,
+                launcher,
+                fs,
+            }
+        }
+
+        fn unsized_(cwd: &str) -> Self {
+            Self::unsized_with(cwd, |h| h)
+        }
+
+        /// 最初の `resized` まで済ませた状態（シェルの起動は未完了）。
+        fn new(cwd: &str) -> Self {
+            let mut t = Self::unsized_(cwd);
+            t.h.resized(&t.w, big());
+            t
+        }
+
+        /// 最初のシェルの起動まで済ませる（Running）。
+        fn running(cwd: &str) -> Self {
+            let mut t = Self::new(cwd);
+            t.pty.spawn_ok(42, "cmd.exe");
+            t.h.notified(&t.w);
+            assert_eq!(t.state(), Some(State::Running));
+            t
+        }
+
+        fn terms(&self) -> &Terminals {
+            self.h.state.terminal.as_ref().expect("terminals")
+        }
+
+        fn state(&self) -> Option<State> {
+            self.h
+                .state
+                .terminal
+                .as_ref()
+                .and_then(Terminals::front)
+                .map(|f| f.session.state())
+        }
+
+        fn ids(&self) -> Vec<u32> {
+            self.terms().list.iter().map(|e| e.id.0).collect()
+        }
+
+        fn front_id(&self) -> Option<u32> {
+            self.terms().list.active_id().map(|i| i.0)
+        }
+
+        fn dispatch(&mut self, cmd: Command) {
+            self.h.dispatch(cmd, &self.w);
+        }
+
+        /// `TerminalNew` で加え、起動に成功させる（Running）。
+        fn add_running(&mut self) -> u32 {
+            let n = self.pty.spawned();
+            self.dispatch(Command::TerminalNew);
+            self.pty.session(n).spawn_ok(100 + n as u32, "cmd.exe");
+            self.h.notified(&self.w);
+            self.front_id().expect("front")
+        }
+
+        fn idle(&self, n: usize) {
+            self.pty.session(n).set_process_count(Some(1));
+        }
+
+        fn dialog_tags(&self) -> Vec<u32> {
+            self.w.dialogs.borrow().iter().map(|d| d.tag()).collect()
+        }
+
+        fn closes(&self) -> u32 {
+            self.w.close_requests.get()
+        }
+
+        fn title(&self) -> String {
+            self.w.title.borrow().clone().unwrap_or_default()
+        }
+
+        fn key(&mut self, vk: u16, mods: &str, repeat: bool) -> bool {
+            let e = KeyEvent {
+                vk,
+                ctrl: mods.contains('C'),
+                shift: mods.contains('S'),
+                alt: mods.contains('A'),
+                repeat,
+                composing: false,
+            };
+            self.h.key_down(&self.w, e)
+        }
+
+        fn paint(&mut self) -> RecordingRenderer {
+            let mut r = RecordingRenderer::default();
+            let size = self.w.client_size.get();
+            self.h.paint(
+                &self.w,
+                &mut r,
+                RectDip {
+                    x: 0.0,
+                    y: 0.0,
+                    w: size.w,
+                    h: size.h,
+                },
+            );
+            r
+        }
+    }
+
+    fn title_of(n: u32, shell: &str, folder: &str) -> String {
+        format!("{n}: {shell} — {folder} — ターミナル — Ultra Lightweight IDE")
+    }
+
+    fn spawn_error() -> PlatformError {
+        PlatformError::new(ErrorKind::Spawn, 5, None)
+    }
+
+    // ---- TW01・TW02：開く依頼 ----------------------------------------------------------------
+
+    #[test]
+    fn tw01_ide_asks_the_launcher_once_with_the_workspace_or_the_home_folder() {
+        for workspace in [true, false] {
+            let mut app = App::with(workspace);
+            let launcher = FakeLauncher::new();
+            app.h.state.launcher = Some(Arc::new(launcher.clone()));
+            let panels = *app.h.state.shell.panels();
+            let focus = app.h.state.shell.focus();
+            let tabs = app.h.state.tabs.len();
+            app.dispatch(Command::TerminalNewWindow);
+            let want = if workspace { WS } else { HOME };
+            assert_eq!(launcher.requests(), vec![PathBuf::from(want)]);
+            // パネル・フォーカス・タブは変わらない。ターミナルも作らない
+            assert_eq!(*app.h.state.shell.panels(), panels);
+            assert_eq!(app.h.state.shell.focus(), focus);
+            assert_eq!(app.h.state.tabs.len(), tabs);
+            assert!(app.h.state.terminal.is_none());
+            assert_eq!(app.pty.starts(), 0);
+            assert!(app.dialog_tags().is_empty());
+        }
+    }
+
+    #[test]
+    fn tw01_without_a_launcher_nothing_happens() {
+        let mut app = App::new();
+        assert!(app.h.state.launcher.is_none());
+        app.dispatch(Command::TerminalNewWindow);
+        assert!(app.dialog_tags().is_empty());
+        assert!(app.h.state.terminal.is_none());
+    }
+
+    #[test]
+    fn tw01_the_ide_key_asks_once_and_never_reaches_the_shell() {
+        let mut app = App::with(true);
+        let launcher = FakeLauncher::new();
+        app.h.state.launcher = Some(Arc::new(launcher.clone()));
+        app.open_running();
+        let mut e = key(0xC0, true);
+        e.shift = true;
+        e.alt = true;
+        assert!(app.h.key_down(&app.w, e));
+        assert_eq!(launcher.requests().len(), 1);
+        assert!(app.pty.writes().is_empty());
+    }
+
+    #[test]
+    fn tw02_a_term_window_opens_the_next_one_in_its_own_folder() {
+        let mut t = Tw::new(PROJ);
+        t.dispatch(Command::TerminalNewWindow);
+        assert_eq!(t.launcher.requests(), vec![PathBuf::from(PROJ)]);
+        // 空の作業フォルダはホーム（起動に使うのと同じ値）
+        let mut t = Tw::new("");
+        t.dispatch(Command::TerminalNewWindow);
+        assert_eq!(t.launcher.requests(), vec![PathBuf::from(HOME)]);
+        // ターミナルは増えない
+        assert_eq!(t.ids(), vec![1]);
+        assert!(t.dialog_tags().is_empty());
+    }
+
+    // ---- TW03：起動の失敗 --------------------------------------------------------------------
+
+    #[test]
+    fn tw03_a_failed_launch_shows_e302_and_the_next_open_still_works() {
+        let mut t = Tw::running(PROJ);
+        let records = t.h.state.errlog.stats().records;
+        t.launcher.set_failure(Some(spawn_error()));
+        t.dispatch(Command::TerminalNewWindow);
+        // 失敗は積まれるだけ。ダイアログは `notified` で出る
+        assert!(t.dialog_tags().is_empty());
+        assert!(t.w.waker.wake_count() >= 1);
+        t.h.notified(&t.w);
+        assert_eq!(t.dialog_tags(), vec![messages::LAUNCH_ERROR_TAG]);
+        assert_eq!(messages::LAUNCH_ERROR_TAG, 21);
+        {
+            let d = t.w.dialogs.borrow();
+            let DialogRequest::Task { spec, .. } = &d[0] else {
+                panic!("not a task dialog");
+            };
+            assert!(
+                spec.main
+                    .contains("新しいターミナルウィンドウを開けませんでした。")
+            );
+            let all = format!("{spec:?}");
+            assert!(all.contains("E-302") && !all.contains("proj"), "{all}");
+        }
+        assert_eq!(t.h.state.errlog.stats().records, records + 1);
+        // ほかは不変
+        assert_eq!(t.ids(), vec![1]);
+        assert_eq!(t.state(), Some(State::Running));
+        // OK の後、続けてもう一度開ける。成功では何も出ない
+        t.h.dialog_done(&t.w, messages::LAUNCH_ERROR_TAG, DialogResult::Button(1));
+        t.launcher.set_failure(None);
+        t.dispatch(Command::TerminalNewWindow);
+        t.h.notified(&t.w);
+        assert_eq!(t.launcher.requests().len(), 2);
+        assert_eq!(t.dialog_tags(), vec![messages::LAUNCH_ERROR_TAG]);
+        assert_eq!(t.closes(), 0, "失敗しても閉じない");
+        // 取り出し済みなので、もう一度 `notified` しても増えない
+        t.h.notified(&t.w);
+        assert_eq!(t.dialog_tags().len(), 1);
+    }
+
+    /// 起動の結果は別のスレッドから届く：UI スレッドは待たず、起こされてから E-302 を出す。
+    #[test]
+    fn tw03_a_failure_from_another_thread_wakes_the_ui_and_is_taken_by_notified() {
+        struct Later(Mutex<Vec<PathBuf>>);
+        impl WindowLauncher for Later {
+            fn open_terminal_window(
+                &self,
+                cwd: PathBuf,
+                done: Box<dyn FnOnce(Result<(), PlatformError>) + Send>,
+            ) {
+                self.0.lock().unwrap().push(cwd);
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(60));
+                    done(Err(PlatformError::new(
+                        ErrorKind::PermissionDenied,
+                        5,
+                        None,
+                    )));
+                });
+            }
+        }
+        let mut t = Tw::running(PROJ);
+        let later = Arc::new(Later(Mutex::new(Vec::new())));
+        t.h.state.launcher = Some(later.clone());
+        let before = t.w.waker.wake_count();
+        let start = Instant::now();
+        t.dispatch(Command::TerminalNewWindow);
+        assert!(start.elapsed() < Duration::from_millis(50), "待たない");
+        assert!(t.dialog_tags().is_empty());
+        while t.w.waker.wake_count() == before {
+            assert!(start.elapsed() < Duration::from_secs(4), "timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        t.h.notified(&t.w);
+        assert_eq!(t.dialog_tags(), vec![messages::LAUNCH_ERROR_TAG]);
+        assert_eq!(later.0.lock().unwrap().len(), 1);
+    }
+
+    // ---- TW04・TW05：最初のターミナル ---------------------------------------------------------
+
+    #[test]
+    fn tw04_the_first_resize_starts_one_terminal_and_later_ones_add_none() {
+        let mut t = Tw::unsized_(PROJ);
+        assert_eq!(t.pty.starts(), 0, "大きさが決まるまで起動しない");
+        t.h.resized(&t.w, big());
+        assert_eq!(t.pty.starts(), 1);
+        let spec = t.pty.last_spec().unwrap();
+        assert_eq!(spec.cwd, PathBuf::from(PROJ));
+        assert_eq!(spec.shell, "cmd.exe");
+        let body = t.h.state.shell.current_layout().terminal.unwrap();
+        assert_eq!(
+            (spec.cols, spec.rows),
+            t.terms().view.grid_size(body),
+            "桁数・行数は確定した大きさ"
+        );
+        assert_eq!(t.h.state.shell.focus(), Area::Terminal);
+        assert!(t.h.state.tabs.is_empty(), "エディタのタブは空");
+        t.h.resized(&t.w, SizeDip { w: 900.0, h: 500.0 });
+        t.h.resized(&t.w, big());
+        t.paint();
+        assert_eq!(t.pty.starts(), 1);
+        assert_eq!(t.ids(), vec![1]);
+    }
+
+    #[test]
+    fn tw04_an_empty_folder_means_the_home_folder() {
+        let t = Tw::new("");
+        assert_eq!(t.pty.last_spec().unwrap().cwd, PathBuf::from(HOME));
+    }
+
+    #[test]
+    fn tw04_the_editor_tabs_stay_empty_whatever_the_order_of_with_settings() {
+        let loaded = || LoadResult {
+            settings: Settings {
+                new_file_eol: Eol::CrLf,
+                ..Settings::default()
+            },
+            notice: Notice::None,
+        };
+        // 先に `with_terminal_window`、後に `with_settings`
+        let after = Tw::unsized_with(PROJ, |h| h.with_settings(loaded(), 0));
+        assert!(after.h.state.tabs.is_empty());
+        // 先に `with_settings`、後に `with_terminal_window`
+        let fs = Arc::new(FakeFs::new());
+        let (pty, _) = FakePty::new();
+        let h = handler(&fs, pty, &FakeLauncher::new())
+            .with_settings(loaded(), 0)
+            .with_terminal_window(PathBuf::from(PROJ));
+        assert!(h.state.tabs.is_empty());
+        // IDE は今までどおり無題が 1 つ
+        let (pty, _) = FakePty::new();
+        let h = handler(&fs, pty, &FakeLauncher::new()).with_settings(loaded(), 0);
+        assert_eq!(h.state.tabs.len(), 1);
+    }
+
+    #[test]
+    fn tw05_a_new_terminal_uses_the_same_folder() {
+        let mut t = Tw::running(PROJ);
+        t.dispatch(Command::TerminalNew);
+        assert_eq!(t.pty.starts(), 2);
+        assert_eq!(t.pty.last_spec().unwrap().cwd, PathBuf::from(PROJ));
+        assert_eq!(t.ids(), vec![1, 2]);
+        // 空の作業フォルダ（ホーム）でも同じ
+        let mut t = Tw::running("");
+        t.dispatch(Command::TerminalNew);
+        assert_eq!(t.pty.last_spec().unwrap().cwd, PathBuf::from(HOME));
+    }
+
+    // ---- TW06〜TW10：最後の 1 つを閉じる ------------------------------------------------------
+
+    #[test]
+    fn tw06_closing_the_last_idle_terminal_closes_the_window_without_asking() {
+        let mut t = Tw::running(PROJ);
+        t.idle(0);
+        t.dispatch(Command::TerminalClose);
+        assert_eq!(t.closes(), 1);
+        assert!(t.dialog_tags().is_empty(), "C-002 も出ない");
+        // その後のイベントで 2 回目を呼ばない
+        t.h.notified(&t.w);
+        t.h.notified(&t.w);
+        assert_eq!(t.closes(), 1);
+    }
+
+    #[test]
+    fn tw06_closing_one_of_two_keeps_the_window() {
+        let mut t = Tw::running(PROJ);
+        t.add_running();
+        t.idle(0);
+        t.idle(1);
+        t.dispatch(Command::TerminalClose);
+        assert_eq!(t.ids(), vec![1]);
+        assert_eq!(t.closes(), 0);
+        // タブの × でも、最後の 1 つなら閉じる
+        t.dispatch(Command::TerminalCloseId(1));
+        assert_eq!(t.closes(), 1);
+    }
+
+    #[test]
+    fn tw07_a_busy_last_terminal_asks_c009_only_then_closes_the_window() {
+        let mut t = Tw::running(PROJ);
+        t.dispatch(Command::TerminalClose);
+        assert_eq!(t.dialog_tags(), vec![messages::TERM_CLOSE_TAG]);
+        assert_eq!(t.closes(), 0);
+        // キャンセル：不変
+        t.h.dialog_done(
+            &t.w,
+            messages::TERM_CLOSE_TAG,
+            DialogResult::Button(messages::BTN_CANCEL),
+        );
+        assert_eq!(t.ids(), vec![1]);
+        assert_eq!(t.closes(), 0);
+        // 閉じる：C-009 だけで `close`（C-002 を重ねない）
+        t.w.dialogs.borrow_mut().clear();
+        t.dispatch(Command::TerminalClose);
+        t.h.dialog_done(
+            &t.w,
+            messages::TERM_CLOSE_TAG,
+            DialogResult::Button(messages::BTN_TERM_CLOSE),
+        );
+        assert_eq!(t.closes(), 1);
+        assert_eq!(t.dialog_tags(), vec![messages::TERM_CLOSE_TAG]);
+        assert!(t.h.state.exit_flow.is_none());
+    }
+
+    #[test]
+    fn tw08_exit_leaves_an_exited_tab_and_closing_it_closes_the_window() {
+        let mut t = Tw::running(PROJ);
+        t.pty.end(EndReason::Exited, Some(0));
+        t.h.notified(&t.w);
+        assert_eq!(t.state(), Some(State::Exited(0)));
+        assert_eq!(t.closes(), 0, "exit では閉じない");
+        assert_eq!(t.ids(), vec![1]);
+        t.dispatch(Command::TerminalClose);
+        assert_eq!(t.closes(), 1);
+        assert!(t.dialog_tags().is_empty());
+    }
+
+    #[test]
+    fn tw09_a_failed_first_start_closes_after_the_ok_not_before() {
+        let mut t = Tw::new(PROJ);
+        t.pty
+            .spawn_err(PlatformError::new(ErrorKind::NotFound, 2, None));
+        t.h.notified(&t.w);
+        assert_eq!(t.dialog_tags(), vec![messages::TERM_ERROR_TAG]);
+        assert!(t.terms().list.is_empty());
+        assert_eq!(t.closes(), 0, "OK の前は閉じない");
+        // 並びが空でもパネルは隠れない（専用ウィンドウにエディタは無い）
+        assert!(t.h.state.shell.panels().term_visible);
+        assert_eq!(t.h.state.shell.focus(), Area::Terminal);
+        t.h.notified(&t.w);
+        assert_eq!(t.closes(), 0);
+        t.h.dialog_done(&t.w, messages::TERM_ERROR_TAG, DialogResult::Button(1));
+        assert_eq!(t.closes(), 1);
+        t.h.notified(&t.w);
+        assert_eq!(t.closes(), 1);
+        // start 自体の失敗も同じ
+        let mut t = Tw::unsized_(PROJ);
+        t.pty.fail_start(Some(PlatformError::new(
+            ErrorKind::PermissionDenied,
+            5,
+            None,
+        )));
+        t.h.resized(&t.w, big());
+        assert_eq!(t.dialog_tags(), vec![messages::TERM_ERROR_TAG]);
+        assert_eq!(t.closes(), 0);
+        t.h.dialog_done(&t.w, messages::TERM_ERROR_TAG, DialogResult::Button(1));
+        assert_eq!(t.closes(), 1);
+    }
+
+    #[test]
+    fn tw10_a_failed_second_start_returns_to_the_first_terminal() {
+        let mut t = Tw::running(PROJ);
+        t.dispatch(Command::TerminalNew);
+        t.pty
+            .session(1)
+            .spawn_err(PlatformError::new(ErrorKind::NotFound, 2, None));
+        t.h.notified(&t.w);
+        assert_eq!(t.dialog_tags(), vec![messages::TERM_ERROR_TAG]);
+        assert_eq!(t.ids(), vec![1]);
+        assert_eq!(t.front_id(), Some(1));
+        t.h.dialog_done(&t.w, messages::TERM_ERROR_TAG, DialogResult::Button(1));
+        assert_eq!(t.closes(), 0);
+        assert_eq!(t.h.state.shell.focus(), Area::Terminal);
+        assert_eq!(t.state(), Some(State::Running));
+    }
+
+    // ---- TW11・TW12：ウィンドウを閉じる・退避に触らない ----------------------------------------
+
+    #[test]
+    fn tw11_closing_asks_c002_once_and_ends_every_shell() {
+        for alt_f4 in [false, true] {
+            let mut t = Tw::running(PROJ);
+            t.add_running();
+            let request = |t: &mut Tw| {
+                if alt_f4 {
+                    assert!(t.key(0x73, "A", false));
+                } else {
+                    t.h.close_requested(&t.w);
+                }
+            };
+            request(&mut t);
+            assert_eq!(t.dialog_tags(), vec![messages::EXIT_RUNNING_TAG]);
+            // 確認の間の重ねての要求は無視
+            request(&mut t);
+            assert_eq!(t.dialog_tags().len(), 1);
+            // キャンセル：不変
+            t.h.dialog_done(
+                &t.w,
+                messages::EXIT_RUNNING_TAG,
+                DialogResult::Button(messages::BTN_CANCEL),
+            );
+            assert_eq!(t.closes(), 0);
+            assert_eq!(t.ids(), vec![1, 2]);
+            assert_eq!(t.pty.session(0).closes() + t.pty.session(1).closes(), 0);
+            // 終了する：全部に終了を依頼して `close`
+            request(&mut t);
+            assert_eq!(t.dialog_tags().len(), 2);
+            t.h.dialog_done(
+                &t.w,
+                messages::EXIT_RUNNING_TAG,
+                DialogResult::Button(messages::BTN_EXIT),
+            );
+            assert_eq!(t.closes(), 1);
+            assert_eq!(t.pty.session(0).closes(), 1);
+            assert_eq!(t.pty.session(1).closes(), 1);
+        }
+    }
+
+    #[test]
+    fn tw11_closing_with_everything_idle_needs_no_dialog() {
+        let mut t = Tw::running(PROJ);
+        t.add_running();
+        t.idle(0);
+        t.idle(1);
+        t.h.close_requested(&t.w);
+        assert!(t.dialog_tags().is_empty());
+        assert_eq!(t.closes(), 1);
+        assert_eq!(t.pty.session(0).closes() + t.pty.session(1).closes(), 2);
+    }
+
+    #[test]
+    fn tw12_start_close_and_session_end_never_touch_the_recovery_folder() {
+        let mut t = Tw::running(PROJ);
+        t.paint();
+        t.paint();
+        t.h.notified(&t.w);
+        t.h.session_ending(&t.w);
+        t.idle(0);
+        t.h.close_requested(&t.w);
+        assert_eq!(t.closes(), 1);
+        assert!(t.fs.stat_threads().is_empty(), "stat 0 回");
+        assert_eq!(t.fs.list_calls(), 0);
+        assert!(t.fs.writes().is_empty());
+        assert!(t.fs.op_calls().is_empty());
+        assert!(t.fs.appended().is_empty());
+        assert!(t.h.state.workers.is_none(), "Workers を作らない");
+        assert!(t.dialog_tags().is_empty(), "C-003 を出さない");
+        // 比べるもの：同じ環境で IDE は最初の描画の後に退避の跡を確かめる
+        let fs = data_fs();
+        let (pty, _) = FakePty::new();
+        let mut ide = handler(&fs, pty, &FakeLauncher::new());
+        let w = FakeWindow::default();
+        ide.resized(&w, big());
+        let mut r = RecordingRenderer::default();
+        ide.paint(
+            &w,
+            &mut r,
+            RectDip {
+                x: 0.0,
+                y: 0.0,
+                w: 1200.0,
+                h: 800.0,
+            },
+        );
+        assert_eq!(fs.stat_threads().len(), 1);
+    }
+
+    // ---- TW13：タイトル ----------------------------------------------------------------------
+
+    #[test]
+    fn tw13_the_title_follows_the_front_terminal() {
+        let mut t = Tw::new(PROJ);
+        assert_eq!(t.title(), title_of(1, "cmd.exe", "proj"));
+        t.pty.spawn_ok(42, "cmd.exe");
+        t.h.notified(&t.w);
+        assert_eq!(t.title(), title_of(1, "cmd.exe", "proj"));
+        // 追加：新しい前面の番号と名前
+        t.dispatch(Command::TerminalNew);
+        t.pty.session(1).spawn_ok(43, "pwsh.exe");
+        t.h.notified(&t.w);
+        assert_eq!(t.title(), title_of(2, "pwsh.exe", "proj"));
+        // 切り替え
+        t.dispatch(Command::TerminalActivate(1));
+        assert_eq!(t.title(), title_of(1, "cmd.exe", "proj"));
+        t.dispatch(Command::TerminalNext);
+        assert_eq!(t.title(), title_of(2, "pwsh.exe", "proj"));
+        // 閉じる：残った前面に合わせる
+        t.idle(1);
+        t.dispatch(Command::TerminalClose);
+        assert_eq!(t.title(), title_of(1, "cmd.exe", "proj"));
+        // 製品名で終わる（タスクの切り替えで IDE と見分ける）
+        assert!(t.title().ends_with("ターミナル — Ultra Lightweight IDE"));
+    }
+
+    #[test]
+    fn tw13_a_drive_root_shows_the_path_and_an_empty_folder_shows_the_home_name() {
+        assert_eq!(Tw::new(r"C:\").title(), title_of(1, "cmd.exe", r"C:\"));
+        assert_eq!(Tw::new("").title(), title_of(1, "cmd.exe", "me"));
+        assert_eq!(
+            Tw::new(r"C:\work\日本 語&x").title(),
+            title_of(1, "cmd.exe", "日本 語&x")
+        );
+    }
+
+    #[test]
+    fn tw13_the_same_title_is_not_set_again() {
+        let mut t = Tw::running(PROJ);
+        *t.w.title.borrow_mut() = Some("sentinel".to_string());
+        // 題名が変わらない同期では `set_title` を呼ばない（呼べば sentinel が消える）
+        sync_header(&mut t.h.state, &t.w);
+        t.h.notified(&t.w);
+        t.h.resized(&t.w, big());
+        assert_eq!(t.title(), "sentinel");
+        // 変わるときは設定する
+        t.dispatch(Command::TerminalNew);
+        assert_eq!(t.title(), title_of(2, "cmd.exe", "proj"));
+    }
+
+    #[test]
+    fn tw13_the_title_text_is_a_pure_function() {
+        assert_eq!(
+            messages::term_window_title(Some((3, "cmd.exe")), "proj"),
+            title_of(3, "cmd.exe", "proj")
+        );
+        assert_eq!(
+            messages::term_window_title(None, "proj"),
+            "ターミナル — Ultra Lightweight IDE"
+        );
+        // 制御文字・双方向制御は表示用に置き換える
+        let t = messages::term_window_title(Some((1, "cmd.exe")), "a\u{202E}b");
+        assert!(!t.contains('\u{202E}'));
+    }
+
+    // ---- TW14：設定が不正 --------------------------------------------------------------------
+
+    #[test]
+    fn tw14_a_broken_settings_file_opens_with_defaults_and_writes_nothing() {
+        let mut t = Tw::unsized_with(PROJ, |h| {
+            h.with_settings(
+                LoadResult {
+                    settings: Settings::default(),
+                    notice: Notice::W001(BrokenKind::Version),
+                },
+                0,
+            )
+        });
+        t.h.resized(&t.w, big());
+        assert_eq!(t.pty.starts(), 1);
+        assert_eq!(t.pty.last_spec().unwrap().shell, "cmd.exe");
+        t.paint();
+        assert!(t.fs.writes().is_empty(), "設定ファイルへの書き込み 0 回");
+        assert!(t.fs.op_calls().is_empty());
+        assert!(t.dialog_tags().is_empty());
+        assert!(t.h.state.workers.is_none());
+    }
+
+    // ---- TW15：待機中 ------------------------------------------------------------------------
+
+    #[test]
+    fn tw15_an_idle_term_window_has_no_timers_redraws_or_watches() {
+        let mut t = Tw::running(PROJ);
+        t.paint();
+        t.w.invalidations.borrow_mut().clear();
+        t.w.timer_log.borrow_mut().clear();
+        for _ in 0..5 {
+            t.h.notified(&t.w);
+        }
+        assert!(t.w.timer_log.borrow().is_empty(), "タイマー 0");
+        assert!(t.w.timers.borrow().is_empty());
+        assert!(t.w.invalidations.borrow().is_empty(), "無効化 0");
+        assert!(t.h.state.workers.is_none());
+        assert!(t.h.state.watch.watch.is_none(), "監視なし");
+        assert!(!t.h.state.watch.enabled());
+        assert!(t.h.state.ws.workspace.is_none());
+        assert_eq!(t.fs.list_calls(), 0);
+    }
+
+    // ---- 描画・キャレット・IME ----------------------------------------------------------------
+
+    #[test]
+    fn the_editor_body_and_its_hint_are_not_painted() {
+        let hint = |r: &RecordingRenderer| {
+            r.ops.iter().any(|op| {
+                matches!(op, DrawOp::DrawText { s, .. }
+                    if s == messages::EMPTY_HINT || s == messages::TREE_HINT)
+            })
+        };
+        let mut t = Tw::running(PROJ);
+        for _ in 0..2 {
+            let r = t.paint();
+            assert!(!hint(&r));
+        }
+        // 前面が無い（起動の失敗の後など）ときも案内は描かない
+        let mut t = Tw::new(PROJ);
+        t.pty.spawn_err(spawn_error());
+        t.h.notified(&t.w);
+        let r = t.paint();
+        assert!(!hint(&r));
+    }
+
+    #[test]
+    fn the_caret_and_the_ime_follow_the_terminal() {
+        let mut t = Tw::running(PROJ);
+        t.paint();
+        assert!(
+            !t.w.ime.enable_calls.borrow().contains(&false),
+            "有効のまま"
+        );
+        let want = ime_rects(&t.h.state).expect("terminal caret");
+        assert_eq!(t.w.ime.set_caret_calls.borrow().last(), Some(&want));
+        let body = t.h.state.shell.current_layout().terminal.unwrap();
+        assert!(body.contains(PointDip {
+            x: want.0.x + 0.5,
+            y: want.0.y + 0.5
+        }));
+        // 変換の確定はシェルへ
+        t.h.ime(&t.w, ImeEvent::Commit("あ".into()));
+        assert_eq!(t.pty.writes(), vec!["あ".as_bytes().to_vec()]);
+        // 前面が無くなったら IME は無効（エディタは無い）
+        t.idle(0);
+        t.dispatch(Command::TerminalClose);
+        t.h.sync_ime(&t.w);
+        assert_eq!(t.w.ime.enable_calls.borrow().last(), Some(&false));
+    }
+
+    // ---- IDE 専用の入口を塞ぐ ----------------------------------------------------------------
+
+    #[test]
+    fn mouse_and_keys_never_open_ide_only_screens() {
+        let mut t = Tw::running(PROJ);
+        for y in (0..800).step_by(37) {
+            for x in (0..1200).step_by(53) {
+                for (kind, button) in [
+                    (MouseKind::Down, MouseButton::Left),
+                    (MouseKind::Up, MouseButton::Left),
+                    (MouseKind::Down, MouseButton::Right),
+                    (
+                        MouseKind::Wheel {
+                            delta: 120,
+                            horizontal: false,
+                        },
+                        MouseButton::Left,
+                    ),
+                    (MouseKind::Move, MouseButton::Left),
+                    (MouseKind::Leave, MouseButton::Left),
+                ] {
+                    t.h.mouse(
+                        &t.w,
+                        mouse(
+                            kind,
+                            button,
+                            PointDip {
+                                x: x as f32,
+                                y: y as f32,
+                            },
+                        ),
+                    );
+                    t.h.key_down(&t.w, key(0x1B, false)); // 開いたメニューは閉じる
+                }
+            }
+        }
+        let st = &t.h.state;
+        assert!(st.find.is_none() && st.goto.is_none() && st.quick_open.is_none());
+        assert!(st.ws.workspace.is_none() && st.tree_op.is_none());
+        assert!(st.workers.is_none());
+        // 出るのはタブの × で閉じる確認（C-009）だけ
+        assert!(
+            t.dialog_tags()
+                .iter()
+                .all(|&g| g == messages::TERM_CLOSE_TAG)
+        );
+        assert!(!st.shell.panels().tree_visible);
+        assert!(matches!(st.shell.focus(), Area::Terminal | Area::MenuBar));
+        // 設定・検索・置換・行へ移動・ファイル名検索・ファイルを開く・保存・Ctrl+K・ツリーは、キーでは開かない
+        for vk in [0xBC, 0x46, 0x48, 0x47, 0x50, 0x4F, 0x53, 0x4B, 0x42] {
+            t.key(vk, "C", false);
+        }
+        t.key(0x4F, "C", false); // Ctrl+K → Ctrl+O
+        assert!(
+            t.dialog_tags()
+                .iter()
+                .all(|&g| g == messages::TERM_CLOSE_TAG)
+        );
+        let st = &t.h.state;
+        assert!(st.find.is_none() && st.goto.is_none() && st.quick_open.is_none());
+    }
+
+    // ---- T013（US4）：キーが app まで届く ----------------------------------------------------
+
+    #[test]
+    fn us4_ctrl_tab_and_ctrl_shift_tab_cycle_the_terminals() {
+        let mut t = Tw::running(PROJ);
+        t.add_running();
+        t.add_running();
+        assert_eq!(t.front_id(), Some(3));
+        assert!(t.key(0x09, "C", false));
+        assert_eq!(t.front_id(), Some(1), "端で反対の端へ");
+        assert!(t.key(0x09, "C", false));
+        assert_eq!(t.front_id(), Some(2));
+        assert!(t.key(0x09, "CS", false));
+        assert_eq!(t.front_id(), Some(1));
+        assert!(t.key(0x09, "CS", false));
+        assert_eq!(t.front_id(), Some(3));
+        // Ctrl+PageDown／PageUp も同じ
+        assert!(t.key(0x22, "C", false));
+        assert_eq!(t.front_id(), Some(1));
+        assert!(t.key(0x21, "C", false));
+        assert_eq!(t.front_id(), Some(3));
+        for n in 0..3 {
+            assert!(t.pty.session(n).writes().is_empty());
+        }
+    }
+
+    #[test]
+    fn us4_holding_the_new_window_key_asks_only_once() {
+        let mut t = Tw::running(PROJ);
+        assert!(t.key(0xC0, "CSA", false));
+        for _ in 0..5 {
+            assert!(t.key(0xC0, "CSA", true), "処理済みにするだけ");
+        }
+        assert_eq!(t.launcher.requests(), vec![PathBuf::from(PROJ)]);
+        assert!(t.pty.writes().is_empty(), "シェルへは渡らない");
+        // 離して押し直せばもう 1 つ
+        assert!(t.key(0xC0, "CSA", false));
+        assert_eq!(t.launcher.requests().len(), 2);
+        // Ctrl+Shift+@ は今までどおり（加わる）
+        assert!(t.key(0xC0, "CS", false));
+        assert_eq!(t.ids(), vec![1, 2]);
+    }
+
+    #[test]
+    fn us4_ide_keys_go_to_the_shell_by_key_down_and_char() {
+        let mut t = Tw::running(PROJ);
+        let panels = *t.h.state.shell.panels();
+        for (vk, byte) in [
+            (b'J', 0x0A),
+            (b'W', 0x17),
+            (b'N', 0x0E),
+            (b'G', 0x07),
+            (b'P', 0x10),
+            (b'F', 0x06),
+            (b'S', 0x13),
+            (b'B', 0x02),
+        ] {
+            assert!(t.key(u16::from(vk), "C", false), "{}", vk as char);
+            let w = t.pty.writes();
+            assert_eq!(w.last(), Some(&vec![byte]), "{}", vk as char);
+        }
+        // F6・Shift+F6（IDE では領域の移動）も届く（E357 で見つかった）
+        for (mods, bytes) in [("", "\x1b[17~"), ("S", "\x1b[17;2~")] {
+            assert!(t.key(0x75, mods, false), "F6 {mods}");
+            assert_eq!(t.pty.writes().last(), Some(&bytes.as_bytes().to_vec()));
+        }
+        // ツリー・パネル・タブ・ダイアログは変わらない
+        assert_eq!(*t.h.state.shell.panels(), panels);
+        assert_eq!(t.ids(), vec![1]);
+        assert!(t.h.state.tabs.is_empty());
+        assert!(t.dialog_tags().is_empty());
+        assert_eq!(t.h.state.shell.focus(), Area::Terminal);
+        // WM_CHAR 側：文字はシェルへ、制御文字は捨てる（Ctrl+キーは key_down が送った）
+        let n = t.pty.writes().len();
+        assert!(
+            !t.key(u16::from(b'A'), "", false),
+            "文字キーは WM_CHAR に任せる"
+        );
+        t.h.char_input(&t.w, "a");
+        t.h.char_input(&t.w, "\u{17}");
+        let w = t.pty.writes();
+        assert_eq!(w.len(), n + 1);
+        assert_eq!(w.last(), Some(&b"a".to_vec()));
+        // 日本語の文字もそのまま
+        t.h.char_input(&t.w, "あ");
+        assert_eq!(t.pty.writes().last(), Some(&"あ".as_bytes().to_vec()));
+    }
+
+    #[test]
+    fn us4_the_menu_opens_with_alt_t_and_the_window_closes_with_alt_f4() {
+        let mut t = Tw::running(PROJ);
+        assert!(t.key(u16::from(b'T'), "A", false));
+        assert_eq!(t.h.state.shell.focus(), Area::MenuBar);
+        assert_eq!(
+            t.w.popup_requests.borrow().len(),
+            1,
+            "［ターミナル］だけが開く"
+        );
+        // メニューを閉じるとメニューバーにフォーカスが残り、Esc でターミナルへ戻る
+        t.h.menu_result(&t.w, ulide_platform::ui::MenuOutcome::Cancelled);
+        t.h.key_down(&t.w, key(0x1B, false));
+        assert_eq!(t.h.state.shell.focus(), Area::Terminal);
+        t.idle(0);
+        assert!(t.key(0x73, "A", false));
+        assert_eq!(t.closes(), 1);
+    }
+}

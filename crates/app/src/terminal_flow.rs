@@ -50,6 +50,18 @@ pub(crate) fn default_now() -> NowFn {
     Arc::new(move || u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX))
 }
 
+/// 専用ウィンドウの状態（020 data-model §5）。IDE では `NotStarted` のまま変わらない。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WindowLife {
+    /// 最初の `resized` を待っている。
+    #[default]
+    NotStarted,
+    /// 最初のターミナルを起動した。並びが空になったら閉じる。
+    Open,
+    /// 閉じる依頼を済ませた（2 回目を呼ばない）。
+    Closing,
+}
+
 /// ターミナルの状態（最初に開くときに作る。data-model §2）。
 pub(crate) struct Terminals {
     /// 開いた順の並びと前面。
@@ -154,10 +166,13 @@ fn terminal_focused(st: &AppState) -> bool {
     st.shell.focus() == Area::Terminal && st.shell.menu_bar_state() == MenuBarState::Inactive
 }
 
-/// 作業フォルダ：ワークスペースのルート、無ければホーム（BRL-013 2、A-014）。存在の確認はしない
-/// （ディスク I/O は制御スレッドが行い、無ければホームへ：IF-001 §3.1）。どちらも無ければ空
-/// （制御スレッドがホームにする）。
+/// 作業フォルダ：専用ウィンドウならその作業フォルダ（空ならホーム）、IDE ならワークスペースのルート、
+/// 無ければホーム（BRL-013 2、A-014）。存在の確認はしない（ディスク I/O は制御スレッドが行い、無ければ
+/// ホームへ：IF-001 §3.1）。どれも無ければ空（制御スレッドがホームにする）。
 fn working_dir(st: &AppState) -> PathBuf {
+    if let Some(cwd) = st.term_cwd.as_ref().filter(|c| !c.as_os_str().is_empty()) {
+        return cwd.clone();
+    }
     st.ws
         .workspace
         .as_ref()
@@ -191,6 +206,27 @@ fn sync_header(st: &mut AppState, win: &dyn Window) {
     };
     if let Some(r) = st.shell.set_terminal_tabs(win.shaper(), items, active) {
         win.invalidate(Some(r));
+    }
+    sync_title(st, win);
+}
+
+/// 専用ウィンドウのタイトルを前面のターミナルに合わせる（TW13）。同じ題名なら `set_title` を呼ばない。
+/// IDE（`term_cwd` が無い）では何もしない（タイトルは `sync_doc` が決める）。
+pub(crate) fn sync_title(st: &mut AppState, win: &dyn Window) {
+    if st.term_cwd.is_none() {
+        return;
+    }
+    let front = st
+        .terminal
+        .as_ref()
+        .and_then(|t| t.list.active())
+        .map(|e| (e.number, tab_name(&e.value)));
+    let dir = working_dir(st);
+    let folder = dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy();
+    let title = messages::term_window_title(front, &folder);
+    if title != st.title {
+        win.set_title(&title);
+        st.title = title;
     }
 }
 
@@ -248,6 +284,78 @@ pub(crate) fn on_open_command(st: &mut AppState, win: &dyn Window) -> bool {
     }
     add_terminal(st, win);
     true
+}
+
+/// 専用ウィンドウの最初の `resized`：ターミナルを 1 つ起動する（R-06。2 回目以降は何もしない）。
+/// 呼び出し側（controller）が先にレイアウトを合わせてあること。IDE では何もしない。
+pub(crate) fn start_window(st: &mut AppState, win: &dyn Window) {
+    if st.term_cwd.is_none() || st.term_life != WindowLife::NotStarted {
+        return;
+    }
+    st.term_life = WindowLife::Open;
+    add_terminal(st, win);
+}
+
+/// 専用ウィンドウで、並びが空になって閉じるときか（R-07）。ダイアログ・終了の確認が無く、最初の起動が
+/// 済んでいて、ターミナルが 1 つも無いとき。controller がコマンドとダイアログの処理の後に 1 か所で呼ぶ。
+pub(crate) fn window_should_close(st: &AppState) -> bool {
+    st.term_cwd.is_some()
+        && st.term_life == WindowLife::Open
+        && !st.has_any_dialog()
+        && st.exit_flow.is_none()
+        && st.terminal.as_ref().is_some_and(|t| t.list.is_empty())
+}
+
+/// `Command::TerminalNewWindow`：自分を専用ウィンドウとして起動する依頼を 1 回出す（待たない）。
+/// フォルダは IDE ならワークスペース（無ければホーム）、専用ウィンドウならその作業フォルダ。失敗は別のスレッド
+/// から `launch_errors` に積み、UI スレッドを起こして `notified` が E-302 にする。`launcher` が無ければ何もしない。
+pub(crate) fn new_window(st: &mut AppState, win: &dyn Window) {
+    let Some(launcher) = st.launcher.clone() else {
+        return;
+    };
+    let errors = st.launch_errors.clone();
+    let waker = win.waker();
+    launcher.open_terminal_window(
+        working_dir(st),
+        Box::new(move |r| {
+            if let Err(e) = r {
+                errors
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(e);
+                waker.wake();
+            }
+        }),
+    );
+}
+
+/// `notified` から：積まれた起動の失敗を E-302（tag 21）にする。ログは種類・コードだけ（フォルダは書かない）。
+pub(crate) fn on_launch_errors(st: &mut AppState, win: &dyn Window) {
+    let errors = std::mem::take(
+        &mut *st
+            .launch_errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    for e in errors {
+        st.log(
+            Level::Error,
+            "terminal",
+            "window_launch_failed",
+            Some(e.kind),
+            Some(e.code),
+            None,
+        );
+        st.push_dialog(
+            win,
+            DialogRequest::Task {
+                spec: messages::e302_task(e.kind, e.code),
+                tag: messages::LAUNCH_ERROR_TAG,
+            },
+            Some("E-302"),
+            Some(e.kind.name()),
+        );
+    }
 }
 
 /// タイマーを張っていれば止める。
@@ -412,11 +520,14 @@ fn on_spawn_failed(st: &mut AppState, win: &dyn Window, id: TermId, e: PlatformE
 
 /// パネルを隠してフォーカスをエディタへ（A-016）。表示中のときだけ。
 fn hide_panel(st: &mut AppState, win: &dyn Window) {
-    if panel_visible(st) {
-        st.shell.apply(&Command::ViewToggleTerminal);
-    }
-    if st.shell.focus() == Area::Terminal {
-        st.shell.set_focus(Area::Editor);
+    // 専用ウィンドウは並びが空でもパネルを隠さない（閉じるのは controller：020 R-07）
+    if !st.shell.term_only() {
+        if panel_visible(st) {
+            st.shell.apply(&Command::ViewToggleTerminal);
+        }
+        if st.shell.focus() == Area::Terminal {
+            st.shell.set_focus(Area::Editor);
+        }
     }
     if let Some(t) = st.terminal.as_mut() {
         if let Some(f) = t.front() {
@@ -569,7 +680,7 @@ pub(crate) fn on_dialog_done(
     tag: u32,
     r: &DialogResult,
 ) -> bool {
-    if tag == messages::TERM_ERROR_TAG {
+    if tag == messages::TERM_ERROR_TAG || tag == messages::LAUNCH_ERROR_TAG {
         return true; // OK だけ
     }
     if tag != messages::TERM_CLOSE_TAG {
@@ -1238,7 +1349,13 @@ pub(crate) fn on_key(st: &mut AppState, win: &dyn Window, e: &KeyEvent) -> bool 
     if e.composing || !terminal_focused(st) {
         return false;
     }
-    if keymap::lookup(Area::Terminal, KeyChord::from_event(e), false) != KeyAction::PassToShell {
+    let chord = KeyChord::from_event(e);
+    let action = if st.shell.term_only() {
+        keymap::term_window_lookup(chord, false) // 専用ウィンドウは表に無いキーを全部シェルへ（FR-007）
+    } else {
+        keymap::lookup(Area::Terminal, chord, false)
+    };
+    if action != KeyAction::PassToShell {
         return false;
     }
     // Shift+PageUp／PageDown はスクロールバック（表示行数 − 1：FR-024、KC14・TV15）

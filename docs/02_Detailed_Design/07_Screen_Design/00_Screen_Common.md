@@ -4,7 +4,7 @@
 | 項目 | 内容 |
 | -- | -- |
 | システム名 | 超軽量 Rust IDE（仮称：Ultra Lightweight IDE） |
-| 対象範囲 | 全画面共通仕様（SCR-001〜018） |
+| 対象範囲 | 全画面共通仕様（SCR-001〜019） |
 | バージョン | 1.2 |
 | 作成日 | 2026-11-27 |
 | 作成者 | Claude（ドラフト） |
@@ -41,13 +41,14 @@
 | SCR-016 | フォルダを開くダイアログ | OS のフォルダ選択 | ROLE-001 | Ctrl+K Ctrl+O | OS 標準 | FNC-009 |
 | SCR-017 | 名前を付けて保存ダイアログ | OS の保存先選択 | ROLE-001 | Ctrl+Shift+S、新規タブの保存 | OS 標準 | FNC-014 |
 | SCR-018 | エラー表示 | 実行できなかった操作の原因の提示 | ROLE-001 | 各操作の失敗 | OS 標準 | FNC-003、009、013、014、025〜027、029、035 |
+| SCR-019 | ターミナル専用のウィンドウ | メニューバー（［ターミナル］だけ）・ターミナルのタブ・ターミナル本体だけの別のウィンドウ（別プロセス） | ROLE-001 | SCR-001・SCR-019 のメニュー［ターミナル］→［新しいターミナルウィンドウ］、Ctrl+Alt+Shift+@ | 自前描画 | FNC-029〜032、FNC-034 |
 
 ### 1.1 権限マトリクス
 本製品はアカウントを持たず、全画面を ROLE-001（OS ユーザー）が使う。ROLE-002 / ROLE-003 は画面を使わない（開発運用は RPT-001〜003 を使う：05 §7.3）。
 
 | 画面ID | ROLE-001 利用者 | ROLE-002 PO | ROLE-003 自動測定 | 備考 |
 | -- | -- | -- | -- | -- |
-| SCR-001〜018 | ✓ | （利用者として） | ✕（測定ハーネスは入力を注入するだけ） | 操作できる範囲は OS のアクセス権と SC-001〜004 に従う。ツリーからの作成・名前変更・削除は SC-001 のみ |
+| SCR-001〜019 | ✓ | （利用者として） | ✕（測定ハーネスは入力を注入するだけ） | 操作できる範囲は OS のアクセス権と SC-001〜004 に従う。ツリーからの作成・名前変更・削除は SC-001 のみ |
 
 ## 2. 画面遷移図
 ```mermaid
@@ -72,6 +73,10 @@ graph TB
     S010 -->|保持後に保存| S011
     S001 -->|ツリーで削除| S012[SCR-012 削除確認]
     S012 -->|ゴミ箱へ移動できない| S013[SCR-013 完全削除の再確認]
+    S001 -->|新しいターミナルウィンドウ（別プロセス）| S019[SCR-019 ターミナル専用のウィンドウ]
+    S019 -->|新しいターミナルウィンドウ| S019
+    S019 -->|実行中のターミナルを閉じる| S014
+    S019 -->|ウィンドウを閉じる（実行中のコマンドあり）| S006
     S001 -->|実行中のターミナルを閉じる| S014[SCR-014 閉じる確認]
     S001 -->|終了（未保存あり）| S005[SCR-005 未保存確認]
     S005 -->|保存して終了（新規）| S017
@@ -82,6 +87,7 @@ graph TB
     S006D -->|終了する| End
     S015 & S016 & S009 & S011 & S013 & S014 --> S001
     S001 -.->|操作の失敗| S018[SCR-018 エラー表示]
+    S019 -.->|起動の失敗（E-301）| S018
     S018 -.-> S001
 ```
 
@@ -98,6 +104,8 @@ graph TB
 | エディタ | 中央 | 残り | — | §3.8 |
 | ターミナルパネル | 下 | 高さ = クライアント高さの 30% | 80〜クライアント高さの 80% | 起動時は非表示（FR-001） |
 | ステータスバー | 下端 | 高さ 24 | 固定 | §3.3 |
+
+**ターミナル専用のウィンドウ（SCR-019）**：領域はメニューバー（高さ 26）・ターミナルの見出し（高さ 22）・ターミナル本体（残り全部）だけ。ファイルツリー・タブバー・エディタ・分割線・ステータスバー（§3.3）は無い。位置は OS に任せ、大きさは 960 × 600 DIP（作業領域の 80% まで、最小 480 × 320）。位置・大きさは保存しない（ASM-107）。
 
 **UI フォント**：メニュー・タブ・ツリー・ステータスバー・オーバーレイは `Segoe UI` 9 pt（日本語は DirectWrite のフォールバックで `Yu Gothic UI`）（仮置き S-01: Windows 11 の標準 UI フォント。設定項目にしない）。
 
@@ -136,6 +144,7 @@ graph TB
 | E-202 | 「{入力した名前}」は使えません。{名前の理由（§3.2.4）} | エラー | OK | EX-020 | SCR-018 |
 | E-203 | 「{name}」を{作成／名前変更／削除}できませんでした。{cause} | エラー | OK | EX-023 | SCR-018 |
 | E-301 | ターミナルを開けません。シェル「{shell}」を起動できませんでした。{cause}／設定でシェルを変更できます。 | エラー | OK | EX-024 | SCR-018 |
+| E-302 | 新しいターミナルウィンドウを開けませんでした。{cause} | エラー | OK（ダイアログの tag 21） | EX-024（IF-001 §3.5） | SCR-018（SCR-001・SCR-019 から） |
 | E-401 | 「{項目名}」の値が正しくありません。{許容範囲} | エラー | OK | EX-003（IDE 上の変更：BRL-016 C4） | SCR-018（SCR-004 から） |
 | E-402 | 設定を保存できませんでした。{cause}／変更は IDE を終了するまで有効です。 | エラー | OK | EX-028 | SCR-018 |
 | E-901 | 内部エラーのため操作を実行できませんでした。{cause}／IDE は動作を続けます。 | エラー | OK | 想定外の失敗（OS 部品の初期化失敗、ワーカーで捕捉したパニック。03 §10.1 のエラー分類）（仮置き S-47） | SCR-018 |
@@ -203,7 +212,7 @@ graph TB
 | -- | -- |
 | Default | 起動直後は空の新規タブ「無題-1」を 1 つ開いた状態（仮置き S-04: 「編集可能状態」＝文字を入力して表示できる状態（01 用語）を起動直後に満たすため。ファイルを開いたとき、無題-1 が未編集なら置き換える） |
 | Loading | 1 MB を超えるファイルの読み込み中は、ステータスバーに I-002。タブは読み込み完了後に表示（読み込み中も他の操作は可：NFR-009） |
-| Empty | タブが 0 個のときはエディタ領域に「Ctrl+N で新規作成、Ctrl+O でファイルを開く、Ctrl+K Ctrl+O でフォルダを開く」を表示。ワークスペース未選択時はツリーに「フォルダが開かれていません（Ctrl+K Ctrl+O）」 |
+| Empty | タブが 0 個のときはエディタ領域に「Ctrl+N で新規作成、Ctrl+O でファイルを開く、Ctrl+K Ctrl+O でフォルダを開く」を表示。ワークスペース未選択時はツリーに「フォルダが開かれていません（Ctrl+K Ctrl+O）」。ターミナル専用のウィンドウ（SCR-019）はエディタもツリーも無いので、これらを描かない |
 | Error | §3.2 の方式 |
 
 ### 3.6 キーボード操作
@@ -226,6 +235,7 @@ ASM-059 の基本ショートカット（FR-063）に、NFR-020（全 P0 操作�
 | Ctrl+F ／ Ctrl+H | 検索／置換（`edit.find` ／ `edit.replace`） | 全体 | ASM-059 |
 | Ctrl+@ | ターミナルパネルの表示切り替え（`view.toggle_terminal`）。仮想キー `VK_OEM_3` に割り当てる（JIS 配列で `@`、US 配列では `` ` `` になる）（仮置き S-05） | 全体 | ASM-059 |
 | Ctrl+Shift+@（US 配列では Ctrl+Shift+`） | 新しいターミナル（`terminal.new`）。常に 1 つ加えて前面にし、フォーカスを移す。パネルが非表示なら表示する（パネルは閉じない）。メニュー［ターミナル］→［新しいターミナル］の横に表示する。2026-12-07 に、Ctrl+@ の代替から改める（specs/019。VS Code と同じ） | 全体（ターミナルでも） | M-034 §4.2 |
+| Ctrl+Alt+Shift+@（US 配列では Ctrl+Alt+Shift+`） | 新しいターミナルウィンドウ（`terminal.new_window`）。どの領域にフォーカスがあっても効き、シェルには渡さない。押し続けても 1 つだけ開く。変換中は実行しない。メニュー［ターミナル］→［新しいターミナルウィンドウ］の横に表示する。IDE・専用ウィンドウの両方で効く（2026-12-08：specs/020） | 全体（ターミナルでも） | M-034 §4.2 |
 | Ctrl+J | Ctrl+@ の代替（`view.toggle_terminal`）。US 配列＋日本語 IME では Ctrl+@ が IME に奪われて届かないため（PO 判断 2026-11-28 の代替キーを、2026-12-07 に Ctrl+Shift+@ から Ctrl+J に変更。specs/019）。メニューの表示は Ctrl+@。ターミナルにフォーカスがあってもシェルには渡さない | 全体（ターミナルでも） | M-034 §4.2 |
 | Ctrl+B | ファイルツリーパネルの表示切り替え（`view.toggle_tree`） | 全体 | ASM-059 |
 | Ctrl+Shift+C ／ Ctrl+Shift+V | ターミナルのコピー／貼り付け | ターミナル | ASM-059 |
@@ -252,7 +262,8 @@ ASM-059 の基本ショートカット（FR-063）に、NFR-020（全 P0 操作�
 | Alt+F4 | 終了（`app.exit`） | 全体 | OS 標準 |
 
 - ショートカットの判定は、フォーカス中の領域のキーマップ → 全体のキーマップの順に行う。IME の変換中（コンポジション中）のキーは IME に渡し、ショートカットとして扱わない。
-- ターミナルにフォーカスがある場合、上表の「全体」のうち Ctrl+C・Ctrl+V・Ctrl+A・Ctrl+Z・Ctrl+Y・Ctrl+X・Ctrl+H・Ctrl+B・Ctrl+F・Ctrl+P・Ctrl+N・Ctrl+O・Ctrl+S・Ctrl+W・Ctrl+K・Ctrl+G・Ctrl+L・Ctrl+/ などはシェルへの入力として渡す（制御文字）（仮置き S-07: シェルの操作（Ctrl+C 割り込み、Ctrl+A 等の行編集）を優先する。IDE の操作は F6 でエディタへ戻るか、メニュー（Alt）から行う）。ターミナルにフォーカスがあっても IDE が処理するのは Ctrl+@、Ctrl+J、Ctrl+Shift+@、Ctrl+Shift+T、Ctrl+Tab／Ctrl+Shift+Tab、Ctrl+PageUp／PageDown（ターミナルでは前／次のターミナル）、Ctrl+,、Ctrl+Shift+C／V、F6／Shift+F6、Alt・F10・Alt+英字、Alt+F4。
+- ターミナルにフォーカスがある場合、上表の「全体」のうち Ctrl+C・Ctrl+V・Ctrl+A・Ctrl+Z・Ctrl+Y・Ctrl+X・Ctrl+H・Ctrl+B・Ctrl+F・Ctrl+P・Ctrl+N・Ctrl+O・Ctrl+S・Ctrl+W・Ctrl+K・Ctrl+G・Ctrl+L・Ctrl+/ などはシェルへの入力として渡す（制御文字）（仮置き S-07: シェルの操作（Ctrl+C 割り込み、Ctrl+A 等の行編集）を優先する。IDE の操作は F6 でエディタへ戻るか、メニュー（Alt）から行う）。ターミナルにフォーカスがあっても IDE が処理するのは Ctrl+@、Ctrl+J、Ctrl+Shift+@、Ctrl+Alt+Shift+@、Ctrl+Shift+T、Ctrl+Tab／Ctrl+Shift+Tab、Ctrl+PageUp／PageDown（ターミナルでは前／次のターミナル）、Ctrl+,、Ctrl+Shift+C／V、F6／Shift+F6、Alt・F10・Alt+英字、Alt+F4。
+- **ターミナル専用のウィンドウ（SCR-019）のキー**：上の表のうち、新しいターミナル（Ctrl+Shift+@）、新しいターミナルウィンドウ（Ctrl+Alt+Shift+@）、次／前のターミナル（Ctrl+PageDown／PageUp に加えて Ctrl+Tab／Ctrl+Shift+Tab）、コピー／貼り付け（Ctrl+Shift+C／V）、メニュー（Alt・F10・Alt+T）、Alt+F4（ウィンドウを閉じる）だけを IDE が処理する。それ以外は、Ctrl+@・Ctrl+J・Ctrl+W・Ctrl+K・Ctrl+B・F6・Ctrl+Shift+←→ も含めてシェルへ渡す（IDE にキーを足しても専用ウィンドウへ漏れない。M-034 §4.3.2）。
 
 ### 3.7 メニュー構成（自前描画、ADR-018）
 | メニュー | 項目（ショートカット） |
@@ -261,8 +272,9 @@ ASM-059 の基本ショートカット（FR-063）に、NFR-020（全 P0 操作�
 | 編集(E) | 元に戻す(U) Ctrl+Z ／ やり直し(R) Ctrl+Y ／ ── ／ 切り取り(T) Ctrl+X ／ コピー(C) Ctrl+C ／ 貼り付け(P) Ctrl+V ／ すべて選択(A) Ctrl+A ／ ── ／ 検索(F) Ctrl+F ／ 置換(H) Ctrl+H ／ ── ／ 行へ移動(G)… Ctrl+G ／ 行コメントの切り替え(M) Ctrl+/ |
 | ワークスペース(W) | 新しいファイル(N)… Ctrl+Alt+N ／ 新しいフォルダ(D)… Ctrl+Alt+Shift+N ／ 名前の変更(R) F2 ／ 削除(L) Delete（ツリーで選択中の項目が対象。ワークスペース未選択時は無効） |
 | 表示(V) | ファイルツリー(T) Ctrl+B ／ ターミナル(M) Ctrl+@ ／ ── ／ 次のタブ(N) Ctrl+Tab ／ 前のタブ(P) Ctrl+Shift+Tab ／ ── ／ 次の領域へ(F) F6 ／ 前の領域へ(B) Shift+F6 |
-| ターミナル(T) | 新しいターミナル(N) Ctrl+Shift+@ ／ ターミナルを閉じる(C)（前面のターミナルを終了。実行中なら確認：C-009） ／ ── ／ コピー(Y) Ctrl+Shift+C ／ 貼り付け(P) Ctrl+Shift+V |
+| ターミナル(T) | 新しいターミナル(N) Ctrl+Shift+@ ／ 新しいターミナルウィンドウ(W) Ctrl+Alt+Shift+@ ／ ターミナルを閉じる(C)（前面のターミナルを終了。実行中なら確認：C-009） ／ ── ／ コピー(Y) Ctrl+Shift+C ／ 貼り付け(P) Ctrl+Shift+V |
 
+- **ターミナル専用のウィンドウ（SCR-019）のメニュー**は［ターミナル(T)］だけ（Alt+T、Alt・F10 で開く。Alt+F・E・W・V では開かない）：新しいターミナル(N) Ctrl+Shift+@ ／ 新しいターミナルウィンドウ(W) Ctrl+Alt+Shift+@ ／ ターミナルを閉じる(C) ／ ウィンドウを閉じる(X) Alt+F4 ／ ── ／ コピー(Y) Ctrl+Shift+C ／ 貼り付け(P) Ctrl+Shift+V。
 - 状況により実行できない項目はグレー表示（例：タブが無いときの保存、ワークスペース未選択時のワークスペースメニュー）。
 - メニューの描画：バーは自前描画、ドロップダウンはオーナードローのポップアップメニュー（`TrackPopupMenuEx`）でテーマの配色を適用する。
 
@@ -377,7 +389,7 @@ FR-061、ASM-061。メインウィンドウ内の自前描画部分に適用す�
 | `view.toggle_tree` ／ `view.toggle_terminal` ／ `view.focus_next` ／ `view.focus_prev` ／ `view.resize_panel` | — | パネル状態 | ui::shell | FNC-002 |
 | `tree.expand` ／ `tree.collapse` ／ `tree.select` | node | ツリー | core::workspace | FNC-010 |
 | `tree.new_file` ／ `tree.new_folder` ／ `tree.rename` ／ `tree.delete` | node、名前 | ファイル操作、E-202／E-203、SCR-012／013 | core::workspace | FNC-025〜027 |
-| `terminal.new` ／ `terminal.close` ／ `terminal.close_id` ／ `terminal.activate` ／ `terminal.next` ／ `terminal.prev` | `terminal.close_id`・`terminal.activate` はターミナルの ID | セッション、並び、E-301、SCR-014 | term、pty | FNC-029、FNC-032 |
+| `terminal.new` ／ `terminal.new_window` ／ `terminal.close` ／ `terminal.close_id` ／ `terminal.activate` ／ `terminal.next` ／ `terminal.prev` | `terminal.close_id`・`terminal.activate` はターミナルの ID | セッション、並び、E-301、SCR-014 | term、pty | FNC-029、FNC-032 |
 | `terminal.input` ／ `terminal.paste` ／ `terminal.copy` ／ `terminal.resize` ／ `terminal.scroll` | バイト列・選択範囲・桁数×行数 | シェルへの入力・表示 | term、pty | FNC-030、FNC-031 |
 | `conflict.keep` ／ `conflict.reload` | tab_id | 競合の解消 | core::external_change | FNC-028 |
 | `recovery.restore` ／ `recovery.discard` | エントリ | タブ、または削除 | core::recovery | FNC-007 |
@@ -443,3 +455,4 @@ FR-061、ASM-061。メインウィンドウ内の自前描画部分に適用す�
 | 1.1 | 2026-11-27 | フェーズ4の反映：「ディスク上に無し」のタブを C-001／C-004 の対象に追加（11 仮置き M-22） | PO（ゲート4） |
 | 1.2 | 2026-11-27 | Phase 0 の結果を反映：SCR-001 の描画方式（ADR-019）と起動の流れ（M-38） | PO（Phase 0 第 2 回の判断） |
 | 1.3 | 2026-12-07 | 単位 #19（specs/019-terminal-tabs）：§3.6 のキー（Ctrl+Shift+@＝新しいターミナル、Ctrl+J＝パネルの開閉の代替、ターミナルでの Ctrl+PageUp／PageDown＝前／次のターミナル）、§3.7 のメニュー［新しいターミナル(N)］、§5 のコマンド、C-002・C-009 の対象、S-26 の置き換え | — |
+| 1.4 | 2026-12-08 | 単位 #20（specs/020-terminal-window）：SCR-019（ターミナル専用のウィンドウ）を画面一覧・遷移図に追加。§3.1 に専用ウィンドウの領域、§3.2 に E-302（ダイアログの tag 21）、§3.6 に Ctrl+Alt+Shift+@ と専用ウィンドウのキー、§3.7 にメニュー［新しいターミナルウィンドウ(W)］と専用ウィンドウのメニュー、§5 に `terminal.new_window` | PO（2026-12-08、specs/020 の承認） |

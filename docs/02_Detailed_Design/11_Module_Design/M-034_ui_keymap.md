@@ -1,6 +1,6 @@
 # M-034 ui_keymap
 
-← FNC-034、SCR-001、SCR-002、SCR-003、SCR-004、FR-063、NFR-020、ASM-059、AC-076、AC-105 ／ 画面 → [00_Screen_Common](../07_Screen_Design/00_Screen_Common.md) §3.6（キー）、§3.7（メニュー）、§5（内部コマンド） ／ → M-002、M-029〜M-033
+← FNC-034、SCR-001、SCR-002、SCR-003、SCR-004、SCR-019、FR-063、NFR-020、ASM-059、AC-076、AC-105 ／ 画面 → [00_Screen_Common](../07_Screen_Design/00_Screen_Common.md) §3.6（キー）、§3.7（メニュー）、§5（内部コマンド） ／ → M-002、M-029〜M-033
 
 ## 1. 概要
 内部コマンドの列挙型 `Command`、キーの組み合わせ（`KeyChord`）からコマンドへの対応表（領域ごと）、メニュー定義を持つ。07 共通 §3.6・§3.7・§5 をコードの定数として一か所に集める。キーの変更機能は P1（ASM-059）のため、対応表は静的な定数とする。
@@ -56,6 +56,7 @@
 | Ctrl+`VK_OEM_3`（JIS の @） | `ViewToggleTerminal` | 全体（仮置き S-05） |
 | Ctrl+J（Ctrl+@ の代替） | `ViewToggleTerminal` | 全体（ターミナルでも。PO 判断 2026-11-28 の代替キーを、2026-12-06 の Ctrl+Shift+@ から 2026-12-07 に Ctrl+J へ変更：specs/019。表示は Ctrl+@ のまま） |
 | Ctrl+Shift+`VK_OEM_3`（Ctrl+Shift+@、US 配列では Ctrl+Shift+`） | `TerminalNew`（`terminal.new`。旧 `TerminalOpen`） | 全体（ターミナルでも。メニュー［新しいターミナル(N)］の横に表示する） |
+| Ctrl+Alt+Shift+`VK_OEM_3`（Ctrl+Alt+Shift+@、US 配列では Ctrl+Alt+Shift+`） | `TerminalNewWindow`（`terminal.new_window`。単位 #20） | 全体（ターミナルでも。メニュー［新しいターミナルウィンドウ(W)］の横に表示する。`terminal_keeps` に含め、シェルへ渡さない） |
 | Ctrl+B | `ViewToggleTree` | 全体 |
 | Ctrl+Shift+C ／ Ctrl+Shift+V | `TerminalCopy` ／ `TerminalPaste` | ターミナル |
 | （キーなし：タブの操作） | `TerminalActivate(id)`（`terminal.activate`：タブのクリック）、`TerminalCloseId(id)`（`terminal.close_id`：× ・中クリック） | — |
@@ -73,7 +74,7 @@
 - 実装の注記（単位 #5：specs/005-clipboard-ime、A-003）：エディタのコンテキストメニューは、フォーカスがエディタで変換中でないとき、Shift+F10 とアプリケーションキー（`VK_APPS`）で開く（項目と有効／無効は SCR-001 §4.4）。エディタの右クリックでも開く（カーソルは動かさない）。
 
 ### 4.3 ターミナルにフォーカスがあるとき IDE が処理するキー
-Ctrl+`VK_OEM_3`、Ctrl+J、Ctrl+Shift+`VK_OEM_3`、Ctrl+Shift+T、Ctrl+PageUp／PageDown（前／次のターミナル）、Ctrl+,、Ctrl+Tab／Ctrl+Shift+Tab、Ctrl+Shift+C／V、F6／Shift+F6、Alt・F10・Alt＋英字、Alt+F4、Ctrl+Shift+←→（07 共通 §3.6）。これ以外（Ctrl+K、Ctrl+G、Ctrl+L、Ctrl+/ など）はシェルへ渡す。
+Ctrl+`VK_OEM_3`、Ctrl+J、Ctrl+Shift+`VK_OEM_3`、Ctrl+Alt+Shift+`VK_OEM_3`、Ctrl+Shift+T、Ctrl+PageUp／PageDown（前／次のターミナル）、Ctrl+,、Ctrl+Tab／Ctrl+Shift+Tab、Ctrl+Shift+C／V、F6／Shift+F6、Alt・F10・Alt＋英字、Alt+F4、Ctrl+Shift+←→（07 共通 §3.6）。これ以外（Ctrl+K、Ctrl+G、Ctrl+L、Ctrl+/ など）はシェルへ渡す。
 
 ### 4.3.1 2 段のキー（Ctrl+K → 第 2 キー）
 - 第 2 キーの表 `CHORD2`：`Ctrl+O` → `FileOpenFolder`（現在はこの 1 行だけ）。Ctrl+K を押す側は `Shell.chord_pending: bool` で持つ。
@@ -82,11 +83,27 @@ Ctrl+`VK_OEM_3`、Ctrl+J、Ctrl+Shift+`VK_OEM_3`、Ctrl+Shift+T、Ctrl+PageUp／
 - Esc、フォーカスの移動、マウスの押下、IME の開始、ウィンドウの非アクティブ化で待ちを取り消す（表示を消す）。待つ時間の期限は無い。
 - ターミナルにフォーカスがあるときの Ctrl+K は `PassToShell`（待ちにしない）。
 
+### 4.3.2 ターミナル専用のウィンドウのキー（単位 #20：specs/020-terminal-window、R-05）
+- `keymap::term_window_lookup(chord, composing) -> KeyAction`：専用ウィンドウ（`Shell::term_only`：M-029）では `lookup` の代わりにこれだけを引く。変換中は `PassToView`、表 `TERM_WINDOW_BINDINGS` に一致すれば `Run`、**それ以外はすべて `PassToShell`**（後で IDE に束縛を足しても専用ウィンドウへ漏れない：specs/020 の FR-007）。Alt・F10・Alt+T・Alt+F4 は表より前に `Shell` が処理する。
+- `TERM_WINDOW_BINDINGS`（8 件）：
+
+| KeyChord | Command |
+| -- | -- |
+| Ctrl+Shift+`VK_OEM_3` | `TerminalNew` |
+| Ctrl+Alt+Shift+`VK_OEM_3` | `TerminalNewWindow` |
+| Ctrl+PageDown ／ Ctrl+Tab | `TerminalNext` |
+| Ctrl+PageUp ／ Ctrl+Shift+Tab | `TerminalPrev` |
+| Ctrl+Shift+C ／ Ctrl+Shift+V | `TerminalCopy` ／ `TerminalPaste` |
+
+- Ctrl+@・Ctrl+J・Ctrl+W・Ctrl+K・F6・Ctrl+Shift+←→・Ctrl+B・Ctrl+, などは表に無いので、シェルへの入力として渡る。
+- 押し続け：`KeyEvent::repeat` が立った `TerminalNewWindow` は、`Shell` が処理済みにするだけでコマンドを出さない（IDE と専用ウィンドウの両方。ほかのキーの押し続けは変えない）。
+- 試験：KW01（IDE の全領域で新しいキーが `TerminalNewWindow`。変換中は実行しない）、KW02（`BINDINGS` の全部のキーを専用ウィンドウで引くと、上の表にあるものだけがコマンドで、残りは `PassToShell`）、KW03（押し続け）、KW04（Ctrl+K・F6・Ctrl+Shift+←→ がシェルへ渡り、待機の表示も出ない）。
+
 ### 4.4 `menus`
 #### 返り値
 | 型 | 説明 |
 | -- | -- |
-| `&'static [MenuDef]` | 07 共通 §3.7 の 5 メニュー（ファイル(F)・編集(E)・ワークスペース(W)・表示(V)・ターミナル(T)。ターミナル(T) は［新しいターミナル(N)］［ターミナルを閉じる(C)］［コピー(Y)］［貼り付け(P)］）。各項目は表示名（アクセスキー付き）・ショートカットの表示文字列・`Command`・区切り線 |
+| `&'static [MenuDef]` | 07 共通 §3.7 の 5 メニュー（ファイル(F)・編集(E)・ワークスペース(W)・表示(V)・ターミナル(T)。ターミナル(T) は［新しいターミナル(N)］［新しいターミナルウィンドウ(W)］［ターミナルを閉じる(C)］［コピー(Y)］［貼り付け(P)］）。ターミナル専用のウィンドウ用に `TERM_WINDOW_MENUS`（［ターミナル(T)］の 1 つだけ：［新しいターミナル(N)］［新しいターミナルウィンドウ(W)］［ターミナルを閉じる(C)］［ウィンドウを閉じる(X) Alt+F4］［コピー(Y)］［貼り付け(P)］。単位 #20）。各項目は表示名（アクセスキー付き）・ショートカットの表示文字列・`Command`・区切り線 |
 
 - ショートカットの表示文字列は §4.2 の表から作る（「Ctrl+@」の表示は JIS 配列の刻印に合わせる）。
 
@@ -99,7 +116,7 @@ Ctrl+`VK_OEM_3`、Ctrl+J、Ctrl+Shift+`VK_OEM_3`、Ctrl+Shift+T、Ctrl+PageUp／
 | ターミナルが 1 つも無い | `TerminalClose`、`TerminalCopy`、`TerminalPaste`、`TerminalActivate`、`TerminalCloseId`、`TerminalNext`、`TerminalPrev` |
 | ターミナルが 1 つ以下 | `TerminalNext`、`TerminalPrev` |
 | 前面のターミナルが終了済み | `TerminalPaste` |
-| （常に有効） | `TerminalNew` |
+| （常に有効） | `TerminalNew`、`TerminalNewWindow` |
 
 - 実装の注記（単位 #1：A-018）：`is_enabled` は `&AppState` ではなく、ui の `CommandContext`（`has_tabs`・`active_read_only`・`workspace_open`・`tree_selection`・`terminal_running`）で判定する。結果は `Command::is_available()`（中身のあるコマンドだけ true）との論理積とする。
 - 単位 #9 では `CommandContext.tree_busy` が `true` の間、作成・名前変更・削除を無効にする。`tree_selection_is_file` は `TreeOpen` の可否判定に使う（R-10、R-11、A-001）。
@@ -120,7 +137,7 @@ pub enum Command {
     TreeExpand(NodeId), TreeCollapse(NodeId), TreeSelect(NodeId),
     TreeNewFile, TreeNewFolder, TreeRename, TreeDelete,
     TreeCommitName { target: EditTarget, name: String }, TreeCopyPath,
-    TerminalNew, TerminalClose, TerminalActivate(u32), TerminalCloseId(u32), TerminalNext, TerminalPrev,
+    TerminalNew, TerminalNewWindow, TerminalClose, TerminalActivate(u32), TerminalCloseId(u32), TerminalNext, TerminalPrev,
     TerminalInput(Vec<u8>), TerminalPaste, TerminalCopy,
     TerminalResize(u16, u16), TerminalScroll(i32),
     ConflictKeep(TabId), ConflictReload(TabId),
@@ -149,3 +166,4 @@ pub enum MenuItem { Item { label: &'static str, shortcut: Option<&'static str>, 
 | 1.2 | 2026-11-29 | 単位 #5（specs/005-clipboard-ime）の実装に合わせて注記（エディタのコンテキストメニューを Shift+F10・アプリケーションキー・右クリックで開く A-003） | — |
 | 1.3 | 2026-12-06 | specs/017-vscode-keybindings：VS Code に揃える（Ctrl+K Ctrl+O の 2 段のキー §4.3.1、Ctrl+Shift+@、Ctrl+Shift+T、行の編集・Ctrl+G・Ctrl+/・Ctrl+↑↓・Ctrl+PageUp／PageDown・Ctrl+,）。PO 判断 2026-12-06 | — |
 | 1.4 | 2026-12-07 | 単位 #19（specs/019-terminal-tabs）：`TerminalOpen` を `TerminalNew` に改名し Ctrl+Shift+@ に、Ctrl+J をパネルの開閉の代わりに、ターミナルでの Ctrl+PageUp／PageDown を `TerminalNext`／`TerminalPrev` に、`TerminalActivate`・`TerminalCloseId` を追加。`is_enabled` の条件を改める | PO（2026-12-07、キーの割り当て） |
+| 1.5 | 2026-12-08 | 単位 #20（specs/020-terminal-window）：`TerminalNewWindow`（Ctrl+Alt+Shift+@）、専用ウィンドウのキー表 `TERM_WINDOW_BINDINGS` と `term_window_lookup`（§4.3.2）、メニュー［新しいターミナルウィンドウ(W)］と `TERM_WINDOW_MENUS`（§4.4） | PO（2026-12-08、specs/020 の承認） |

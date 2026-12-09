@@ -1,7 +1,7 @@
 ---
 name: quality-preflight
 description: Build a compact checklist from relevant past failures before code, test, config, bug-fix, or refactoring work. Route Active Lessons mechanically and avoid loading incident reports unless risk requires detail.
-allowed-tools: Bash(node ${CLAUDE_SKILL_DIR}/scripts/quality-context.cjs *)
+allowed-tools: Bash(node .agents/skills/quality-preflight/scripts/quality-context.cjs *)
 ---
 
 # Quality Preflight
@@ -15,7 +15,7 @@ Turn past failures into checks before editing while keeping history out of the m
 3. Run one compact router call; do not read `ACTIVE_LESSONS.md` yourself:
 
    ```bash
-   node ${CLAUDE_SKILL_DIR}/scripts/quality-context.cjs preflight "<token-or->" \
+   node .agents/skills/quality-preflight/scripts/quality-context.cjs preflight "<token-or->" \
      --paths "src/a/**,test/a/**" --terms "node,concurrency,shutdown"
    ```
 

@@ -13,7 +13,7 @@ const mode = process.argv[2] || '';
 const root = process.env.CLAUDE_PROJECT_DIR && process.env.CLAUDE_PROJECT_DIR.trim()
   ? process.env.CLAUDE_PROJECT_DIR
   : process.cwd();
-const cache = path.join(root, '.claude', '.cache', 'quality-gate');
+const cache = path.join(root, '.claude', '.cache', 'agents', 'quality-gate');
 const ownerPath = path.join(cache, 'owner.json');
 const OWNER_TTL_MS = 2 * 60 * 60 * 1000;
 const STATE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -23,10 +23,17 @@ const PATHSPEC = ['--', '.', ':(exclude).claude/.cache/**', ':(exclude)knowledge
 function readStdin() {
   return new Promise((resolve) => {
     let data = '';
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      // Defer past libuv uv__run_closing_handles before spawnSync (Node v22.7.0 Windows fix).
+      setTimeout(() => resolve(data), 0);
+    };
     process.stdin.setEncoding('utf8');
     process.stdin.on('data', (chunk) => { data += chunk; });
-    process.stdin.on('end', () => resolve(data));
-    process.stdin.on('error', () => resolve(data));
+    process.stdin.on('end', finish);
+    process.stdin.on('error', finish);
   });
 }
 
@@ -110,8 +117,16 @@ function sessionFile(session, suffix) {
   return path.join(cache, `${key}.${suffix}`);
 }
 
+function mkdirp(dir) {
+  const target = path.resolve(dir);
+  if (fs.existsSync(target)) return;
+  const parent = path.dirname(target);
+  if (parent !== target && !fs.existsSync(parent)) mkdirp(parent);
+  try { fs.mkdirSync(target); } catch (e) { if (!e || e.code !== 'EEXIST') throw e; }
+}
+
 function writeState(session, suffix, fingerprint) {
-  fs.mkdirSync(cache, { recursive: true });
+  mkdirp(cache);
   fs.writeFileSync(sessionFile(session, suffix), `${fingerprint}\n`, 'utf8');
 }
 
@@ -187,7 +202,7 @@ function readOwner() {
 }
 
 function claimOwner(session) {
-  fs.mkdirSync(cache, { recursive: true });
+  mkdirp(cache);
   const owner = readOwner();
   if (owner && owner !== session) return owner;
   fs.writeFileSync(ownerPath, JSON.stringify({ session, updatedAt: Date.now() }), 'utf8');
@@ -201,8 +216,8 @@ function releaseOwner(session) {
 
 function stampCurrentSession(session) {
   try {
-    const dir = path.join(root, '.claude', '.cache', 'knowledge');
-    fs.mkdirSync(dir, { recursive: true });
+    const dir = path.join(root, '.claude', '.cache', 'agents', 'knowledge');
+    mkdirp(dir);
     fs.writeFileSync(path.join(dir, 'current-session'), session, 'utf8');
   } catch { /* quality state still works from the hook payload */ }
 }

@@ -1,0 +1,6 @@
+{
+  "name": "ulide-project-agents",
+  "displayName": "Project Subagents",
+  "version": "1.0.0",
+  "description": "Project-specific subagents migrated from .claude/agents/ for Spec Kit implementation workflows."
+}

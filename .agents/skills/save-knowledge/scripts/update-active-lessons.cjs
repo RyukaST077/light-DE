@@ -248,7 +248,13 @@ const block = [
   endMarker,
 ].join('\n');
 
-fs.mkdirSync(kdir, { recursive: true });
+(function mkdirp(dir) {
+  const t = path.resolve(dir);
+  if (fs.existsSync(t)) return;
+  const p = path.dirname(t);
+  if (p !== t && !fs.existsSync(p)) mkdirp(p);
+  try { fs.mkdirSync(t); } catch (e) { if (!e || e.code !== 'EEXIST') throw e; }
+})(kdir);
 let acquired;
 let tmpPath = '';
 try {

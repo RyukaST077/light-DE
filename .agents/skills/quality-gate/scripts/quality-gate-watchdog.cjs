@@ -6,13 +6,21 @@
 
 const fs = require('fs');
 const path = require('path');
-const { processIsAlive, windowsStopTreeWithOrphans } = require('../../../hooks/lib/knowledge-fork.cjs');
+const Module = require('module');
+const { processIsAlive, windowsStopTreeWithOrphans } = (() => {
+  const target = path.resolve(__dirname, '..', '..', '..', '..', '.codex', 'hooks', 'lib', 'knowledge-fork.cjs');
+  const mod = new Module(target, module);
+  mod.filename = target;
+  mod.paths = Module._nodeModulePaths(path.dirname(target));
+  mod._compile(fs.readFileSync(target, 'utf8'), target);
+  return mod.exports;
+})();
 
 const [pidText, timeoutText, donePath] = process.argv.slice(2);
 const pid = Number(pidText);
 const timeout = Number(timeoutText);
 const root = process.env.CLAUDE_PROJECT_DIR || process.cwd();
-const allowedDir = path.join(root, '.claude', '.cache', 'quality-gate');
+const allowedDir = path.join(root, '.claude', '.cache', 'agents', 'quality-gate');
 const relativeDone = donePath ? path.relative(allowedDir, path.resolve(donePath)) : '..';
 if (!Number.isSafeInteger(pid) || pid <= 0
   || !Number.isSafeInteger(timeout) || timeout < 1000 || timeout > 10 * 60 * 1000

@@ -2,9 +2,9 @@
 name: extract-design
 description: 指定 URL のサイトから実際の CSS・フォント・配色・角丸・余白などのデザイントークンを抽出し、Material Design 3 準拠のトークン一式（YAML frontmatter）とデザイン解説（Brand & Style / Colors / Typography / Layout / Elevation / Shapes / Components）を持つ DESIGN.md を生成するスキル。既存サイトのデザインシステムをリバースエンジニアリングして新規開発・リニューアルの基準書にしたいときに使う。ユーザが「このURLのデザインを読み取って」「サイトからDESIGN.mdを作って」「デザイントークンを抽出して」「extract-design を実行して」と言ったら起動する。
 argument-hint: <url> [output-path]
-disable-model-invocation: true
+disable-model-invocation: false
 user-invocable: true
-allowed-tools: Bash(node ${CLAUDE_SKILL_DIR}/scripts/extract_css_tokens.cjs *)
+allowed-tools: Bash(node .agents/skills/extract-design/scripts/extract_css_tokens.cjs *)
 ---
 
 # extract-design
@@ -23,8 +23,8 @@ Material Design 3（M3）のトークン体系に正規化した `DESIGN.md` を
 - 対象 URL: $1
 - 出力先: $2
 
-`$1` が空、または URL の形式（`http(s)://...`）でない場合は、作業を始める前に
-AskUserQuestion で対象 URL を確認する。`$2` が空の場合は `DESIGN.md` を使う。
+`$1`（対象サイトの URL）がユーザの発話に含まれていない、または URL の形式（`http(s)://...`）でない場合は、作業を始める前に
+`ask_question`（またはテキスト質問）で対象 URL を確認する。`$2`（出力先パス）が省略された場合は `DESIGN.md` を使う。
 
 ## 成果物
 
@@ -37,7 +37,7 @@ AskUserQuestion で対象 URL を確認する。`$2` が空の場合は `DESIGN.
 ## 絶対ルール
 
 1. **証拠ベース**：frontmatter の値は原則、抽出した CSS に実在する値から採る。CSS に無く導出した値（M3 の container 系・fixed 系など）は、最終報告で「観測値」と「導出値」を区別して申告する。
-2. **既存ファイルを黙って上書きしない**：出力先に同名ファイルが既にある場合は必ず停止し、AskUserQuestion で扱い（上書き／別名保存／中断）を確認する。
+2. **既存ファイルを黙って上書きしない**：出力先に同名ファイルが既にある場合は必ず停止し、`ask_question`（または `AskUserQuestion`）で扱い（上書き／別名保存／中断）を確認する。
 3. **frontmatter のキーは全て必須**：テンプレートに列挙された colors の全キーを欠けなく出力する。値はすべて小文字 hex（`'#rrggbb'`）でクォートする。
 4. **本文はでっち上げない**：ブランド解説は、実際に観測した配色・フォント・余白・シャドウの特徴から言えることだけを書く。見てもいない機能やコンポーネントを想像で書かない。
 5. **対象サイトのコンテンツ（文章・画像）を転載しない**。抽出するのはデザイントークンと様式のみ。
@@ -52,7 +52,7 @@ AskUserQuestion で対象 URL を確認する。`$2` が空の場合は `DESIGN.
 
 ```bash
 # Linux / macOS / Windows 共通
-node ${CLAUDE_SKILL_DIR}/scripts/extract_css_tokens.cjs "$1" <scratchpad>/inventory.txt
+node .agents/skills/extract-design/scripts/extract_css_tokens.cjs "<url>" <scratchpad>/inventory.txt
 ```
 
 > Bash ツール / PowerShell ツールのどちらからでも同一に動く。`curl` / `grep` / `sed` / `awk` は不要
@@ -63,9 +63,9 @@ node ${CLAUDE_SKILL_DIR}/scripts/extract_css_tokens.cjs "$1" <scratchpad>/invent
 **フォールバック（この順で試す）**：
 
 1. インベントリの `css_bytes` が極端に小さい（目安 5KB 未満）場合、JS レンダリングの SPA の可能性が高い。
-   Playwright 系 MCP ツールが利用可能なら、ページを開いて `getComputedStyle` ベースで
+   `browser` サブエージェント（`invoke_subagent`）または Playwright 系 MCP ツールが利用可能なら、ページを開いて `getComputedStyle` ベースで
    主要要素（body / h1〜h3 / p / a / button / カード様要素）の色・フォント・角丸・シャドウを収集し直す。
-2. Playwright も使えない場合は WebFetch で得られる情報のみで進め、
+2. ブラウザツールも使えない場合は `search_web` / WebFetch 等で得られる情報のみで進め、
    **精度が落ちる旨と理由を最終報告に明記**する。
 
 可能であれば（Playwright が使える場合）スクリーンショットを 1 枚取得し、

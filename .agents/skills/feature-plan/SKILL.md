@@ -3,7 +3,7 @@ name: "feature-plan"
 description: "Execute the implementation planning workflow using the plan template to generate design artifacts."
 argument-hint: "Optional guidance for the planning phase"
 compatibility: "Requires spec-kit project structure with .specify/ directory; a cross-platform Node script is bundled"
-allowed-tools: Bash(node ${CLAUDE_SKILL_DIR}/scripts/setup-plan.cjs *)
+allowed-tools: Bash(node .agents/skills/feature-plan/scripts/setup-plan.cjs *)
 metadata:
   author: "github-spec-kit"
   source: "templates/commands/plan.md"
@@ -90,11 +90,11 @@ After planning completes, if `specs/backlog.md` exists, mark this unit's **Plan*
 
    Prefer the project's own script when the project ships one, picking the variant that matches
    your shell; otherwise fall back to the script bundled with this skill, which runs on every
-   platform. (The bundled script requires the shared module at `.Codex/skills/_shared/speckit-common.cjs`
+   platform. (The bundled script requires the shared module at `.agents/skills/_shared/speckit-common.cjs`
    — when installing this skill into another project, copy `_shared/` along with it.)
    - Project (bash): `.specify/scripts/bash/setup-plan.sh --json`
    - Project (PowerShell): `.specify/scripts/powershell/setup-plan.ps1 -Json`
-   - **Bundled fallback (any OS)**: `node ${CLAUDE_SKILL_DIR}/scripts/setup-plan.cjs --json`
+   - **Bundled fallback (any OS)**: `node .agents/skills/feature-plan/scripts/setup-plan.cjs --json`
 
    (All variants resolve per-project state — `.specify/feature.json`, templates — via the project's `.specify/` directory.) For single quotes in args like "I'm Groot", use escape syntax: e.g 'I'\''m Groot' (or double-quote if possible: "I'm Groot").
 
@@ -198,7 +198,7 @@ Command ends after Phase 1 (Design & Contracts) and the post-design Constitution
 
 4. **Agent context update**:
    - Invoke `/feature-agent-context-update <IMPL_PLAN path>` (run it the same way this agent/session invokes skills, e.g. `/skill:feature-agent-context-update` or `$feature-agent-context-update`). That skill owns the resolution of the context file and markers and updates the managed block.
-   - Fallback (only if that skill is not available in this session): update the block between the `<!-- SPECKIT START -->` and `<!-- SPECKIT END -->` markers in the agent's context file at the project root (e.g. `AGENTS.md` for Codex, `AGENTS.md` for agents that use it) to point to the IMPL_PLAN path, appending the block if the markers do not exist yet.
+   - Fallback (only if that skill is not available in this session): update the block between the `<!-- SPECKIT START -->` and `<!-- SPECKIT END -->` markers in the agent's context file at the project root (e.g. `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`) to point to the IMPL_PLAN path, appending the block if the markers do not exist yet.
 
 **Output**: data-model.md, /contracts/*, quickstart.md, updated agent context file
 

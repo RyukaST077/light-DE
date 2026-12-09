@@ -10,8 +10,16 @@
 // ../../_shared/speckit-common.cjs (see that file for upstream provenance).
 
 const fs = require('fs');
+const Module = require('module');
 const path = require('path');
-const common = require(path.join(__dirname, '..', '..', '_shared', 'speckit-common.cjs'));
+const common = (() => {
+  const target = path.join(__dirname, '..', '..', '_shared', 'speckit-common.cjs');
+  const mod = new Module(target, module);
+  mod.filename = target;
+  mod.paths = Module._nodeModulePaths(path.dirname(target));
+  mod._compile(fs.readFileSync(target, 'utf8'), target);
+  return mod.exports;
+})();
 
 let jsonMode = false;
 
@@ -31,8 +39,14 @@ for (const arg of process.argv.slice(2)) {
 
 const p = common.getFeaturePathsOrExit();
 
-// Ensure the feature directory exists
-fs.mkdirSync(p.FEATURE_DIR, { recursive: true });
+// Ensure the feature directory exists (avoid Node v22.7.0 recursive mkdir crash on non-ASCII paths)
+(function mkdirp(dir) {
+  const target = path.resolve(dir);
+  if (fs.existsSync(target)) return;
+  const parent = path.dirname(target);
+  if (parent !== target && !fs.existsSync(parent)) mkdirp(parent);
+  try { fs.mkdirSync(target); } catch (e) { if (!e || e.code !== 'EEXIST') throw e; }
+})(p.FEATURE_DIR);
 
 // In --json mode the progress notes go to stderr so stdout stays pure JSON.
 const note = (msg) => (jsonMode ? process.stderr : process.stdout).write(msg + '\n');

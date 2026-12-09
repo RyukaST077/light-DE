@@ -1,6 +1,6 @@
 ---
 name: implement
-description: 実装計画書に基づいて実装を進めるための Skill。引数1 に実装計画書のパス、引数2 に「計画書のどの範囲を今回実装するか」の文章を受け取る。Codex のタスクリストツール（TaskCreate / TaskUpdate / TaskList）で作業を必ずタスク分解・進捗管理し、変更後は必ずシステムを起動して Playwright（スクリーンショット活用）で動作確認するまでを一連で行う。ユーザが「計画書の○○を実装して」「実装を進めて」「この範囲を実装」「/implement」などと言ったら起動する。
+description: 実装計画書に基づいて実装を進めるための Skill。計画書のパスと「計画書のどの範囲を今回実装するか」を受け取る。タスクリストツール（Antigravity の update_steps、または TaskCreate / TaskUpdate / TaskList）で作業を必ずタスク分解・進捗管理し、変更後は必ずシステムを起動してブラウザ / Playwright（スクリーンショット活用）で動作確認するまでを一連で行う。ユーザが「計画書の○○を実装して」「実装を進めて」「この範囲を実装」「/implement」などと言ったら起動する。
 disable-model-invocation: true
 user-invocable: true
 argument-hint: <plan-path> "<今回実装する範囲の説明>"
@@ -13,7 +13,7 @@ argument-hint: <plan-path> "<今回実装する範囲の説明>"
 
 本 Skill の絶対条件（スキップ不可）:
 
-1. **タスクリストツールを必ず使う** — TaskCreate / TaskUpdate / TaskList で作業を管理する
+1. **タスクリストツールを必ず使う** — Antigravity では `update_steps`（他環境では `TaskCreate` / `TaskUpdate` / `TaskList`）で作業を管理する
 2. **変更後は必ずシステムを起動する** — 起動しないまま「完了」と報告しない
 3. **動作確認は Playwright で行う** — スクリーンショットを撮り、画像を自分の目で確認する
 
@@ -42,10 +42,10 @@ argument-hint: <plan-path> "<今回実装する範囲の説明>"
 
 ```
 Phase 1: 引数確認・計画書読込  → $1 / $2 の検証、計画書全文と対象範囲の特定
-Phase 2: タスク分解            → TaskCreate でタスク登録（必須）、ユーザに一覧提示
-Phase 3: 実装                  → タスクごとに in_progress → 実装 → completed
+Phase 2: タスク分解            → update_steps（または TaskCreate）でタスク登録（必須）、ユーザに一覧提示
+Phase 3: 実装                  → タスクごとに in_progress → 実装 → done / completed
 Phase 4: システム起動          → バックグラウンドで起動、起動成功を確認
-Phase 5: Playwright 動作確認   → 画面操作 + スクリーンショット撮影 + 画像目視確認
+Phase 5: ブラウザ動作確認      → browser サブエージェント / Playwright で画面操作 + スクリーンショット目視確認
 Phase 6: 完了報告              → タスク最終状態・変更ファイル・確認結果を報告
 ```
 
@@ -78,18 +78,19 @@ Phase 4〜5 を通過するまで、いかなるタスクも「完了」と報�
 
 # Phase 2: タスク分解（タスクリストツール必須）
 
-1. タスクリストツールが未ロードなら `ToolSearch` で読み込む:
-   `select:TaskCreate,TaskUpdate,TaskList,TaskGet`
-2. 対象範囲を実装単位に分解し、**TaskCreate で全タスクを登録** する。
+1. 利用環境のタスクリストツールを準備する:
+   - **Antigravity**: `update_steps` ツールを使用する（上限 12 ステップに収まるよう実装単位にまとめる）
+   - **Claude / Codex**: 未ロードなら `ToolSearch`（`select:TaskCreate,TaskUpdate,TaskList,TaskGet`）で読み込み、`TaskCreate` を使用する
+2. 対象範囲を実装単位に分解し、**全タスクを登録** する。
    - 1 タスク = 1 つの検証可能な変更（例:「ログインAPIの実装」「ログイン画面の作成」）
    - 最後に必ず次の 2 タスクを含める（固定）:
      - 「システムを起動して起動確認」
-     - 「Playwright で動作確認（スクリーンショット撮影・目視確認）」
-   - 依存関係があれば TaskCreate の依存指定（addBlockedBy 等）で表現する
-3. `TaskList` の結果をユーザに提示し、過不足がないか一言確認する
+     - 「ブラウザ / Playwright で動作確認（スクリーンショット撮影・目視確認）」
+   - 依存関係順に並べる（`TaskCreate` 環境では `addBlockedBy` 等も活用）
+3. 登録したタスク一覧をユーザに提示し、過不足がないか一言確認する
    （明確な指示が既にある場合は提示のみで進行してよい）。
 
-> **TodoWrite や頭の中の管理で代替しない。** 必ず TaskCreate / TaskUpdate を使う。
+> **頭の中の管理だけで代替しない。** 必ず `update_steps`（または `TaskCreate` / `TaskUpdate`）を使う。
 
 ---
 
@@ -97,10 +98,10 @@ Phase 4〜5 を通過するまで、いかなるタスクも「完了」と報�
 
 タスクごとに次のサイクルを回す:
 
-1. `TaskUpdate` で対象タスクを `in_progress` にする（同時に in_progress は原則 1 つ）
+1. `update_steps`（または `TaskUpdate`）で対象タスクを `in_progress` にする（同時に in_progress は原則 1 つ）
 2. 関連コードを読み、**周辺コードの流儀（命名・構成・コメント密度）に合わせて** 実装する
 3. ビルド/コンパイル/リント/ユニットテストがあれば随時実行し、壊していないことを確認
-4. 完了したら `TaskUpdate` で `completed` にする
+4. 完了したら `update_steps` で `done`（または `TaskUpdate` で `completed`）にする
 5. 次のタスクへ
 
 注意:
@@ -113,7 +114,7 @@ Phase 4〜5 を通過するまで、いかなるタスクも「完了」と報�
 
 実装タスクがすべて completed になったら、起動確認タスクを `in_progress` にして:
 
-1. Phase 1 で調べた方法でシステムを **バックグラウンド起動**（`Bash` の `run_in_background: true`）
+1. Phase 1 で調べた方法でシステムを **バックグラウンド起動**（Antigravity では `run_command` の `IsDaemon: true`、外部ブラウザ/サブエージェントから到達する場合は `BypassSandbox: true`）
    - 既に起動中のプロセスがあれば、再起動して最新の変更を反映させる
 2. 起動ログを確認し、エラーなく起動したことを確認する
    - DB 等の依存サービスが必要なら先に起動する（compose 等）
@@ -128,11 +129,10 @@ Phase 4〜5 を通過するまで、いかなるタスクも「完了」と報�
 
 動作確認タスクを `in_progress` にして:
 
-1. **Playwright の実行手段を決める**:
-   - `ToolSearch` で `+playwright` を検索し、Playwright MCP ツールがあればそれを使う（推奨）
-   - 無ければ `npx playwright` が使えるか確認し、一時的な確認スクリプト
-     （Node スクリプト）を書いて実行する
-   - どちらも無ければユーザにセットアップ方法を確認する
+1. **動作確認の実行手段を決める**:
+   - **Antigravity**: Web UI の場合は `browser` サブエージェント（`invoke_subagent`, `TypeName: "browser"`）または Playwright を使用する。ネイティブデスクトップ UI（Rust GUI 等）の場合はテストハーネス・スクリーンショット取得スクリプト・E2E 検証コマンドを実行する
+   - **MCP / CLI**: Playwright MCP ツールがあればそれを使い、無ければ `npx playwright` で確認スクリプトを実行する
+   - いずれも使えない場合はユーザにセットアップ方法を確認する
 2. **確認シナリオを実行する**。計画書の受け入れ条件・今回実装した機能に沿って:
    - 対象画面へ遷移 → 実装した操作を実行 → 期待結果を検証
    - 正常系だけでなく、計画書に明記されたバリデーション・エラー系も確認
@@ -191,7 +191,7 @@ Phase 4〜5 を通過するまで、いかなるタスクも「完了」と報�
 → Playwright の `request` コンテキストで API を叩いて検証する。レスポンスを確認し、Swagger UI 等の画面があればそのスクリーンショットも撮る。
 
 ## 確認の途中で別のバグを発見
-→ 今回の範囲内なら修正してタスク追加（TaskCreate）。範囲外なら報告のみ（勝手に直さない）。
+→ 今回の範囲内なら修正してタスク追加（`update_steps` / `TaskCreate`）。範囲外なら報告のみ（勝手に直さない）。
 
 ---
 

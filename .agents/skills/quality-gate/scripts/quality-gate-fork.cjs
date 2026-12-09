@@ -8,18 +8,26 @@ const fs = require('fs');
 const crypto = require('crypto');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
+const Module = require('module');
 const {
   projectRoot,
   resolveClaudeBin,
   validSessionId,
-} = require('../../../hooks/lib/knowledge-fork.cjs');
+} = (() => {
+  const target = path.resolve(__dirname, '..', '..', '..', '..', '.codex', 'hooks', 'lib', 'knowledge-fork.cjs');
+  const mod = new Module(target, module);
+  mod.filename = target;
+  mod.paths = Module._nodeModulePaths(path.dirname(target));
+  mod._compile(fs.readFileSync(target, 'utf8'), target);
+  return mod.exports;
+})();
 
 const [token] = process.argv.slice(2);
 const root = projectRoot();
 let session = '';
 try {
   session = fs.readFileSync(
-    path.join(root, '.claude', '.cache', 'quality-gate', `token-${token}.session`),
+    path.join(root, '.claude', '.cache', 'agents', 'quality-gate', `token-${token}.session`),
     'utf8'
   ).trim();
 } catch { /* validated below */ }
@@ -55,11 +63,11 @@ if (process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(bin) && /%/.test(bin)
 const prompt = [
   '[non-interactive quality-gate fork] You are the fork. Never launch another gate fork.',
   'Review the current Git worktree for the inherited task. Do not modify source, tests, config, docs, or knowledge; do not commit or push. Only the required quality cache mark may be written.',
-  `First run: node .claude/skills/quality-preflight/scripts/quality-context.cjs gate ${token}`,
+  `First run: node .agents/skills/quality-preflight/scripts/quality-context.cjs gate ${token}`,
   'Use only its compact lessons. Read an incident report only when DETAIL_REQUIRED is yes.',
   'Inspect name/status first and only changed hunks relevant to those checks; never dump the full diff by default.',
-  `Run checks through: node .claude/skills/quality-gate/scripts/compact-check.cjs ${token} '["command","arg"]'`,
-  `Only if ready, run: node .claude/skills/quality-gate/scripts/quality-gate-state.cjs mark ${token}`,
+  `Run checks through: node .agents/skills/quality-gate/scripts/compact-check.cjs ${token} '["command","arg"]'`,
+  `Only if ready, run: node .agents/skills/quality-gate/scripts/quality-gate-state.cjs mark ${token}`,
   'Return at most 1200 characters. First line must be exactly one of:',
   'QUALITY_GATE READY',
   'QUALITY_GATE READY_WITH_UNCHECKED',
@@ -98,8 +106,14 @@ child.stderr.on('data', (chunk) => { stderr = append(stderr, chunk); });
 child.stdin.on('error', () => { /* child may exit before reading */ });
 child.stdin.end(prompt);
 
-const gateCache = path.join(root, '.claude', '.cache', 'quality-gate');
-fs.mkdirSync(gateCache, { recursive: true });
+const gateCache = path.join(root, '.claude', '.cache', 'agents', 'quality-gate');
+(function mkdirp(dir) {
+  const target = path.resolve(dir);
+  if (fs.existsSync(target)) return;
+  const parent = path.dirname(target);
+  if (parent !== target && !fs.existsSync(parent)) mkdirp(parent);
+  try { fs.mkdirSync(target); } catch (e) { if (!e || e.code !== 'EEXIST') throw e; }
+})(gateCache);
 const donePath = path.join(gateCache, `fork-${token}-${crypto.randomBytes(8).toString('hex')}.done`);
 const watchdogScript = path.join(__dirname, 'quality-gate-watchdog.cjs');
 let watchdog;

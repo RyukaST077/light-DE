@@ -1,7 +1,7 @@
 ---
 name: 02_plan
 description: 要件定義書（01_Requirements.md）と業務プロセス定義書（02_Business_Process.md）を入力に、アーキテクチャ設計書・基本設計書・機能一覧の3点を、フェーズ制・確認ゲート方式で作成するスキル。不明点はAIの推奨案で仮置き（ASSUMPTION）して作業を止めずに進め、各ゲートで推奨案を一括承認してもらう（個別の質問は推奨案を出せない事項に限る）。要件とのトレーサビリティ（BREQ/FR/NFR/CON）と ADR による技術選定根拠の記録を強制する。ユーザが「アーキテクチャ設計をして」「基本設計を作って」「機能一覧を作成して」「要件定義から設計フェーズに進めたい」「02_plan を実行して」と言ったら起動する。
-disable-model-invocation: true
+disable-model-invocation: false
 user-invocable: true
 ---
 
@@ -57,7 +57,7 @@ user-invocable: true
 
 ## 進め方（フェーズ制・ゲート方式）
 
-各フェーズ末尾の **確認ゲート** は、AskUserQuestion の1問で行う。選択肢は「推奨案をすべて承認して次へ」と「修正あり（その他欄に記載）」の2つ。仮置きや ADR を1件ずつ選ばせる確認はしない。修正があった項目だけ直して次のフェーズへ進む。各フェーズの確認観点とセルフチェック項目は `references/question-checklists.md` を参照。
+各フェーズ末尾の **確認ゲート** は、`ask_question`（または `AskUserQuestion`）の1問で行う。選択肢は「推奨案をすべて承認して次へ」と「修正あり（その他欄に記載）」の2つ。仮置きや ADR を1件ずつ選ばせる確認はしない。修正があった項目だけ直して次のフェーズへ進む。各フェーズの確認観点とセルフチェック項目は `references/question-checklists.md` を参照。
 
 ### フェーズ0：セットアップ
 
@@ -103,7 +103,7 @@ user-invocable: true
 トレーサビリティの機械チェックを実行し、結果を最終レポートに含める：
 
 ```bash
-python3 .Codex/skills/02_plan/scripts/check_traceability.py docs/01_Project_Design
+python3 .agents/skills/02_plan/scripts/check_traceability.py docs/01_Project_Design
 ```
 
 > Windows / PowerShell では `python3` が無い場合があります。`python` または `py` に読み替えてください。

@@ -3,7 +3,7 @@ name: "feature-tasks"
 description: "Generate an actionable, dependency-ordered tasks.md for the feature based on available design artifacts."
 argument-hint: "Optional task generation constraints"
 compatibility: "Requires spec-kit project structure with .specify/ directory; a cross-platform Node script is bundled"
-allowed-tools: Bash(node ${CLAUDE_SKILL_DIR}/scripts/setup-tasks.cjs *)
+allowed-tools: Bash(node .agents/skills/feature-tasks/scripts/setup-tasks.cjs *)
 metadata:
   author: "github-spec-kit"
   source: "templates/commands/tasks.md"
@@ -62,11 +62,11 @@ You **MUST** consider the user input before proceeding (if not empty).
 
    Prefer the project's own script when the project ships one, picking the variant that matches
    your shell; otherwise fall back to the script bundled with this skill, which runs on every
-   platform. (The bundled script requires the shared module at `.Codex/skills/_shared/speckit-common.cjs`
+   platform. (The bundled script requires the shared module at `.agents/skills/_shared/speckit-common.cjs`
    — when installing this skill into another project, copy `_shared/` along with it.)
    - Project (bash): `.specify/scripts/bash/setup-tasks.sh --json`
    - Project (PowerShell): `.specify/scripts/powershell/setup-tasks.ps1 -Json`
-   - **Bundled fallback (any OS)**: `node ${CLAUDE_SKILL_DIR}/scripts/setup-tasks.cjs --json`
+   - **Bundled fallback (any OS)**: `node .agents/skills/feature-tasks/scripts/setup-tasks.cjs --json`
 
    (All variants resolve per-project state — `.specify/feature.json`, templates — via the project's `.specify/` directory.) `FEATURE_DIR` and `TASKS_TEMPLATE` must be absolute paths when provided. `AVAILABLE_DOCS` is a list of document names/relative paths available under `FEATURE_DIR` (for example `research.md` or `contracts/`). For single quotes in args like "I'm Groot", use escape syntax: e.g 'I'\''m Groot' (or double-quote if possible: "I'm Groot").
 

@@ -1,6 +1,6 @@
 ---
 name: update-skill
-description: 既存 Skill（.claude/skills/<name>/）を安全に更新するための Skill。引数で対象 Skill のパスと更新要望（自然言語）を受け取り、現状読み取り → 影響範囲の分析 → 差分ドラフト提示 → 承認 → 書き出し、までを一連でガイドする。ユーザが「Skill を更新して」「この Skill に○○を追加」「<skill名>のdescriptionを直して」などと言ったら起動する。既存 Skill の編集専用（新規作成は skillify を使う）。
+description: 既存 Skill（.agents/skills/<name>/ 等）を安全に更新するための Skill。対象 Skill のパスと更新要望（自然言語）を受け取り、現状読み取り → 影響範囲の分析 → 差分ドラフト提示 → 承認 → 書き出し、までを一連でガイドする。ユーザが「Skill を更新して」「この Skill に○○を追加」「<skill名>のdescriptionを直して」などと言ったら起動する。既存 Skill の編集専用（新規作成は skillify を使う）。
 argument-hint: <skill-path> "<update-description>"
 ---
 
@@ -24,16 +24,16 @@ argument-hint: <skill-path> "<update-description>"
 
 # 引数
 
-本 Skill は Codex の位置引数として次の 2 つを受け取る:
+本 Skill はユーザの指示から次の 2 つを受け取る:
 
 | 位置 | 意味 | 例 |
 |------|------|-----|
-| `$1` | 対象 Skill のディレクトリ or SKILL.md への絶対/相対パス | `.Codex/skills/skillify` / `/home/.../SKILL.md` |
-| `$2` | どのように更新したいかの自然言語記述（空白を含む場合はクォートで囲む） | `"description にトリガー例を 2 つ追加"` |
+| `$1` | 対象 Skill のディレクトリ or SKILL.md への絶対/相対パス（スキル名のみなら `.agents/skills/<name>`） | `.agents/skills/skillify` |
+| `$2` | どのように更新したいかの自然言語記述 | `"description にトリガー例を 2 つ追加"` |
 
 呼び出し例:
 
-    /update-skill .Codex/skills/skillify "Phase 7 の手順を簡潔にまとめ直して"
+    .agents/skills/skillify の Phase 7 の手順を簡潔にまとめ直して
 
 `$1` または `$2` が空の場合は、Phase 1 冒頭でユーザに質問して補完する。
 
@@ -50,8 +50,7 @@ argument-hint: <skill-path> "<update-description>"
 - 「既存の Skill を直したい」
 
 **前提**:
-- 対象 Skill がすでに `.Codex/skills/<name>/SKILL.md` として存在する
-- サンドボックス環境なら `.Codex/settings.local.json` の `sandbox.filesystem.allowWrite` に `./.Codex/skills/**` が含まれる
+- 対象 Skill がすでに `.agents/skills/<name>/SKILL.md`（または指定パス）として存在する（`.claude/skills/<name>/` に同名 Skill がある場合は両方同期するか Phase 3 で確認する）
 
 ---
 
@@ -81,7 +80,7 @@ Phase 5 の承認前に **ディスクへ一切書き込まない**。
 
    ```
    以下を教えてください:
-     - $1: 対象 Skill のパス（例: .Codex/skills/skillify）
+     - $1: 対象 Skill のパス（例: .agents/skills/skillify）
      - $2: どのように更新したいか（例: description にトリガー例を追加）
    ```
 
@@ -197,7 +196,7 @@ frontmatter を変更する場合は必ず **変更後の frontmatter ブロッ�
 🔄 次のステップ:
   - 動作確認: 別会話でトリガーフレーズを試す
   - 必要なら SKILL.md を直接再編集
-  - コミット: `git add .Codex/skills/<name>/ && git commit -m "update skill: <name>"`
+  - コミット: `git add .agents/skills/<name>/ ; git commit -m "update skill: <name>"`
 ```
 
 ---
@@ -211,8 +210,7 @@ frontmatter を変更する場合は必ず **変更後の frontmatter ブロッ�
 → Phase 3 で必ず質問し範囲を確定させる。推測で進めない。
 
 ## サンドボックス書き込み拒否
-→ `.Codex/settings.local.json` の `sandbox.filesystem.allowWrite` を確認・追加依頼。
-→ 不可なら `$TMPDIR` に生成 → 手動移動を案内。
+→ ワークスペース内のパス（`.agents/skills/<name>/`）を指しているか確認し、制限がある場合はユーザに権限許可を依頼する。
 
 ## frontmatter が壊れそうな編集
 → frontmatter は **必ず全文置換** で更新する（部分 Edit は `---` の数や YAML 整合性を壊しやすい）。

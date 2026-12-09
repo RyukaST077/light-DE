@@ -1,11 +1,11 @@
 ---
 name: skillify
-description: 現在の Codex 会話で実施した作業を、再利用可能な Skill（.claude/skills/<name>/）として切り出すための Skill。会話コンテキストからの自動抽出 → ユーザへの対話ヒアリング → 名前・構造の提案 → ドラフト生成 → 承認 → ファイル書き出し、までを一連でガイドする。ユーザが「この会話での作業をSkill化して」「いまやった作業をSkillにして」「この手順を再利用可能にして」などと言ったら起動する。新規 Skill 作成専用（既存 Skill の編集では使わない）。
+description: 現在の会話で実施した作業を、再利用可能な Skill（.agents/skills/<name>/）として切り出すための Skill。会話コンテキストからの自動抽出 → ユーザへの対話ヒアリング → 名前・構造の提案 → ドラフト生成 → 承認 → ファイル書き出し、までを一連でガイドする。ユーザが「この会話での作業をSkill化して」「いまやった作業をSkillにして」「この手順を再利用可能にして」などと言ったら起動する。新規 Skill 作成専用（既存 Skill の編集では使わない）。
 ---
 
 # 目的
 
-**いま Codex と一緒に行った作業** を、次回以降の別会話からでも同じ手順で呼び出せる **再利用可能な Skill** に昇格させる。
+**いまエージェントと一緒に行った作業** を、次回以降の別会話からでも同じ手順で呼び出せる **再利用可能な Skill** に昇格させる。
 
 対象となる「作業」の典型例:
 - 複数ステップの調査・検証フロー（例: DB 接続確認 → マイグレーション走らせ → smoke test）
@@ -16,7 +16,7 @@ description: 現在の Codex 会話で実施した作業を、再利用可能な
 **このSkillが作らないもの**:
 - 一度しかやらないタスク（Skill化する価値なし）
 - 既存 Skill の編集・改修（直接ファイルを編集すべき）
-- プロジェクトをまたぐ汎用 Skill（ユーザレベル `~/.Codex/skills/` 配置は別途検討）
+- プロジェクトをまたぐ汎用 Skill（ユーザレベル `~/.gemini/config/skills/` 等への配置は別途検討）
 
 ---
 
@@ -31,15 +31,14 @@ description: 現在の Codex 会話で実施した作業を、再利用可能な
 
 **前提**:
 - 現在の会話で **何らかのまとまった作業** が実行済み（もしくは設計・議論済み）
-- プロジェクトに `.Codex/skills/` が存在する（なければ作成）
-- `.Codex/settings.local.json` の `sandbox.filesystem.allowWrite` に `./.Codex/skills/**` が含まれる（サンドボックス環境の場合）
+- プロジェクトに `.agents/skills/` が存在する（なければ作成。Claude Code でも併用する場合は `.claude/skills/` への同期も確認）
 
 ---
 
 # 全体フロー
 
 ```
-Phase 1: 事前確認        → .Codex/skills/ 準備、名前衝突回避の下準備
+Phase 1: 事前確認        → .agents/skills/ 準備、名前衝突回避の下準備
 Phase 2: 抽出            → 現在の会話から作業の骨子をドラフト
 Phase 3: ヒアリング      → 不足情報・抽象化ポイントを対話で補完
 Phase 4: 名前・構造の提案 → 命名候補3つ + ディレクトリ構造を提示
@@ -54,20 +53,16 @@ Phase 7: 書き出し        → ファイル作成、使い方案内
 
 # Phase 1: 事前確認
 
-Bash/Glob で次を確認:
+次を確認:
 
-1. `.Codex/skills/` が存在するか（なければ作成を提案）
-2. 既存 Skill 一覧（命名衝突チェック用）:
-   ```bash
-   ls -1 .Codex/skills/ 2>/dev/null
-   ```
-3. サンドボックス write 許可の確認（必要に応じて `.Codex/settings.local.json` の `sandbox.filesystem.allowWrite` を確認）
+1. `.agents/skills/` が存在するか（なければ作成を提案）
+2. 既存 Skill 一覧（命名衝突チェック用）: `.agents/skills/`（および `.claude/skills/`）配下のディレクトリ一覧を確認
 
 衝突しそうな名前があれば Phase 4 で避ける。
 
 ---
 
-# Phase 2: 抽出（Codex 自動処理）
+# Phase 2: 抽出（自動処理）
 
 現在の会話コンテキストを読み返し、以下を **内部で** ドラフトする（まだユーザには見せない）。
 
@@ -134,7 +129,7 @@ Phase 2 のドラフトで **不足・曖昧な点を必ず質問** する。
 
 # Phase 4: 名前・構造の提案
 
-Codex が **Skill名の候補を 3 つ提案** する。
+**Skill名の候補を 3 つ提案** する。
 
 命名ルール:
 - 動詞 or 動詞句（何をする Skill かが一目でわかる）
@@ -155,7 +150,7 @@ Skill名の候補:
 合わせて **ディレクトリ構造案** も提示:
 
 ```
-.Codex/skills/<chosen-name>/
+.agents/skills/<chosen-name>/
 ├── SKILL.md                  # 必須
 ├── scripts/                  # （任意）長いコマンドをまとめる場合
 │   └── check.sh
@@ -204,29 +199,27 @@ Phase 1〜4 で確定した内容から、**実際に書き出すファイルの
 
 # Phase 7: 書き出し & 完了案内
 
-1. ディレクトリと全ファイルを `Write` ツールで作成
-   - パス: `/home/kamayama/02_work/002_version_up_test/.Codex/skills/<name>/`
-   - **絶対パスを使う**（サンドボックス下で `mkdir` は使わず、`Write` による暗黙の親ディレクトリ作成に頼る）
-2. 作成されたファイル一覧を `ls -la` で提示
+1. ディレクトリと全ファイルを `write_file` / `Write` ツールで作成
+   - パス: `<workspace>/.agents/skills/<name>/`（ユーザが Claude Code との同期も希望した場合は `.claude/skills/<name>/` にも作成）
+   - **絶対パスを使う**（`write_file` による親ディレクトリ自動作成を利用する）
+2. 作成されたファイル一覧を提示
 3. 使い方を案内:
 
 ```
 ✅ Skill「<name>」を作成しました。
 
-📁 場所: .Codex/skills/<name>/
+📁 場所: .agents/skills/<name>/
 📄 ファイル:
   - SKILL.md
   - ...
 
 ▶ 使い方:
   - 次回以降の会話で「<起動フレーズ例1>」などと言えば呼び出されます
-  - 明示的に起動したい場合は /<name> （スラッシュコマンドとして使える場合）
-  - Skill のリロードは /reload もしくはセッション再起動が必要な場合あり
 
 🔄 次のステップ:
   - 別会話でトリガーワードを試して動作確認
-  - 必要なら .Codex/skills/<name>/SKILL.md を直接編集して調整
-  - Git にコミット: `git add .Codex/skills/<name>/ && git commit -m "add skill: <name>"`
+  - 必要なら .agents/skills/<name>/SKILL.md を直接編集して調整
+  - Git にコミット: `git add .agents/skills/<name>/ ; git commit -m "add skill: <name>"`
 ```
 
 ---
@@ -234,9 +227,9 @@ Phase 1〜4 で確定した内容から、**実際に書き出すファイルの
 # 失敗・エッジケース
 
 ## サンドボックスで書き込み不可
-`Write` ツールが拒否される場合:
-- `.Codex/settings.local.json` の `sandbox.filesystem.allowWrite` に `./.Codex/skills/**` を追加
-- 加えられない場合は managed settings 側で禁止されている。ユーザに依頼するか、一時ディレクトリ (`$TMPDIR`) に生成してから手動で移動してもらう
+ファイル作成が拒否される場合:
+- ワークスペース内の `.agents/skills/<name>/` に書き込んでいるか確認する
+- それでも制限されている場合はユーザに権限許可を依頼する
 
 ## 名前衝突
 既存 Skill と同名の場合:
@@ -261,4 +254,4 @@ Phase 1〜4 で確定した内容から、**実際に書き出すファイルの
 - **盲目的に Skill 化しない**: 会話の中には「失敗した試行錯誤」も含まれる。最終的にうまくいった手順だけを抽出する
 - **抽象化しすぎない**: 具体的なコマンド・パスを残したほうが再利用時に迷わない
 - **短く保つ**: SKILL.md は 200 行以内を目安。長大になりそうなら `reference/` に切り出す
-- **description が最重要**: 将来の Codex が「この作業は Skill 化されているか」を判断する唯一の手がかり。具体的なトリガーフレーズを必ず含める
+- **description が最重要**: 将来のエージェントが「この作業は Skill 化されているか」を判断する唯一の手がかり。具体的なトリガーフレーズを必ず含める

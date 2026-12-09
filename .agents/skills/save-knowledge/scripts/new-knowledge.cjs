@@ -50,7 +50,13 @@ const date = [
 
 const kdir = path.join(root, 'knowledge');
 
-fs.mkdirSync(kdir, { recursive: true });
+(function mkdirp(dir) {
+  const t = path.resolve(dir);
+  if (fs.existsSync(t)) return;
+  const p = path.dirname(t);
+  if (p !== t && !fs.existsSync(p)) mkdirp(p);
+  try { fs.mkdirSync(t); } catch (e) { if (!e || e.code !== 'EEXIST') throw e; }
+})(kdir);
 
 const base = `${date}-${safeSlug}`;
 let target = path.join(kdir, `${base}.md`);

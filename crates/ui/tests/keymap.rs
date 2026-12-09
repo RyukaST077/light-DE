@@ -791,7 +791,7 @@ fn k108_next_and_prev_do_nothing_with_a_single_terminal() {
 fn kw01_ctrl_alt_shift_oem3_opens_a_terminal_window_everywhere() {
     use ulide_ui::keymap::{BINDINGS, shortcut_text};
     matrix(0xC0, "CAS", |_| run(TerminalNewWindow));
-    assert_eq!(BINDINGS.len(), 43);
+    assert_eq!(BINDINGS.len(), 45);
     assert_eq!(TerminalNewWindow.name(), "terminal.new_window");
     assert_eq!(
         shortcut_text(TerminalNewWindow).as_deref(),
@@ -834,17 +834,45 @@ fn kw02_term_window_runs_only_the_listed_keys() {
         assert_eq!(term_window_lookup(chord(v, m), false), run(cmd));
         assert_eq!(term_window_lookup(chord(v, m), true), KeyAction::PassToView);
     }
-    // 表にない近いキー・IDE 専用のキー
+    // 表にない近いキー・IDE 専用のキー（021 の Alt+F5 / Shift+Alt+F5 / Alt+G も含む）
     for (v, m) in [
         (0x4B, "C"),
         (0x75, ""),
         (0x25, "CS"),
         (0x4A, "C"),
         (0xC0, "C"),
+        (0x74, "A"),
+        (0x74, "SA"),
+        (0x47, "A"),
     ] {
         assert_eq!(
             term_window_lookup(chord(v, m), false),
             KeyAction::PassToShell
         );
     }
+}
+
+#[test]
+fn git_alt_f5_and_shift_alt_f5_are_editor_or_tree_only() {
+    use ulide_ui::keymap::{shortcut_text, vk};
+    matrix(vk::F5, "A", |a| {
+        if a == Terminal {
+            KeyAction::PassToShell
+        } else {
+            run(GitNextChange)
+        }
+    });
+    matrix(vk::F5, "SA", |a| {
+        if a == Terminal {
+            KeyAction::PassToShell
+        } else {
+            run(GitPrevChange)
+        }
+    });
+    assert_eq!(shortcut_text(GitNextChange).as_deref(), Some("Alt+F5"));
+    assert_eq!(
+        shortcut_text(GitPrevChange).as_deref(),
+        Some("Shift+Alt+F5")
+    );
+    assert_eq!(shortcut_text(GitRefresh), None);
 }

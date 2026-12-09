@@ -220,8 +220,10 @@ impl From<Notify> for FlowIn {
             | Notify::TabsStat { .. }
             | Notify::Classified { .. }
             | Notify::Recovery(_)
-            | Notify::FsChanged(_) => {
-                unreachable!("検索・ワークスペース・ツリー操作の通知は on_notify で処理済み")
+            | Notify::FsChanged(_)
+            | Notify::GitStatus { .. }
+            | Notify::GitDiff { .. } => {
+                unreachable!("検索・ワークスペース・ツリー・Git 操作の通知は on_notify で処理済み")
             }
         }
     }

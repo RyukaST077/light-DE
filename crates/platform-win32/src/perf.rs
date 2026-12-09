@@ -293,6 +293,9 @@ pub(crate) fn probe_json_full(
     if let Some(s) = unit8.settings {
         j.push_str(&settings_json_field(s));
     }
+    if let Some(g) = unit8.git {
+        j.push_str(&git_json_field(g));
+    }
     let watch_mark = unit8
         .watch
         .map_or_else(String::new, |_| format!(",\"fsapply\":{}", unit8.marks[4]));
@@ -405,8 +408,35 @@ pub(crate) struct Unit8Probe<'a> {
     pub terminal: Option<&'a TerminalProbe>,
     /// 単位 #14：設定の要約（`Some` のときだけ出す。文字列はハッシュのみ）
     pub settings: Option<&'a ulide_platform::ui::SettingsProbe>,
+    /// 単位 #21：Git 状態表示の要約（`Some` のときだけ出す）
+    pub git: Option<&'a ulide_platform::ui::GitProbe>,
     /// `[TreeListed, IndexDone, Candidates, TreeOp]` の順
     pub marks: [i64; MARK_KINDS],
+}
+
+/// 単位 #21：Git 状態表示の要約（契約 perf-cli.md §1。パス・内容は含めない：原則 V）。
+fn git_json_field(g: &ulide_platform::ui::GitProbe) -> String {
+    format!(
+        ",\"git\":{{\"enabled\":{},\"active\":{},\"branch\":{},\"detached\":{},\"initial\":{},\"operation\":{},\"dirty_count\":{},\"ahead\":{},\"behind\":{},\"status_text\":{},\"tree_marked\":{},\"hunks\":{},\"hunk_added\":{},\"hunk_modified\":{},\"hunk_deleted\":{},\"refreshes\":{},\"diff_runs\":{},\"runner_calls\":{}}}",
+        g.enabled,
+        g.active,
+        json_str(&g.branch),
+        g.detached,
+        g.initial,
+        json_str(g.operation),
+        g.dirty_count,
+        g.ahead,
+        g.behind,
+        json_str(&g.status_text),
+        g.tree_marked,
+        g.hunks,
+        g.hunk_added,
+        g.hunk_modified,
+        g.hunk_deleted,
+        g.refreshes,
+        g.diff_runs,
+        g.runner_calls,
+    )
 }
 
 /// 単位 #14：設定の要約（契約 platform-settings.md §5。値の文字列は出さずハッシュだけ）。
@@ -1986,6 +2016,53 @@ mod tests {
         let j = probe_json_full(&probe(), None, None, None, 0, &u);
         assert!(j.contains("\"recovery\":{\"enabled\":true,\"dir\":true,\"entries\":2,\"armed\":true,\"timer_fires\":7,\"writes\":3,\"removes\":1,\"failures\":0,\"pending\":1,\"in_flight\":0,\"ui_us_last\":12,\"worker_ms_last\":1.5,\"key_to_done_ms_last\":null,\"candidates\":4,\"scan_done\":true}"), "{j}");
         assert!(j.contains("\"errlog\":{\"thread\":true,\"records\":9,\"written\":8,\"dropped\":1,\"suppressed\":2,\"record_us_max\":30,\"record_us_p95\":20,\"write_ms_max\":0.25,\"write_ms_last\":0.5}"), "{j}");
+    }
+
+    #[test]
+    fn git_field_is_omitted_when_none_and_emits_all_18_escaped_fields_when_some() {
+        let none = probe_json_full(&probe(), None, None, None, 0, &Unit8Probe::default());
+        assert!(!none.contains("\"git\""), "{none}");
+
+        let g = ulide_platform::ui::GitProbe {
+            enabled: true,
+            active: true,
+            branch: "feat/\"日本語\"\\ブランチ".into(),
+            detached: false,
+            initial: true,
+            operation: "merge",
+            dirty_count: 3,
+            ahead: 1,
+            behind: 2,
+            status_text: "feat/\"日本語\" *3 ↑1 ↓2\t".into(),
+            tree_marked: 4,
+            hunks: 5,
+            hunk_added: 2,
+            hunk_modified: 2,
+            hunk_deleted: 1,
+            refreshes: 10,
+            diff_runs: 11,
+            runner_calls: 12,
+        };
+        let u = Unit8Probe {
+            git: Some(&g),
+            ..Unit8Probe::default()
+        };
+        let j = probe_json_full(&probe(), None, None, None, 0, &u);
+        let expected = concat!(
+            ",\"git\":{\"enabled\":true,\"active\":true,",
+            "\"branch\":\"feat/\\\"日本語\\\"\\\\ブランチ\",",
+            "\"detached\":false,\"initial\":true,\"operation\":\"merge\",",
+            "\"dirty_count\":3,\"ahead\":1,\"behind\":2,",
+            "\"status_text\":\"feat/\\\"日本語\\\" *3 ↑1 ↓2\\t\",",
+            "\"tree_marked\":4,\"hunks\":5,\"hunk_added\":2,\"hunk_modified\":2,\"hunk_deleted\":1,",
+            "\"refreshes\":10,\"diff_runs\":11,\"runner_calls\":12}"
+        );
+        assert_eq!(git_json_field(&g), expected);
+        assert!(j.contains(expected), "{j}");
+        assert!(j.ends_with(&format!(
+            "{expected},\"marks\":{{\"tree\":0,\"index\":0,\"cands\":0,\"treeop\":0}}}}"
+        )));
+        assert!(!j.contains(['\n', '\t']));
     }
 
     #[test]

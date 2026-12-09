@@ -35,7 +35,7 @@ use crate::controller::AppHandler;
 use crate::file_flow::{FlowIn, OpenFrom};
 use crate::find_flow;
 use crate::tree_ops;
-use crate::workers::{Job, Lane, Workers};
+use crate::workers::{Job, Lane};
 
 /// フォルダ選択ダイアログの tag（既存の 1〜8 と重ならない：R-12、A-018）。
 pub const WS_PICK_TAG: u32 = 9;
@@ -84,10 +84,7 @@ impl WorkspaceState {
 }
 
 fn submit_scan(h: &mut AppHandler, win: &dyn Window, job: Job) {
-    let st = &mut h.state;
-    st.workers
-        .get_or_insert_with(|| Workers::new(st.fs.clone(), st.recycle.clone(), win.waker()))
-        .submit(Lane::Scan, job);
+    h.state.ensure_workers(win).submit(Lane::Scan, job);
 }
 
 fn cancel(h: &mut AppHandler, req: u64) {
@@ -281,6 +278,7 @@ fn replace_workspace(h: &mut AppHandler, win: &dyn Window, req: u64, rev: u64, p
     }
     tree_ops::on_workspace_replaced(h, win);
     h.sync_watches(win);
+    h.on_workspace_changed(win);
     find_flow::after_focus_change(h, win);
     win.invalidate(None);
 }
@@ -819,6 +817,7 @@ pub(crate) fn watched_root_gone(h: &mut AppHandler, win: &dyn Window) {
     if let Some(ws) = h.state.ws.workspace.as_mut() {
         ws.root_missing = true;
     }
+    h.on_workspace_changed(win);
     h.state.tree_view.set_root_missing();
     close_quick_open(h, win, true);
     invalidate_watched_index(h, win);

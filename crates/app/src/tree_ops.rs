@@ -907,6 +907,7 @@ pub(crate) fn on_op_done(
             };
             let open = (ek == EntryKind::File).then_some(node);
             reload_and_select(h, win, op.rev, &parent, select, open);
+            h.arm_git_debounce(win, false);
         }
         (Ok(()), RunKind::Create(EntryKind::File)) => open_created(h, win, node),
         (Ok(()), RunKind::Rename { is_dir }) => {
@@ -921,6 +922,7 @@ pub(crate) fn on_op_done(
             rename_tabs(h, win, &node, &to);
             if live {
                 reload_and_select(h, win, op.rev, &parent, Some(to), None);
+                h.arm_git_debounce(win, false);
             }
         }
         (Err(error), RunKind::Create(_)) if live => {
@@ -1138,6 +1140,7 @@ fn finish_removal(
     let select = match result {
         Ok(()) => {
             remove_from_index(h, win, node, is_dir);
+            h.arm_git_debounce(win, false);
             select_after
         }
         Err(error) => {
@@ -1365,7 +1368,12 @@ fn rename_tabs(h: &mut AppHandler, win: &dyn Window, from: &Path, to: &Path) {
     }
     let active = st.tabs.active_id();
     let mut repaint = false;
+    let mut repaint_editor = false;
     for id in changed {
+        if !st.git.hunks_for(id).is_empty() && active == Some(id) {
+            repaint_editor = true;
+        }
+        st.git.invalidate_tab(id);
         if let Some(t) = st.tabs.get_mut(id) {
             let hl = Highlighter::for_path(t.path.as_deref(), t.editor.buffer.revision());
             if hl.is_rust() != t.highlighter.is_rust() {
@@ -1376,6 +1384,9 @@ fn rename_tabs(h: &mut AppHandler, win: &dyn Window, from: &Path, to: &Path) {
     }
     if repaint {
         st.view.set_highlighter_changed(win);
+    }
+    if repaint_editor {
+        win.invalidate(Some(st.shell.current_layout().editor));
     }
     h.sync_watches(win);
     h.tabs_changed(win);

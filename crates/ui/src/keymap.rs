@@ -42,6 +42,7 @@ pub mod vk {
     pub const DELETE: u16 = 0x2E;
     pub const F2: u16 = 0x71;
     pub const F4: u16 = 0x73;
+    pub const F5: u16 = 0x74;
     pub const F6: u16 = 0x75;
     pub const F10: u16 = 0x79;
     pub const LSHIFT: u16 = 0xA0;
@@ -98,19 +99,26 @@ impl KeyChord {
         Self::new(e.vk, e.ctrl, e.shift, e.alt)
     }
 
-    /// ショートカットの表示文字列（「Ctrl+Alt+Shift+N」「Ctrl+@」の順・表記）。
+    /// ショートカットの表示文字列（「Ctrl+Alt+Shift+N」「Shift+Alt+F5」「Ctrl+@」の順・表記）。
     /// 名前を持たないキーは `None`。
     pub fn display(&self) -> Option<String> {
         let key = key_name(self.vk)?;
         let mut s = String::new();
         if self.ctrl {
             s.push_str("Ctrl+");
-        }
-        if self.alt {
-            s.push_str("Alt+");
-        }
-        if self.shift {
-            s.push_str("Shift+");
+            if self.alt {
+                s.push_str("Alt+");
+            }
+            if self.shift {
+                s.push_str("Shift+");
+            }
+        } else {
+            if self.shift {
+                s.push_str("Shift+");
+            }
+            if self.alt {
+                s.push_str("Alt+");
+            }
         }
         s.push_str(&key);
         Some(s)
@@ -195,7 +203,7 @@ const fn b(v: u16, ctrl: bool, shift: bool, alt: bool, cmd: Command, scope: Scop
 }
 
 /// キー対応表（M-034 §4.2、contracts/keymap.md §1）。同じコマンドに複数あるときは先頭を表示に使う。
-pub static BINDINGS: [KeyBinding; 43] = [
+pub static BINDINGS: [KeyBinding; 45] = [
     // 全体
     b(0x4E, true, false, false, Command::FileNew, Scope::Global),
     b(0x4F, true, false, false, Command::FileOpen, Scope::Global),
@@ -433,6 +441,23 @@ pub static BINDINGS: [KeyBinding; 43] = [
     ),
     b(0x4E, true, false, true, Command::TreeNewFile, Scope::Tree),
     b(0x4E, true, true, true, Command::TreeNewFolder, Scope::Tree),
+    // Git（021）：エディタとツリーで変更箇所移動。ターミナル・専用ウィンドウではシェルへ渡す
+    b(
+        vk::F5,
+        false,
+        false,
+        true,
+        Command::GitNextChange,
+        Scope::EditorOrTree,
+    ),
+    b(
+        vk::F5,
+        false,
+        true,
+        true,
+        Command::GitPrevChange,
+        Scope::EditorOrTree,
+    ),
 ];
 
 /// ターミナルにフォーカスがあっても IDE が処理する「全体」の束縛（M-034 §4.3）。
@@ -743,6 +768,23 @@ static TERMINAL_ITEMS: [MenuItem; 6] = [
     ),
 ];
 
+static GIT_ITEMS: [MenuItem; 4] = [
+    it("状態の更新(R)", 'R', None, Command::GitRefresh),
+    SEP,
+    it(
+        "次の変更箇所へ移動(N)",
+        'N',
+        Some("Alt+F5"),
+        Command::GitNextChange,
+    ),
+    it(
+        "前の変更箇所へ移動(P)",
+        'P',
+        Some("Shift+Alt+F5"),
+        Command::GitPrevChange,
+    ),
+];
+
 /// ターミナル専用のウィンドウの［ターミナル］（020 §2）。
 static TERM_WINDOW_ITEMS: [MenuItem; 7] = [
     it(
@@ -787,13 +829,14 @@ const fn menu(i: usize, items: &'static [MenuItem]) -> MenuDef {
     }
 }
 
-/// 5 つのメニュー（メニューバーの見出しと同じ並び）。
-pub static MENUS: [MenuDef; 5] = [
+/// 6 つのメニュー（メニューバーの見出しと同じ並び）。
+pub static MENUS: [MenuDef; 6] = [
     menu(0, &FILE_ITEMS),
     menu(1, &EDIT_ITEMS),
     menu(2, &WORKSPACE_ITEMS),
     menu(3, &VIEW_ITEMS),
     menu(4, &TERMINAL_ITEMS),
+    menu(5, &GIT_ITEMS),
 ];
 
 /// ターミナル専用のウィンドウのメニュー（［ターミナル(T)］だけ）。
@@ -829,5 +872,61 @@ mod tests {
             }
         }
         assert_eq!(seen, 2);
+    }
+
+    #[test]
+    fn git_shortcuts_map_in_editor_and_tree_and_pass_to_shell_in_terminal() {
+        let next = KeyChord::new(vk::F5, false, false, true);
+        let prev = KeyChord::new(vk::F5, false, true, true);
+        assert_eq!(next.display().as_deref(), Some("Alt+F5"));
+        assert_eq!(prev.display().as_deref(), Some("Shift+Alt+F5"));
+        assert_eq!(
+            shortcut_text(Command::GitNextChange).as_deref(),
+            Some("Alt+F5")
+        );
+        assert_eq!(
+            shortcut_text(Command::GitPrevChange).as_deref(),
+            Some("Shift+Alt+F5")
+        );
+        assert_eq!(shortcut_text(Command::GitRefresh), None);
+
+        for area in [Area::Editor, Area::Tree] {
+            assert_eq!(
+                lookup(area, next, false),
+                KeyAction::Run(Command::GitNextChange)
+            );
+            assert_eq!(
+                lookup(area, prev, false),
+                KeyAction::Run(Command::GitPrevChange)
+            );
+            assert_eq!(lookup(area, next, true), KeyAction::PassToView);
+            assert_eq!(lookup(area, prev, true), KeyAction::PassToView);
+        }
+        // ターミナル領域と専用ウィンドウではシェルへ渡す（FR-016）
+        assert_eq!(lookup(Area::Terminal, next, false), KeyAction::PassToShell);
+        assert_eq!(lookup(Area::Terminal, prev, false), KeyAction::PassToShell);
+        assert_eq!(term_window_lookup(next, false), KeyAction::PassToShell);
+        assert_eq!(term_window_lookup(prev, false), KeyAction::PassToShell);
+        // Alt+F5 はメニューのアクセスキーと衝突しない
+        assert_eq!(menu_for_access_vk(&MENUS, vk::F5), None);
+    }
+
+    #[test]
+    fn git_menu_is_sixth_in_main_and_absent_in_term_window() {
+        assert_eq!(MENUS.len(), 6);
+        assert_eq!(MENUS[5].title, "Git");
+        assert_eq!(MENUS[5].access, 'G');
+        assert_eq!(menu_for_access_vk(&MENUS, 0x47), Some(5));
+        assert_eq!(MENUS[5].command_for_id(1), Some(Command::GitRefresh));
+        assert_eq!(MENUS[5].command_for_id(2), Some(Command::GitNextChange));
+        assert_eq!(MENUS[5].command_for_id(3), Some(Command::GitPrevChange));
+        assert_eq!(MENUS[5].command_for_id(4), None);
+        // 専用ウィンドウでは Alt+G を奪わない
+        assert_eq!(TERM_WINDOW_MENUS.len(), 1);
+        assert_eq!(menu_for_access_vk(&TERM_WINDOW_MENUS, 0x47), None);
+        assert_eq!(
+            term_window_lookup(KeyChord::new(0x47, false, false, true), false),
+            KeyAction::PassToShell
+        );
     }
 }

@@ -27,13 +27,15 @@ use ulide_core::tabs::{TabId, TabView, Tabs};
 use ulide_core::{CoreError, EditCmd, EditOutcome, EditRejected, EditorState, Eol};
 use ulide_platform::clock::{Clock, UtcClock};
 use ulide_platform::fs::{FsOps, Paths, Recycle};
+use ulide_platform::git::{GitRunner, NoGitRunner};
 use ulide_platform::launch::WindowLauncher;
 use ulide_platform::pty::Pty;
 use ulide_platform::ui::{
-    CursorShape, DialogRequest, DialogResult, Display, DocProbe, EditorProbe, FindProbe, ImeEvent,
-    ImeProbe, KeyEvent, MenuOutcome, MouseButton, MouseEvent, MouseKind, PerfMark, PointDip,
-    PopupProbe, QuickOpenProbe, RectDip, Renderer, SettingsForm, SettingsProbe, SettingsReply,
-    SizeDip, SyntaxProbe, TabProbeItem, TabsProbe, TimerId, TreeProbe, Window, WindowHandler,
+    CursorShape, DialogRequest, DialogResult, Display, DocProbe, EditorProbe, FindProbe, GitProbe,
+    ImeEvent, ImeProbe, KeyEvent, MenuOutcome, MouseButton, MouseEvent, MouseKind, PerfMark,
+    PointDip, PopupProbe, QuickOpenProbe, RectDip, Renderer, SettingsForm, SettingsProbe,
+    SettingsReply, SizeDip, SyntaxProbe, TabProbeItem, TabsProbe, TimerId, TreeProbe, Window,
+    WindowHandler,
 };
 use ulide_platform::{ErrorKind, PlatformError};
 use ulide_ui::editor_view::{ImeAction, TIMER_SYNTAX, notify_highlighter};
@@ -42,7 +44,7 @@ use ulide_ui::overlays::FIND_TIMER;
 use ulide_ui::overlays::find_bar::{FindBar, FindMode};
 use ulide_ui::{
     Area, Command, CommandContext, EditorView, GotoLine, InputResult, MenuBarState, NOTICE_MS,
-    NOTICE_TIMER, Notice, QuickOpen, Shell, StatusDoc, TabItem, Theme, TreeView,
+    NOTICE_TIMER, Notice, QuickOpen, Shell, StatusDoc, StatusGit, TabItem, Theme, TreeView,
 };
 
 use crate::exit_flow;
@@ -50,12 +52,15 @@ use crate::file_flow::{
     AfterSave, CLOSE_CONFIRM_TAG, DialogTag, Effect, FileFlow, FlowIn, OpenFrom, SaveOutcomeKind,
 };
 use crate::find_flow::{self, FindJob, FindMemory};
+use crate::git_flow::{
+    GIT_DEBOUNCE_MS, GitFlow, GitStatusUpdate, RefreshAction, TIMER_GIT_REFRESH,
+};
 use crate::goto_flow;
 use crate::recovery_flow::{Out, RECOVERY_TAG, RecoveryFlow, TIMER_SNAPSHOT};
 use crate::settings_flow;
 use crate::terminal_flow::{self, NowFn, Terminals};
 use crate::tree_ops::{self, TreeOpState, TreeOpsAux};
-use crate::workers::{EntryKind, Job, Notify, RecoveryNote, Workers};
+use crate::workers::{EntryKind, GitStatusOutcome, Job, Notify, RecoveryNote, Workers};
 use crate::workspace_flow::{self, WorkspaceState};
 
 /// エディタの表示領域は `Shell` のエディタ領域をこの量だけ内側へ縮める
@@ -122,6 +127,10 @@ pub struct AppState {
     pub(crate) external: crate::external_flow::ExternalFlow,
     perf_hashes: std::cell::RefCell<std::collections::HashMap<TabId, (u64, u64)>>,
     pub(crate) watch: crate::watch_flow::WatchFlow,
+    /// Git の状態表示（単位 #21）。起動時は空で外部実行 0。
+    pub(crate) git: GitFlow,
+    /// Git 実行器（既定は `NoGitRunner`、製品は `Win32GitRunner`、テストは `FakeGitRunner`）。
+    pub(crate) git_runner: Arc<dyn GitRunner>,
     pub shell: Shell,
     /// 開いているタブ（data-model §6）。起動時は「無題-1」1 つ。
     pub tabs: Tabs,
@@ -292,6 +301,8 @@ impl AppState {
             external: crate::external_flow::ExternalFlow::default(),
             perf_hashes: Default::default(),
             watch: crate::watch_flow::WatchFlow::default(),
+            git: GitFlow::new(),
+            git_runner: Arc::new(NoGitRunner),
             shell: Shell::new(theme),
             tabs: Tabs::with_startup(Eol::Lf),
             close_flow: None,
@@ -340,6 +351,33 @@ impl AppState {
             launch_errors: Arc::default(),
         }
     }
+
+    /// `GitRunner` を差し替える（製品は `Win32GitRunner`、テストは `FakeGitRunner`。単位 #21）。
+    pub fn with_git_runner(mut self, runner: Arc<dyn GitRunner>) -> Self {
+        if let Some(w) = self.workers.as_mut() {
+            w.set_git_runner(Arc::clone(&runner));
+        }
+        self.git_runner = runner;
+        self
+    }
+
+    /// ワーカーを初回依頼時にだけ生成して返す（`git_runner` も必ず引き継ぐ）。
+    pub(crate) fn ensure_workers(&mut self, win: &dyn Window) -> &mut Workers {
+        let fs = self.fs.clone();
+        let recycle = self.recycle.clone();
+        let git_runner = self.git_runner.clone();
+        self.workers.get_or_insert_with(|| {
+            Workers::new(fs, recycle, win.waker()).with_git_runner(git_runner)
+        })
+    }
+}
+
+/// ガター差分キャッシュの版番号（未保存編集中は変えず、保存・再読み込みで進む）。
+fn tab_doc_rev(tab: &ulide_core::tabs::Tab) -> u64 {
+    let base = tab.baseline.map_or(0, |b| {
+        b.mtime.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ b.size.rotate_left(17)
+    });
+    base ^ tab.saved_state.rotate_left(31)
 }
 
 /// パスの表示名（ファイル名。無ければパス全体）。
@@ -415,6 +453,13 @@ impl AppHandler {
         self
     }
 
+    /// `GitRunner` を渡す（製品は `Win32GitRunner`、テストは `FakeGitRunner`。専用ウィンドウには渡さない）。
+    pub fn with_git_runner(self, runner: Arc<dyn GitRunner>) -> Self {
+        Self {
+            state: self.state.with_git_runner(runner),
+        }
+    }
+
     /// フォントの有無・テーマの問い合わせ先を渡す（製品は `Win32Display`）。
     pub fn with_display(mut self, display: Arc<dyn Display>) -> Self {
         self.state.display = display;
@@ -456,25 +501,265 @@ impl AppHandler {
         if !st.watch.enabled() {
             return;
         }
+        let has_root = st.ws.workspace.as_ref().is_some_and(|ws| !ws.root_missing);
+        if !has_root && st.tabs.iter().all(|tab| tab.path.is_none()) && st.watch.watch.is_none() {
+            return;
+        }
+        let _ = st.ensure_workers(win);
         let root = st
             .ws
             .workspace
             .as_ref()
             .filter(|ws| !ws.root_missing)
             .map(|ws| (ws.tree.root_path(), &ws.rules));
-        if root.is_none()
-            && st.tabs.iter().all(|tab| tab.path.is_none())
-            && st.watch.watch.is_none()
-        {
-            return;
-        }
-        let workers = st
-            .workers
-            .get_or_insert_with(|| Workers::new(st.fs.clone(), st.recycle.clone(), win.waker()));
+        let workers = st.workers.as_ref().expect("ensured");
         st.watch.sync(root, &st.tabs, &*st.paths, workers);
         let errors = std::mem::take(&mut st.watch.registration_errors);
         for (workspace, _) in errors {
             self.watch_warning(win, workspace);
+        }
+    }
+
+    /// Git 監視の有効／無効と外部 `git_dir` 補助監視を `WatchFlow` へ同期する（単位 #21）。
+    fn sync_git_watch(&mut self, active: bool, external_git_dir: Option<&Path>) {
+        let st = &mut self.state;
+        let root = st
+            .ws
+            .workspace
+            .as_ref()
+            .filter(|ws| !ws.root_missing)
+            .map(|ws| (ws.tree.root_path(), &ws.rules));
+        st.watch
+            .set_git_watch(active, external_git_dir, root, &*st.paths);
+    }
+
+    /// ワークスペース切替・喪失・`git.status` 設定変更時に Git 状態と監視をリセットし、必要なら初回取得を依頼する。
+    pub(crate) fn on_workspace_changed(&mut self, win: &dyn Window) {
+        if self.state.shell.term_only() {
+            return;
+        }
+        if self.state.git.disarm_debounce() {
+            win.kill_timer(TIMER_GIT_REFRESH);
+        }
+        let had_status = self.state.git.status().is_some();
+        let had_active_hunks = self
+            .state
+            .tabs
+            .active_id()
+            .is_some_and(|id| !self.state.git.hunks_for(id).is_empty());
+        if let Some(r) = self.state.shell.set_status_git(StatusGit::default()) {
+            win.invalidate(Some(r));
+        }
+        self.sync_git_watch(false, None);
+        let ws_root = self
+            .state
+            .ws
+            .workspace
+            .as_ref()
+            .filter(|ws| !ws.root_missing)
+            .map(|ws| ws.tree.root_path().to_path_buf());
+        let req = self
+            .state
+            .git
+            .reset_workspace(ws_root, self.state.settings.git_status);
+        if had_status && let Some(r) = self.state.shell.tree_rect() {
+            win.invalidate(Some(r));
+        }
+        if had_active_hunks {
+            win.invalidate(Some(self.state.shell.current_layout().editor));
+        }
+        if let Some(req) = req {
+            self.submit_git(win, req.into_job());
+        }
+    }
+
+    /// 保存・ツリー操作・監視通知からの 200 ms ワンショットデバウンスタイマーを予約する。
+    pub(crate) fn arm_git_debounce(&mut self, win: &dyn Window, dot_git_event: bool) {
+        if self.state.shell.term_only()
+            || !self.state.settings.git_status
+            || self
+                .state
+                .ws
+                .workspace
+                .as_ref()
+                .is_none_or(|w| w.root_missing)
+        {
+            return;
+        }
+        if self
+            .state
+            .git
+            .should_arm_debounce(self.state.settings.git_status, dot_git_event)
+        {
+            win.set_timer(TIMER_GIT_REFRESH, GIT_DEBOUNCE_MS);
+        }
+    }
+
+    /// 手動または畳み込み再発行による Git 状態の更新を実行する。
+    fn dispatch_git_refresh(&mut self, win: &dyn Window, manual: bool) {
+        if self.state.shell.term_only() {
+            return;
+        }
+        if self.state.git.disarm_debounce() {
+            win.kill_timer(TIMER_GIT_REFRESH);
+        }
+        match self
+            .state
+            .git
+            .request_refresh(manual, self.state.settings.git_status)
+        {
+            RefreshAction::Dispatch(req) => self.submit_git(win, req.into_job()),
+            RefreshAction::Notice(id, text) => self.state.shell.show_notice_timed(
+                win,
+                Notice {
+                    id,
+                    text: text.to_owned(),
+                    warning: false,
+                },
+                NOTICE_MS,
+            ),
+            RefreshAction::Coalesced | RefreshAction::None => {}
+        }
+    }
+
+    /// アクティブタブのガター行差分（`Job::GitDiff`）が必要なら `Lane::Git` へ依頼する。
+    fn request_active_git_diff(&mut self, win: &dyn Window) {
+        if self.state.shell.term_only() || !self.state.settings.git_status {
+            return;
+        }
+        let Some(tab) = self.state.tabs.active() else {
+            return;
+        };
+        let id = tab.id;
+        let doc_rev = tab_doc_rev(tab);
+        let byte_len = tab.editor.buffer.len();
+        let path = tab.path.clone();
+        let had_hunks = !self.state.git.hunks_for(id).is_empty();
+        let req =
+            self.state
+                .git
+                .plan_diff(id, path.as_deref(), doc_rev, byte_len, &*self.state.paths);
+        if had_hunks && self.state.git.hunks_for(id).is_empty() {
+            win.invalidate(Some(self.state.shell.current_layout().editor));
+        }
+        if let Some(req) = req {
+            self.submit_git(win, req.into_job());
+        }
+    }
+
+    fn on_git_status_done(
+        &mut self,
+        win: &dyn Window,
+        repo_gen: u64,
+        manual: bool,
+        outcome: GitStatusOutcome,
+        runner_calls: u64,
+    ) {
+        let update = self.state.git.on_status_done(
+            repo_gen,
+            manual,
+            outcome,
+            runner_calls,
+            &*self.state.paths,
+        );
+        let GitStatusUpdate::Updated {
+            repaint_tree,
+            repaint_editor,
+            status_git,
+            need_diff,
+            git_dir_external,
+            notice,
+            retrigger,
+            retrigger_manual,
+        } = update
+        else {
+            return;
+        };
+        if let Some(r) = self.state.shell.set_status_git(status_git) {
+            win.invalidate(Some(r));
+        }
+        if repaint_tree && let Some(r) = self.state.shell.tree_rect() {
+            win.invalidate(Some(r));
+        }
+        if repaint_editor {
+            win.invalidate(Some(self.state.shell.current_layout().editor));
+        }
+        let git_active = self.state.git.status().is_some();
+        self.sync_git_watch(git_active, git_dir_external.as_deref());
+        if let Some((id, text)) = notice {
+            self.state.shell.show_notice_timed(
+                win,
+                Notice {
+                    id,
+                    text: text.to_owned(),
+                    warning: false,
+                },
+                NOTICE_MS,
+            );
+        }
+        if need_diff {
+            self.request_active_git_diff(win);
+        }
+        if retrigger {
+            self.dispatch_git_refresh(win, retrigger_manual);
+        }
+    }
+
+    fn on_git_diff_done(
+        &mut self,
+        win: &dyn Window,
+        repo_gen: u64,
+        tab: TabId,
+        doc_rev: u64,
+        hunks: Option<Vec<ulide_core::git::DiffHunk>>,
+        runner_calls: u64,
+    ) {
+        // 既に閉じたタブや保存・再読み込みで版が進んだタブには古いハンクを載せない（呼び出し回数のみ計上）。
+        let valid = self
+            .state
+            .tabs
+            .get(tab)
+            .is_some_and(|t| tab_doc_rev(t) == doc_rev);
+        let hunks = valid.then_some(hunks).flatten();
+        if self
+            .state
+            .git
+            .on_diff_done(repo_gen, tab, doc_rev, hunks, runner_calls)
+            && self.state.tabs.active_id() == Some(tab)
+        {
+            win.invalidate(Some(self.state.shell.current_layout().editor));
+        }
+    }
+
+    /// 次／前の変更箇所へカーソルを移動する（0 件なら I-402 を 5 秒表示：FR-012）。
+    fn jump_git_change(&mut self, next: bool, win: &dyn Window) {
+        if self.state.shell.term_only() {
+            return;
+        }
+        let Some(tab) = self.state.tabs.active() else {
+            return;
+        };
+        let id = tab.id;
+        let cur_line = tab.editor.buffer.line_of(tab.editor.sel.head);
+        match self.state.git.jump_change(id, cur_line, next) {
+            Some(line) => {
+                if self.state.shell.focus() != Area::Editor {
+                    self.state.shell.set_focus(Area::Editor);
+                    win.invalidate(None);
+                    tree_ops::check_blur(self, win);
+                }
+                self.edit(EditCmd::GotoLine { line, col: Some(0) }, win);
+                win.invalidate(Some(self.state.shell.current_layout().editor));
+            }
+            None => self.state.shell.show_notice_timed(
+                win,
+                Notice {
+                    id: messages::NOTICE_I402,
+                    text: messages::I402_TEXT.to_owned(),
+                    warning: false,
+                },
+                NOTICE_MS,
+            ),
         }
     }
 
@@ -709,8 +994,10 @@ impl AppHandler {
             return;
         };
         let was_dirty = tab.is_dirty();
+        let before_line = tab.editor.buffer.line_of(tab.editor.sel.range().start);
         let key = (tab.editor.undo.state_id(), tab.editor.buffer.revision());
         let res = f(&mut st.view, &mut tab.editor, active);
+        let mut git_shifted = false;
         // 構文ハイライトを追従させる（アクティブなら表示の無効化も。そうでなければキャッシュだけ）
         if let Ok(out) = &res {
             if active {
@@ -719,9 +1006,20 @@ impl AppHandler {
             } else {
                 notify_highlighter(&mut tab.highlighter, tab.editor.buffer.revision(), out);
             }
+            if out.lines_delta != 0 {
+                let after_line = tab.editor.buffer.line_of(tab.editor.sel.range().start);
+                let edit_line = out
+                    .changed
+                    .as_ref()
+                    .map_or_else(|| before_line.min(after_line), |r| r.start);
+                git_shifted = st.git.on_tab_edited(id, edit_line, out.lines_delta);
+            }
         }
         let after = (tab.editor.undo.state_id(), tab.editor.buffer.revision());
         let dirty_flipped = tab.is_dirty() != was_dirty;
+        if git_shifted && active {
+            win.invalidate(Some(st.shell.current_layout().editor));
+        }
         match res {
             Err(EditRejected::ReadOnly) if notify_ro => self.notify_read_only(win),
             // 内容が変わった編集だけ退避の対象（IME の変換中の更新・読み取り専用の拒否は来ない：A-013）
@@ -991,6 +1289,10 @@ impl AppHandler {
             Command::TerminalPaste => terminal_flow::paste_clipboard(&mut self.state, win),
             // 新しいターミナルウィンドウ：依頼を 1 回出すだけ（パネル・フォーカス・タブは変えない：020）
             Command::TerminalNewWindow => terminal_flow::new_window(&mut self.state, win),
+            // Git の状態表示（単位 #21）
+            Command::GitRefresh => self.dispatch_git_refresh(win, true),
+            Command::GitNextChange => self.jump_git_change(true, win),
+            Command::GitPrevChange => self.jump_git_change(false, win),
             _ => {}
         }
         self.close_term_window_if_empty(win);
@@ -1008,6 +1310,10 @@ impl AppHandler {
     /// `discard`：「保存せずに終了」。退避を残さず自分のフォルダを消す（BRL-006）。
     pub(crate) fn close(&mut self, win: &dyn Window, discard: bool) {
         self.state.term_life = terminal_flow::WindowLife::Closing; // 専用ウィンドウが 2 回閉じないように
+        if self.state.git.disarm_debounce() {
+            win.kill_timer(TIMER_GIT_REFRESH);
+        }
+        self.state.git.cancel_all();
         self.state.watch.shutdown();
         // 実行中のターミナルへ終了を頼む（待つのは `main` のループの後：A-006、TF28）
         terminal_flow::shutdown(&mut self.state);
@@ -1071,6 +1377,7 @@ impl AppHandler {
         self.sync_status(win);
         // 新しいタブで検索し直し・置換の可否を写す。タブが無くなったらバーを閉じる（F14・F15）
         find_flow::sync(self, win);
+        self.request_active_git_diff(win);
     }
 
     // ---- タブを閉じる（単位 #4） -------------------------------------------------------------
@@ -1140,6 +1447,7 @@ impl AppHandler {
             return;
         };
         drop(closed); // 内容を解放する（R-13）
+        self.state.git.on_tab_closed(id);
         // 閉じたタブの退避内容を消す（RF09、R-10）
         let out = self.state.recovery.on_tab_closed(id);
         self.apply_recovery(out, win);
@@ -1338,6 +1646,12 @@ impl AppHandler {
                     let st = &mut self.state;
                     let out = st.recovery.on_saved(tab, &st.tabs);
                     self.apply_recovery(out, win);
+                    let had_hunks = !self.state.git.hunks_for(tab).is_empty();
+                    self.state.git.invalidate_tab(tab);
+                    if had_hunks && save_as && self.state.tabs.active_id() == Some(tab) {
+                        win.invalidate(Some(self.state.shell.current_layout().editor));
+                    }
+                    self.arm_git_debounce(win, false);
                 }
             }
             Effect::SaveFinished { tab, outcome } => self.on_save_finished(tab, outcome, win),
@@ -1454,10 +1768,12 @@ impl AppHandler {
 
     /// ワーカーへ依頼する。ワーカーは最初の依頼で作る（`win.waker()` を渡すため）。
     pub(crate) fn submit(&mut self, win: &dyn Window, job: Job) {
-        let st = &mut self.state;
-        st.workers
-            .get_or_insert_with(|| Workers::new(st.fs.clone(), st.recycle.clone(), win.waker()))
-            .submit_io(job);
+        self.state.ensure_workers(win).submit_io(job);
+    }
+
+    /// Git レーンへ依頼する（単位 #21）。
+    pub(crate) fn submit_git(&mut self, win: &dyn Window, job: Job) {
+        self.state.ensure_workers(win).submit_git(job);
     }
 
     /// 測定用の `ULIDE_PERF_OPEN` が残っているか。
@@ -1638,12 +1954,14 @@ impl WindowHandler for AppHandler {
             st.shell.paint_editor_base(r, dirty);
             match st.tabs.active_mut() {
                 Some(tab) => {
-                    st.view.paint(
+                    let git_hunks = st.git.hunks_for(tab.id);
+                    st.view.paint_with_git(
                         r,
                         win.shaper(),
                         &tab.editor,
                         &mut tab.highlighter,
                         st.find.as_ref().and_then(FindBar::highlights),
+                        git_hunks,
                         theme,
                         dirty,
                         focused,
@@ -1665,8 +1983,14 @@ impl WindowHandler for AppHandler {
             && tr.intersects(&dirty)
         {
             let focused = st.shell.focus() == Area::Tree && st.quick_open.is_none();
-            st.tree_view
-                .paint_with(r, win.shaper(), Some(&w.tree), theme, focused);
+            st.tree_view.paint_with_git(
+                r,
+                win.shaper(),
+                Some(&w.tree),
+                theme,
+                focused,
+                st.git.status(),
+            );
         }
         // ターミナルの本体（開いた後だけ）。ツリーと同じく周りの領域の前に描く（`paint_chrome` は本体を塗らない）
         terminal_flow::paint(st, win, r, dirty);
@@ -1989,6 +2313,18 @@ impl WindowHandler for AppHandler {
         if terminal_flow::on_timer(&mut self.state, win, id) {
             return;
         }
+        // Git 状態の 200 ms ワンショットデバウンス（単位 #21）
+        if id == TIMER_GIT_REFRESH {
+            win.kill_timer(TIMER_GIT_REFRESH);
+            if let RefreshAction::Dispatch(req) = self
+                .state
+                .git
+                .on_debounce_timer(self.state.settings.git_status)
+            {
+                self.submit_git(win, req.into_job());
+            }
+            return;
+        }
         // 1 MB 超の検索語の入力のデバウンス（150 ms の一度だけ：A-020）
         if id == FIND_TIMER {
             find_flow::on_timer(self, win);
@@ -2202,6 +2538,17 @@ impl WindowHandler for AppHandler {
         terminal_flow::probe(&self.state)
     }
 
+    fn probe_git(&self) -> Option<GitProbe> {
+        if self.state.shell.term_only() {
+            return Some(self.state.git.probe(false, None));
+        }
+        Some(
+            self.state
+                .git
+                .probe(self.state.settings.git_status, self.state.tabs.active_id()),
+        )
+    }
+
     fn perf_term(&mut self, code: u32) {
         terminal_flow::perf_term(&mut self.state, code);
     }
@@ -2258,7 +2605,7 @@ impl WindowHandler for AppHandler {
                 .watch
                 .as_ref()
                 .is_some_and(|watch| watch.thread_running()),
-            targets: (watch.set.folders.len() + usize::from(watch.set.root.is_some())) as u32,
+            targets: watch.target_count(),
             root_ok: watch.set.root.is_some(),
             batches: watch.batches,
             overflows: watch.overflows,
@@ -2509,6 +2856,7 @@ impl AppHandler {
                         self.save_active_view();
                     }
                     if self.state.tabs.reload(id, *loaded).is_some() {
+                        self.state.git.invalidate_tab(id);
                         self.state.watch.reloads += 1;
                         win.mark_perf(PerfMark::FsApply);
                         win.shaper()
@@ -2676,13 +3024,38 @@ impl AppHandler {
                     } => (*id, changes, *overflow),
                     WatchEvent::Gone(id) => (*id, &[], true),
                     WatchEvent::Failed(id, _) => {
-                        if let Some((_, workspace)) = self.state.watch.target_path(*id) {
+                        if self.state.watch.is_git_dir_watch(*id) {
+                            self.state.watch.retire(*id);
+                        } else if let Some((_, workspace)) = self.state.watch.target_path(*id) {
                             self.state.watch.retire(*id);
                             self.watch_warning(win, workspace);
                         }
                         return;
                     }
                 };
+                if self.state.watch.is_git_dir_watch(id) {
+                    match &event {
+                        WatchEvent::Gone(_) => {
+                            self.state.watch.retire(id);
+                            self.arm_git_debounce(win, true);
+                        }
+                        WatchEvent::Changed {
+                            changes, overflow, ..
+                        } => {
+                            if *overflow
+                                || changes.iter().any(|c| {
+                                    ulide_core::git::is_git_dir_trigger_path(
+                                        &c.rel.to_string_lossy(),
+                                    )
+                                })
+                            {
+                                self.arm_git_debounce(win, false);
+                            }
+                        }
+                        WatchEvent::Failed(_, _) => {}
+                    }
+                    return;
+                }
                 if let Some((root, workspace)) = self.state.watch.target_path(id) {
                     if matches!(event, WatchEvent::Changed { .. }) {
                         all |= std::mem::take(&mut self.state.watch.force_overflow);
@@ -2706,21 +3079,56 @@ impl AppHandler {
                             workspace_flow::watched_root_gone(self, win);
                         }
                     }
-                    let ids = crate::watch_flow::affected_tabs(
-                        &self.state.tabs,
-                        &*self.state.paths,
-                        &root,
-                        changes,
-                        all,
-                    );
-                    let effects = self.state.external.fs_tabs(&self.state.tabs, ids);
-                    self.apply_external(win, effects);
-                    if workspace && matches!(event, WatchEvent::Changed { .. }) {
-                        let names =
-                            self.state
-                                .watch
-                                .external_names(&*self.state.paths, &root, changes);
-                        workspace_flow::apply_watch_changes(self, win, &names, all);
+                    let filtered;
+                    let effective_changes: &[ulide_platform::watch::Change] =
+                        if workspace && matches!(event, WatchEvent::Changed { .. }) {
+                            if all {
+                                self.arm_git_debounce(win, false);
+                            }
+                            let rules = self
+                                .state
+                                .ws
+                                .workspace
+                                .as_ref()
+                                .map(|ws| Arc::clone(&ws.rules));
+                            if let Some(rules) = rules {
+                                let (non_excluded, git_trigger) =
+                                    crate::watch_flow::split_git_changes(changes, &rules);
+                                if git_trigger {
+                                    let dot_git = self.state.git.status().is_none()
+                                        && changes.iter().any(|c| {
+                                            ulide_core::git::is_dot_git_trigger(
+                                                &c.rel.to_string_lossy(),
+                                            )
+                                        });
+                                    self.arm_git_debounce(win, dot_git);
+                                }
+                                filtered = non_excluded;
+                                &filtered
+                            } else {
+                                changes
+                            }
+                        } else {
+                            changes
+                        };
+                    if all || !effective_changes.is_empty() {
+                        let ids = crate::watch_flow::affected_tabs(
+                            &self.state.tabs,
+                            &*self.state.paths,
+                            &root,
+                            effective_changes,
+                            all,
+                        );
+                        let effects = self.state.external.fs_tabs(&self.state.tabs, ids);
+                        self.apply_external(win, effects);
+                        if workspace && matches!(event, WatchEvent::Changed { .. }) {
+                            let names = self.state.watch.external_names(
+                                &*self.state.paths,
+                                &root,
+                                effective_changes,
+                            );
+                            workspace_flow::apply_watch_changes(self, win, &names, all);
+                        }
                     }
                 }
                 return;
@@ -2784,6 +3192,27 @@ impl AppHandler {
                 self.apply_recovery(out, win);
                 return;
             }
+            Notify::GitStatus {
+                repo_gen,
+                manual,
+                outcome,
+                runner_calls,
+                ..
+            } => {
+                self.on_git_status_done(win, repo_gen, manual, outcome, runner_calls);
+                return;
+            }
+            Notify::GitDiff {
+                repo_gen,
+                tab,
+                doc_rev,
+                hunks,
+                runner_calls,
+                ..
+            } => {
+                self.on_git_diff_done(win, repo_gen, TabId(tab), doc_rev, hunks, runner_calls);
+                return;
+            }
             n => n,
         };
         if let Notify::Found {
@@ -2811,6 +3240,9 @@ mod tests {
     use ulide_ui::{Area, LIGHT};
 
     use crate::file_flow::CLOSE_CONFIRM_TAG;
+
+    // 単位 #21：Git 状態表示の結線テスト（`FakeGitRunner` を注入）
+    mod git_tests;
 
     type FakeWatchSlot = std::rc::Rc<std::cell::RefCell<Option<ulide_platform::fake::FakeWatch>>>;
 

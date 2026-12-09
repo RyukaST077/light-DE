@@ -174,7 +174,7 @@ pub(crate) fn show_startup_notice(h: &mut AppHandler, win: &dyn Window) {
 }
 
 /// ログに出してよいキー名（利用者が書いた未知のキー名は `unknown` にまとめる）。
-const KNOWN_KEYS: [&str; 8] = [
+const KNOWN_KEYS: [&str; 9] = [
     "appearance.theme",
     "editor.font_family",
     "editor.font_size",
@@ -183,6 +183,7 @@ const KNOWN_KEYS: [&str; 8] = [
     "terminal.font_size",
     "terminal.shell",
     "workspace.exclude",
+    "git.status",
 ];
 
 // ---------------------------------------------------------------------------
@@ -215,10 +216,12 @@ pub(crate) fn dialog_done(h: &mut AppHandler) {
 
 /// ［適用］［OK］。検証 → 変わっていれば反映して保存。
 pub(crate) fn apply(h: &mut AppHandler, win: &dyn Window, form: SettingsForm) -> SettingsReply {
-    let new = match settings::validate(&from_platform(form)) {
+    let mut new = match settings::validate(&from_platform(form)) {
         Ok(s) => s,
         Err(f) => return invalid(f),
     };
+    // 設定画面に Git 欄は無いため、既存の `git.status` を引き継ぐ（FR-005a）
+    new.git_status = h.state.settings.git_status;
     if new == h.state.settings {
         return SettingsReply::Applied; // A-003：何もしない
     }
@@ -280,6 +283,9 @@ pub(crate) fn apply_changes(h: &mut AppHandler, win: &dyn Window, old: &Settings
     st.settings = new;
     if ch.contains(Changes::EXCLUDE) {
         workspace_flow::set_excludes(h, win);
+    }
+    if ch.contains(Changes::GIT_STATUS) {
+        h.on_workspace_changed(win);
     }
     let st = &mut h.state;
     if visual {
@@ -880,5 +886,74 @@ mod tests {
         for needle in ["secretsh", "secretdir", "SecretFont"] {
             assert!(!dump.contains(needle), "{needle} in probe");
         }
+    }
+
+    #[test]
+    fn sf27_git_status_false_is_loaded_and_preserved_across_apply() {
+        let mut t = app_with(Some("schema_version = 1\n[git]\nstatus = false\n"), true);
+        assert!(!t.h.state.settings.git_status);
+        assert_eq!(t.h.state.shell.notice_id(), None);
+        assert!(t.fs.writes().is_empty());
+
+        let mut f = form(&t);
+        f.editor_size = "16".into();
+        assert_eq!(t.h.settings_apply(&t.w, f), SettingsReply::Applied);
+        assert!(!t.h.state.settings.git_status);
+        assert_eq!(t.h.state.settings.editor_font.size_pt, 16);
+        assert_eq!(t.fs.writes().len(), 1);
+        let body = written(&t);
+        assert!(body.contains("font_size = 16"), "{body}");
+        assert!(body.contains("[git]\nstatus = false\n"), "{body}");
+    }
+
+    #[test]
+    fn sf28_git_status_false_unchanged_apply_is_noop() {
+        let mut t = app_with(Some("schema_version = 1\n[git]\nstatus = false\n"), true);
+        assert!(!t.h.state.settings.git_status);
+
+        let f = form(&t);
+        assert_eq!(t.h.settings_apply(&t.w, f), SettingsReply::Applied);
+        assert!(!t.h.state.settings.git_status);
+        assert!(t.fs.writes().is_empty());
+        assert_eq!(full_invalidations(&t), 0);
+        assert_eq!(t.h.state.settings_stats.applies, 0);
+    }
+
+    #[test]
+    fn sf29_reset_restores_git_status_to_default_true() {
+        let mut t = app_with(Some("schema_version = 1\n[git]\nstatus = false\n"), true);
+        assert!(!t.h.state.settings.git_status);
+
+        let r = t.h.settings_reset(&t.w);
+        assert_eq!(
+            r,
+            SettingsReply::Reset {
+                form: to_platform(&settings::to_form(&Settings::default())),
+                save_failed: None,
+            }
+        );
+        assert!(t.h.state.settings.git_status);
+        assert_eq!(t.h.state.settings, Settings::default());
+        assert_eq!(t.fs.writes().len(), 1);
+        let body = written(&t);
+        assert!(!body.contains("[git]"), "{body}");
+        assert!(!body.contains("status = false"), "{body}");
+    }
+
+    #[test]
+    fn sf30_invalid_git_status_shows_w002_and_logs_known_key() {
+        let t = app_with(Some("schema_version = 1\n[git]\nstatus = \"no\"\n"), true);
+        assert!(t.h.state.settings.git_status);
+        assert_eq!(t.h.state.shell.notice_id(), Some("W-002"));
+        assert!(
+            t.h.state
+                .shell
+                .notice_text()
+                .unwrap()
+                .contains("git.status")
+        );
+        let log = log_text(&t);
+        assert!(log.contains("keys=git.status"), "{log}");
+        assert!(t.fs.writes().iter().all(|w| w.path.starts_with(LOG_DIR)));
     }
 }

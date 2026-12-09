@@ -57,6 +57,7 @@ pub struct Settings {
     pub terminal_font: FontChoice,
     pub shell: String,
     pub exclude: Vec<String>,
+    pub git_status: bool,
 }
 
 impl Default for Settings {
@@ -68,6 +69,7 @@ impl Default for Settings {
             terminal_font: FontChoice::default_font(),
             shell: "cmd.exe".to_string(),
             exclude: Vec::new(),
+            git_status: true,
         }
     }
 }
@@ -232,6 +234,10 @@ fn apply(s: &mut Settings, key: &str, v: &Value, font_exists: &dyn Fn(&str) -> b
             }
             _ => false,
         },
+        "git.status" => match v {
+            Value::Bool(b) => set(&mut s.git_status, *b),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -327,6 +333,7 @@ pub fn validate(form: &Form) -> Result<Settings, Field> {
         },
         shell: shell.to_string(),
         exclude,
+        git_status: true,
     })
 }
 
@@ -344,7 +351,8 @@ pub fn to_form(s: &Settings) -> Form {
     }
 }
 
-/// 設定ファイルの内容（TBL-001 §2.1 の順序・LF・BOM なし）。`theme` が `System` のときは `[appearance]` を書かない。
+/// 設定ファイルの内容（TBL-001 §2.1 の順序・LF・BOM なし）。`theme` が `System` のときは `[appearance]` を、
+/// `git_status` が `true` のときは `[git]` を書かない。
 pub fn serialize(s: &Settings) -> String {
     let mut o = String::with_capacity(512);
     o.push_str("# Ultra Lightweight IDE settings (UTF-8)\nschema_version = 1\n\n");
@@ -375,6 +383,9 @@ pub fn serialize(s: &Settings) -> String {
         toml::write_str(&mut o, x);
     }
     o.push_str("]\n");
+    if !s.git_status {
+        o.push_str("\n[git]\nstatus = false\n");
+    }
     o
 }
 
@@ -389,6 +400,7 @@ impl Changes {
     pub const EXCLUDE: Changes = Changes(8);
     pub const SHELL: Changes = Changes(16);
     pub const EOL: Changes = Changes(32);
+    pub const GIT_STATUS: Changes = Changes(64);
 
     pub fn contains(self, c: Changes) -> bool {
         self.0 & c.0 == c.0
@@ -423,6 +435,7 @@ pub fn diff(old: &Settings, new: &Settings) -> Changes {
     mark(old.exclude != new.exclude, Changes::EXCLUDE);
     mark(old.shell != new.shell, Changes::SHELL);
     mark(old.new_file_eol != new.new_file_eol, Changes::EOL);
+    mark(old.git_status != new.git_status, Changes::GIT_STATUS);
     c
 }
 

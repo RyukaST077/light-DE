@@ -66,6 +66,15 @@ pub struct StatusDoc {
     pub enc: &'static str,
 }
 
+/// ステータスバー左端に出す Git の状態（ブランチ名・変更件数・先行／遅れ・進行中操作）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StatusGit {
+    /// 整形済みの表示文字列（例: "main", "main *3 ↑2 ↓1", "a1b2c3d (detached)"）。空＝非表示。
+    pub text: String,
+    /// 競合または進行中操作あり
+    pub has_conflict: bool,
+}
+
 /// ステータスバー左端の通知（W-／I-。この単位では I- だけ）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
@@ -201,6 +210,22 @@ pub(crate) fn fit_text(r: &mut dyn Renderer, text: &str, max_w: f32) -> String {
     String::new()
 }
 
+/// `max_w` DIP に収まるように末尾を「…」で切った文字列（収まるならそのまま）。
+/// 頻繁に変わる文字列をレイアウトキャッシュに入れないよう `measure_transient_text` のみ使う（INC-20261204-001）。
+fn fit_transient_text(r: &mut dyn Renderer, text: &str, max_w: f32) -> String {
+    if r.measure_transient_text(text, FontRole::Ui).w <= max_w {
+        return text.to_string();
+    }
+    let mut cut: Vec<char> = text.chars().collect();
+    while cut.pop().is_some() {
+        let s: String = cut.iter().collect::<String>() + "…";
+        if r.measure_transient_text(&s, FontRole::Ui).w <= max_w {
+            return s;
+        }
+    }
+    String::new()
+}
+
 fn body_height(client_h: f32) -> f32 {
     (client_h - MENU_H - STATUS_H).max(0.0)
 }
@@ -233,7 +258,7 @@ pub struct Shell {
     /// 文書（タブ）があるか。false だとステータスバー右側の文書の項目を出さない（FR-022）。
     doc_visible: bool,
     /// メニュー見出しの x 範囲 [左, 右)（`measure_text` で測る。最初の `paint` で確定）。
-    menu_ranges: [(f32, f32); 5],
+    menu_ranges: [(f32, f32); 6],
     /// UI フォントの行の高さ（0＝未測定）。
     line_h: f32,
     /// メニューバーの状態（`menu.rs`）。
@@ -246,6 +271,8 @@ pub struct Shell {
     status_cursor_shaped: Option<ShapedLine>,
     /// ステータスバー右側の文書の状態（文字コード・改行コード・未保存・読み取り専用）。
     status_doc: StatusDoc,
+    /// ステータスバー左端の Git 状態（ブランチ名・変更概要）。空なら非表示。
+    status_git: StatusGit,
     /// ステータスバー左端の通知。
     notice: Option<Notice>,
     /// 表示中の通知が `NOTICE_TIMER` で消えるものか。
@@ -312,13 +339,14 @@ impl Shell {
             tabs: tabbar::TabBar::new(layout.tabbar, client.w),
             popup_owner: PopupOwner::MenuBar,
             doc_visible: true,
-            menu_ranges: [(0.0, 0.0); 5],
+            menu_ranges: [(0.0, 0.0); 6],
             line_h: 0.0,
             menubar: menu::MenuBar::new(),
             status_cursor: None,
             status_cursor_rev: 0,
             status_cursor_shaped: None,
             status_doc: StatusDoc::default(),
+            status_git: StatusGit::default(),
             notice: None,
             notice_timed: false,
             caret_rect: None,
@@ -597,7 +625,7 @@ impl Shell {
     }
 
     /// メニュー見出しの x 範囲 [左, 右)。最初の `paint` の後に有効。
-    pub fn menu_title_ranges(&self) -> &[(f32, f32); 5] {
+    pub fn menu_title_ranges(&self) -> &[(f32, f32); 6] {
         &self.menu_ranges
     }
 
@@ -656,6 +684,24 @@ impl Shell {
     /// 表示中の文書の状態（テスト・確認用）。
     pub fn status_doc(&self) -> StatusDoc {
         self.status_doc
+    }
+
+    /// ステータスバー左端の Git 状態を設定する。前回と違うときだけ、ステータスバーの矩形を返す
+    /// （ターミナル専用ウィンドウにはステータスバーが無いので `None`）。
+    pub fn set_status_git(&mut self, git: StatusGit) -> Option<RectDip> {
+        if git == self.status_git {
+            return None;
+        }
+        self.status_git = git;
+        if self.term_only {
+            return None;
+        }
+        Some(self.layout.status)
+    }
+
+    /// 表示中の Git 状態（テスト・確認用）。
+    pub fn status_git(&self) -> &StatusGit {
+        &self.status_git
     }
 
     /// 左端の通知を置き換える（`None`＝消す）。内容が変わったときだけ矩形を返す。
@@ -770,7 +816,7 @@ impl Shell {
     /// `WM_DPICHANGED` の後：UI フォントの測定値（メニュー見出しの幅・行の高さ）を捨てて、
     /// 次の `paint` で測り直す（M-021 §4.3、R-07。単位 #2）。呼び出し側が全体を無効化する。
     pub fn dpi_changed(&mut self) {
-        self.menu_ranges = [(0.0, 0.0); 5];
+        self.menu_ranges = [(0.0, 0.0); 6];
         self.line_h = 0.0;
         self.tabs.dpi_changed();
         self.termbar.dpi_changed();
@@ -872,7 +918,7 @@ impl Shell {
     }
 
     /// ステータスバー：右端から カーソル位置 → 文字コード → 改行コード → 未保存 → 読み取り専用
-    /// （00_Screen_Common §3.3）。左端に通知（入りきらなければ末尾を「…」で切る）。
+    /// （00_Screen_Common §3.3）。左端に Git 状態と通知（通知を優先し、入りきらなければ末尾を「…」で切る）。
     fn paint_status(&self, r: &mut dyn Renderer) {
         let t = self.theme;
         let st = self.layout.status;
@@ -914,18 +960,54 @@ impl Shell {
             }
             right = o.x - STATUS_GAP;
         }
-        if let Some(n) = &self.notice {
-            let max_w = right - (st.x + STATUS_PAD);
-            if max_w > 0.0 {
-                let text = fit_text(r, &n.text, max_w);
-                let mut o = self.centered_text_origin(r, &text, st, STATUS_PAD);
-                o.x = st.x + STATUS_PAD;
-                r.draw_text(
-                    &text,
-                    FontRole::Ui,
-                    o,
-                    if n.warning { t.warning } else { t.chrome_fg },
-                );
+        let left = st.x + STATUS_PAD;
+        let avail = right - left;
+        if avail <= 0.0 {
+            return;
+        }
+        let git_color = if self.status_git.has_conflict {
+            t.warning
+        } else {
+            t.chrome_fg
+        };
+        let has_git = !self.status_git.text.is_empty();
+        match &self.notice {
+            None => {
+                if has_git {
+                    // ブランチ・変更件数・先行/遅れは頻繁に変わるため transient 描画のみ（INC-20261204-001）
+                    let text = fit_transient_text(r, &self.status_git.text, avail);
+                    if !text.is_empty() {
+                        let o = self.centered_transient_origin(r, &text, st, left);
+                        r.draw_transient_text(&text, FontRole::Ui, o, git_color);
+                    }
+                }
+            }
+            Some(n) => {
+                let mut notice_x = left;
+                let mut notice_max_w = avail;
+                if has_git {
+                    let gw = r
+                        .measure_transient_text(&self.status_git.text, FontRole::Ui)
+                        .w;
+                    let reserve = gw + STATUS_GAP;
+                    if reserve <= avail * 0.4 && avail - reserve >= 80.0 {
+                        let o = self.centered_transient_origin(r, &self.status_git.text, st, left);
+                        r.draw_transient_text(&self.status_git.text, FontRole::Ui, o, git_color);
+                        notice_x = left + reserve;
+                        notice_max_w = right - notice_x;
+                    }
+                }
+                let text = fit_text(r, &n.text, notice_max_w);
+                if !text.is_empty() {
+                    let mut o = self.centered_text_origin(r, &text, st, STATUS_PAD);
+                    o.x = notice_x;
+                    r.draw_text(
+                        &text,
+                        FontRole::Ui,
+                        o,
+                        if n.warning { t.warning } else { t.chrome_fg },
+                    );
+                }
             }
         }
     }
@@ -960,6 +1042,25 @@ impl Shell {
         };
         PointDip {
             x: area.x + pad,
+            y: area.y + ((area.h - h) / 2.0).max(0.0),
+        }
+    }
+
+    /// 矩形の縦中央・指定した `x` の位置（文字の左上）。キャッシュを汚さない測定のみ使う。
+    fn centered_transient_origin(
+        &self,
+        r: &mut dyn Renderer,
+        s: &str,
+        area: RectDip,
+        x: f32,
+    ) -> PointDip {
+        let h = if self.line_h > 0.0 {
+            self.line_h
+        } else {
+            r.measure_transient_text(s, FontRole::Ui).h
+        };
+        PointDip {
+            x,
             y: area.y + ((area.h - h) / 2.0).max(0.0),
         }
     }
@@ -1177,7 +1278,7 @@ impl Shell {
         if !self.layout.menu.contains(p) {
             return None;
         }
-        self.menu_ranges
+        self.menu_ranges[..self.menus().len()]
             .iter()
             .position(|&(x0, x1)| p.x >= x0 && p.x < x1)
     }
@@ -1881,7 +1982,7 @@ mod tests {
             assert_eq!(r.open_menu, Some(i));
             assert!(!r.repaint && r.capture.is_none());
         }
-        assert_eq!(s.menu_title_at(pt(ranges[4].1 + 1.0, 13.0)), None);
+        assert_eq!(s.menu_title_at(pt(ranges[5].1 + 1.0, 13.0)), None);
         assert_eq!(s.menu_title_at(pt(ranges[0].0 + 1.0, 30.0)), None);
         assert_eq!(s.focus(), Area::Editor);
     }
@@ -3248,5 +3349,410 @@ mod tests {
         assert_eq!(r.commands, vec![Command::TerminalNext]);
         let r = s.on_key_down(&key(0x73, "A"), &CX);
         assert_eq!(r.commands, vec![Command::AppExit]);
+    }
+
+    #[test]
+    fn git_alt_f5_and_shift_alt_f5_dispatch_in_editor_and_tree_only() {
+        for area in [Area::Editor, Area::Tree] {
+            let mut s = shell();
+            s.set_focus(area);
+            // Alt を押してから F5 → メニューバーへ入らず GitNextChange を発行
+            s.on_key_down(&key(vk::MENU, "A"), &CX);
+            let r = s.on_key_down(&key(vk::F5, "A"), &CX);
+            assert!(r.handled && r.open_menu.is_none());
+            assert_eq!(r.commands, vec![Command::GitNextChange]);
+            let up = s.on_key_up(&key(vk::MENU, ""), &CX);
+            assert!(up.open_menu.is_none());
+            assert_eq!(s.menu_bar_state(), MenuBarState::Inactive);
+            assert_eq!(s.focus(), area);
+
+            // Shift+Alt+F5 → GitPrevChange
+            let r = s.on_key_down(&key(vk::F5, "SA"), &CX);
+            assert!(r.handled && r.open_menu.is_none());
+            assert_eq!(r.commands, vec![Command::GitPrevChange]);
+            assert_eq!(s.menu_bar_state(), MenuBarState::Inactive);
+        }
+        // メインウィンドウのターミナルではシェルへ渡す
+        let mut s = shell();
+        s.apply(&Command::ViewToggleTerminal);
+        assert_eq!(s.focus(), Area::Terminal);
+        for mods in ["A", "SA"] {
+            assert_eq!(
+                s.on_key_down(&key(vk::F5, mods), &CX),
+                InputResult::default()
+            );
+        }
+        // ターミナル専用ウィンドウでは Alt+F5 / Shift+Alt+F5 / Alt+G をすべてシェルへ渡す（FR-016）
+        let mut ts = tshell();
+        paint_ops_full(&mut ts);
+        for (v, mods) in [(vk::F5, "A"), (vk::F5, "SA"), (0x47, "A")] {
+            let r = ts.on_key_down(&key(v, mods), &CX);
+            assert_eq!(r, InputResult::default(), "vk={v:#X} mods={mods}");
+            assert_eq!(ts.menu_bar_state(), MenuBarState::Inactive);
+            assert_eq!(ts.focus(), Area::Terminal);
+        }
+    }
+
+    #[test]
+    fn git_alt_g_opens_sixth_menu_in_main_window_and_runs_enabled_items() {
+        let mut s = shell();
+        paint_ops_full(&mut s);
+        let ws = CommandContext {
+            workspace_open: true,
+            ..CX
+        };
+        let r = s.on_key_down(&key(0x47, "A"), &ws);
+        assert!(r.handled && r.repaint);
+        assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 5 });
+        let m = r.open_menu.expect("Git メニュー");
+        assert_eq!(m.items.len(), 4);
+        assert_eq!(m.anchor.x, s.menu_title_ranges()[5].0);
+        // 項目 1（状態の更新）：workspace_open なら実行、未選択なら無効で実行しない
+        let out = s.on_menu_result(MenuOutcome::Selected(1), &ws);
+        assert_eq!(out.commands, vec![Command::GitRefresh]);
+        assert_eq!(s.menu_bar_state(), MenuBarState::Inactive);
+
+        s.on_key_down(&key(0x47, "A"), &CX);
+        let out = s.on_menu_result(MenuOutcome::Selected(1), &CX);
+        assert!(out.commands.is_empty(), "ワークスペース未選択では無効");
+
+        // 項目 2・3（次／前の変更箇所へ移動）
+        for (id, cmd) in [(2, Command::GitNextChange), (3, Command::GitPrevChange)] {
+            s.on_key_down(&key(0x47, "A"), &CX);
+            let out = s.on_menu_result(MenuOutcome::Selected(id), &CX);
+            assert_eq!(out.commands, vec![cmd], "id={id}");
+        }
+    }
+
+    // ---- 021：ステータスバーの Git 状態表示（T011） ----
+
+    fn paint_full_rr(s: &mut Shell) -> ulide_platform::fake::RecordingRenderer {
+        let mut rr = ulide_platform::fake::RecordingRenderer::new();
+        let size = s.client;
+        s.paint(
+            &mut rr,
+            RectDip {
+                x: 0.0,
+                y: 0.0,
+                w: size.w,
+                h: size.h,
+            },
+        );
+        rr
+    }
+
+    #[test]
+    fn status_git_invalidates_only_on_change_and_ignores_term_only() {
+        let mut s = shell();
+        let st = s.current_layout().status;
+        assert_eq!(*s.status_git(), StatusGit::default());
+        assert_eq!(s.set_status_git(StatusGit::default()), None);
+
+        let clean = StatusGit {
+            text: "main".into(),
+            has_conflict: false,
+        };
+        assert_eq!(s.set_status_git(clean.clone()), Some(st));
+        assert_eq!(s.status_git(), &clean);
+        assert_eq!(s.set_status_git(clean), None);
+
+        let conflict = StatusGit {
+            text: "main (MERGING)".into(),
+            has_conflict: true,
+        };
+        assert_eq!(s.set_status_git(conflict.clone()), Some(st));
+        assert_eq!(s.status_git(), &conflict);
+        assert_eq!(s.set_status_git(conflict), None);
+
+        assert_eq!(s.set_status_git(StatusGit::default()), Some(st));
+        assert_eq!(s.set_status_git(StatusGit::default()), None);
+
+        // ターミナル専用ウィンドウにはステータスバーが無いため None を返し、描画もしない
+        let mut ts = tshell();
+        assert_eq!(
+            ts.set_status_git(StatusGit {
+                text: "main *2".into(),
+                has_conflict: false,
+            }),
+            None
+        );
+        let rr = paint_full_rr(&mut ts);
+        assert!(rr.transient.is_empty());
+    }
+
+    #[test]
+    fn status_git_uses_transient_renderer_apis_only() {
+        use ulide_platform::fake::{DrawOp, RecordingRenderer};
+        use ulide_platform::ui::{Color, ColorRun};
+
+        struct CacheGuardRenderer {
+            inner: RecordingRenderer,
+            measured_persistent: Vec<String>,
+            measured_transient: Vec<String>,
+            drawn_persistent: Vec<String>,
+        }
+
+        impl CacheGuardRenderer {
+            fn new() -> Self {
+                Self {
+                    inner: RecordingRenderer::new(),
+                    measured_persistent: Vec::new(),
+                    measured_transient: Vec::new(),
+                    drawn_persistent: Vec::new(),
+                }
+            }
+        }
+
+        impl Renderer for CacheGuardRenderer {
+            fn fill_rect(&mut self, r: RectDip, c: Color) {
+                self.inner.fill_rect(r, c);
+            }
+            fn draw_text(&mut self, s: &str, font: FontRole, origin: PointDip, c: Color) {
+                self.drawn_persistent.push(s.to_owned());
+                self.inner.draw_text(s, font, origin, c);
+            }
+            fn measure_text(&mut self, s: &str, font: FontRole) -> SizeDip {
+                self.measured_persistent.push(s.to_owned());
+                self.inner.measure_text(s, font)
+            }
+            fn draw_transient_text(&mut self, s: &str, font: FontRole, origin: PointDip, c: Color) {
+                self.inner.draw_transient_text(s, font, origin, c);
+            }
+            fn measure_transient_text(&mut self, s: &str, font: FontRole) -> SizeDip {
+                self.measured_transient.push(s.to_owned());
+                self.inner.measure_transient_text(s, font)
+            }
+            fn draw_line(&mut self, a: PointDip, b: PointDip, c: Color, width: f32) {
+                self.inner.draw_line(a, b, c, width);
+            }
+            fn stroke_rect(&mut self, r: RectDip, c: Color, width: f32) {
+                self.inner.stroke_rect(r, c, width);
+            }
+            fn draw_shaped(
+                &mut self,
+                line: &ShapedLine,
+                origin: PointDip,
+                default: Color,
+                runs: &[ColorRun],
+            ) {
+                self.inner.draw_shaped(line, origin, default, runs);
+            }
+        }
+
+        // 通常幅（切り詰めなし）と狭幅（fit_transient_text で切り詰め）の両方でキャッシュ経路を通らない
+        for (w, git_text) in [
+            (1200.0, "main *3 ↑2 ↓1"),
+            (120.0, "feature/very-long-branch-name *9"),
+        ] {
+            let mut s = shell();
+            s.set_client_size(SizeDip { w, h: 300.0 });
+            s.set_status_git(StatusGit {
+                text: git_text.into(),
+                has_conflict: false,
+            });
+            let mut r = CacheGuardRenderer::new();
+            s.paint(
+                &mut r,
+                RectDip {
+                    x: 0.0,
+                    y: 0.0,
+                    w,
+                    h: 300.0,
+                },
+            );
+            assert_eq!(r.inner.transient.len(), 1, "w={w}");
+            let drawn = &r.inner.transient[0];
+            assert!(
+                !r.measured_persistent
+                    .iter()
+                    .any(|m| m.starts_with("main") || m.starts_with("feature")),
+                "永続 measure_text に Git 文字列が入った: {:?}",
+                r.measured_persistent
+            );
+            assert!(
+                !r.drawn_persistent
+                    .iter()
+                    .any(|d| d.starts_with("main") || d.starts_with("feature")),
+                "永続 draw_text に Git 文字列が入った: {:?}",
+                r.drawn_persistent
+            );
+            assert!(
+                r.measured_transient.iter().any(|m| m == git_text),
+                "transient 測定が呼ばれていない: {:?}",
+                r.measured_transient
+            );
+            let st = s.current_layout().status;
+            let op = r
+                .inner
+                .ops
+                .iter()
+                .find_map(|o| match o {
+                    DrawOp::DrawText {
+                        s: t, origin, c, ..
+                    } if t == drawn => Some((*origin, *c)),
+                    _ => None,
+                })
+                .expect("Git 文字列が描かれる");
+            assert!(near(op.0.x, st.x + STATUS_PAD), "{:?}", op.0);
+            assert!(near(op.0.y, st.y + (st.h - 16.0) / 2.0), "{:?}", op.0);
+            assert_eq!(op.1, LIGHT.chrome_fg);
+        }
+    }
+
+    #[test]
+    fn status_git_truncates_on_narrow_width_without_overlapping_right_items() {
+        let mut s = shell();
+        s.set_client_size(SizeDip { w: 360.0, h: 300.0 });
+        s.set_status_doc(doc(true, true));
+        s.set_status_git(StatusGit {
+            text: "feature/very-long-branch-name *12 ↑3 ↓4".into(),
+            has_conflict: false,
+        });
+        let st = s.current_layout().status;
+        let rr = paint_full_rr(&mut s);
+        assert_eq!(rr.transient.len(), 1);
+        let git_drawn = &rr.transient[0];
+        assert!(git_drawn.ends_with('…'), "省略記号: {git_drawn}");
+
+        let status_ops: Vec<_> = texts(&rr.ops)
+            .into_iter()
+            .filter(|(_, o)| o.y >= st.y && o.y < st.bottom())
+            .collect();
+        let (_, git_origin) = status_ops
+            .iter()
+            .find(|(t, _)| t == git_drawn)
+            .expect("切り詰めた Git 状態");
+        let git_right = git_origin.x + git_drawn.chars().count() as f32 * 7.0;
+        let leftmost_item = status_ops
+            .iter()
+            .filter(|(t, _)| t != git_drawn)
+            .map(|(_, o)| o.x)
+            .fold(f32::MAX, f32::min);
+        assert!(near(git_origin.x, st.x + STATUS_PAD), "{git_origin:?}");
+        assert!(
+            git_right <= leftmost_item - STATUS_GAP + 0.01,
+            "git_right={git_right} leftmost_item={leftmost_item}"
+        );
+
+        // 右側の項目だけで幅を使い切る極端な狭幅では描かずパニックしない
+        s.set_client_size(SizeDip { w: 120.0, h: 300.0 });
+        let rr = paint_full_rr(&mut s);
+        assert!(rr.transient.is_empty());
+    }
+
+    #[test]
+    fn status_git_coexists_with_notice_on_wide_bar_and_yields_on_narrow_bar() {
+        let notice = Notice {
+            id: messages::NOTICE_I009,
+            text: messages::i009_saving("a.txt"),
+            warning: false,
+        };
+
+        // 広いバー：左端に Git、その右（+ STATUS_GAP）に通知が共存
+        let mut s = shell();
+        s.set_status_git(StatusGit {
+            text: "main *3 ↑2 ↓1".into(),
+            has_conflict: false,
+        });
+        s.set_notice(Some(notice.clone()));
+        let st = s.current_layout().status;
+        let rr = paint_full_rr(&mut s);
+        assert_eq!(rr.transient, ["main *3 ↑2 ↓1"]);
+        let status_ops: Vec<_> = texts(&rr.ops)
+            .into_iter()
+            .filter(|(_, o)| o.y >= st.y && o.y < st.bottom())
+            .collect();
+        let (_, git_o) = status_ops
+            .iter()
+            .find(|(t, _)| t == "main *3 ↑2 ↓1")
+            .expect("Git 状態");
+        let (_, notice_o) = status_ops
+            .iter()
+            .find(|(t, _)| t == &notice.text)
+            .expect("通知");
+        let gw = "main *3 ↑2 ↓1".chars().count() as f32 * 7.0;
+        assert!(near(git_o.x, st.x + STATUS_PAD), "{git_o:?}");
+        assert!(
+            near(notice_o.x, st.x + STATUS_PAD + gw + STATUS_GAP),
+            "{notice_o:?}"
+        );
+
+        // 狭いバー（40% 上限を超過：avail=224, avail*0.4=89.6 < 91+16=107）→ Git を一時省略し通知を左端へ
+        let mut s = shell();
+        s.set_client_size(SizeDip { w: 240.0, h: 300.0 });
+        s.set_status_git(StatusGit {
+            text: "main *3 ↑2 ↓1".into(),
+            has_conflict: false,
+        });
+        s.set_notice(Some(notice.clone()));
+        let st = s.current_layout().status;
+        let rr = paint_full_rr(&mut s);
+        assert!(rr.transient.is_empty(), "40% 超過時は Git を省略");
+        let status_ops: Vec<_> = texts(&rr.ops)
+            .into_iter()
+            .filter(|(_, o)| o.y >= st.y && o.y < st.bottom())
+            .collect();
+        assert_eq!(status_ops.len(), 1);
+        assert!(near(status_ops[0].1.x, st.x + STATUS_PAD));
+
+        // 狭いバー（40% 以内でも通知の残幅 < 80 DIP：avail=110, reserve=28+16=44 <= 44, 残 66 < 80）→ Git を省略
+        let mut s = shell();
+        s.set_client_size(SizeDip { w: 126.0, h: 300.0 });
+        s.set_status_git(StatusGit {
+            text: "main".into(),
+            has_conflict: false,
+        });
+        s.set_notice(Some(notice));
+        let st = s.current_layout().status;
+        let rr = paint_full_rr(&mut s);
+        assert!(rr.transient.is_empty(), "通知残幅 80 未満時は Git を省略");
+        let status_ops: Vec<_> = texts(&rr.ops)
+            .into_iter()
+            .filter(|(_, o)| o.y >= st.y && o.y < st.bottom())
+            .collect();
+        assert_eq!(status_ops.len(), 1);
+        assert!(near(status_ops[0].1.x, st.x + STATUS_PAD));
+    }
+
+    #[test]
+    fn status_git_conflict_uses_warning_color() {
+        use crate::theme::DARK;
+        use ulide_platform::fake::DrawOp;
+
+        let mut s = shell();
+        s.set_status_git(StatusGit {
+            text: "main (MERGING) *2".into(),
+            has_conflict: true,
+        });
+        let rr = paint_full_rr(&mut s);
+        assert_eq!(rr.transient, ["main (MERGING) *2"]);
+        assert!(rr.ops.iter().any(|o| matches!(
+            o,
+            DrawOp::DrawText { s: t, c, .. } if t == "main (MERGING) *2" && *c == LIGHT.warning
+        )));
+
+        // 通知と共存していても競合時は warning 色、通常の通知は chrome_fg のまま
+        s.set_notice(Some(Notice {
+            id: messages::NOTICE_I009,
+            text: messages::i009_saving("a.txt"),
+            warning: false,
+        }));
+        let rr = paint_full_rr(&mut s);
+        assert!(rr.ops.iter().any(|o| matches!(
+            o,
+            DrawOp::DrawText { s: t, c, .. } if t == "main (MERGING) *2" && *c == LIGHT.warning
+        )));
+        assert!(rr.ops.iter().any(|o| matches!(
+            o,
+            DrawOp::DrawText { s: t, c, .. } if t == &messages::i009_saving("a.txt") && *c == LIGHT.chrome_fg
+        )));
+
+        // テーマ切替にも追従
+        s.set_theme(&DARK);
+        let rr = paint_full_rr(&mut s);
+        assert!(rr.ops.iter().any(|o| matches!(
+            o,
+            DrawOp::DrawText { s: t, c, .. } if t == "main (MERGING) *2" && *c == DARK.warning
+        )));
     }
 }

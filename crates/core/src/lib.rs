@@ -12,6 +12,7 @@ pub mod errlog;
 pub mod error;
 pub mod external_change;
 pub mod fileio;
+pub mod git;
 pub mod recovery;
 pub mod search;
 pub mod settings;

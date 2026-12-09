@@ -4,6 +4,7 @@ use crate::fs::{
     Baseline, DirEntry, FileRead, FileStat, FsOps, LIST_CHUNK, LockClaim, LockHandle, Paths,
     Recycle, RecycleOutcome, SaveOutcome,
 };
+use crate::git::{GitError, GitOp, GitOutput, GitRunner};
 use crate::pty::{EndReason, Pty, PtyControl, PtyEnd, PtySink, PtySpec, SpawnInfo};
 use crate::ui::{
     Clipboard, Color, ColorRun, CursorShape, DialogRequest, Display, FontConfig, FontFamily,
@@ -15,8 +16,9 @@ use crate::{ErrorKind, PlatformError};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 #[derive(Default)]
 struct FakeWatchState {
@@ -3189,5 +3191,379 @@ mod launcher_tests {
             [PathBuf::from(r"C:\a"), PathBuf::from(r"C:\b")]
         );
         assert_eq!(*out.lock().unwrap(), [Ok(()), Err(err)]);
+    }
+}
+
+type FakeGitHandler =
+    dyn Fn(&Path, &GitOp, Duration, &AtomicBool) -> Result<GitOutput, GitError> + Send + Sync;
+
+struct FakeGitRunnerState {
+    calls: Vec<(PathBuf, GitOp)>,
+    rev_parse: Result<GitOutput, GitError>,
+    rev_parse_by_cwd: HashMap<PathBuf, Result<GitOutput, GitError>>,
+    status: Result<GitOutput, GitError>,
+    status_by_cwd: HashMap<PathBuf, Result<GitOutput, GitError>>,
+    diffs: HashMap<String, Result<GitOutput, GitError>>,
+    default_diff: Result<GitOutput, GitError>,
+    handler: Option<Arc<FakeGitHandler>>,
+}
+
+impl Default for FakeGitRunnerState {
+    fn default() -> Self {
+        let not_repo = Ok(GitOutput {
+            exit_code: 128,
+            stdout: Vec::new(),
+            truncated: false,
+        });
+        Self {
+            calls: Vec::new(),
+            rev_parse: not_repo.clone(),
+            rev_parse_by_cwd: HashMap::new(),
+            status: not_repo,
+            status_by_cwd: HashMap::new(),
+            diffs: HashMap::new(),
+            default_diff: Ok(GitOutput::ok(Vec::new())),
+            handler: None,
+        }
+    }
+}
+
+/// `GitRunner` のテスト用偽実装（単位 #21、contracts/git-platform.md §3）。
+///
+/// 呼び出し履歴 `(cwd, op)` を記録し、登録済みの応答またはカスタムハンドラの結果を返す。
+#[derive(Clone, Default)]
+pub struct FakeGitRunner {
+    state: Arc<Mutex<FakeGitRunnerState>>,
+}
+
+impl FakeGitRunner {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 遅延やキャンセルのシミュレーション用に、呼び出しごとに実行されるカスタムハンドラを設定して作る。
+    /// ハンドラは内部ロックを外した状態で呼ばれるため、別スレッドから `calls()` / `call_count()` を安全に参照できる。
+    pub fn with_handler<F>(f: F) -> Self
+    where
+        F: Fn(&Path, &GitOp, Duration, &AtomicBool) -> Result<GitOutput, GitError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let state = FakeGitRunnerState {
+            handler: Some(Arc::new(f)),
+            ..FakeGitRunnerState::default()
+        };
+        Self {
+            state: Arc::new(Mutex::new(state)),
+        }
+    }
+
+    fn st(&self) -> MutexGuard<'_, FakeGitRunnerState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `GitOp::RevParse` の既定応答を設定する。
+    pub fn set_rev_parse(&self, res: Result<GitOutput, GitError>) {
+        self.st().rev_parse = res;
+    }
+
+    /// 特定の `cwd` に対する `GitOp::RevParse` 応答を設定する（既定より優先）。
+    pub fn set_rev_parse_for(&self, cwd: impl Into<PathBuf>, res: Result<GitOutput, GitError>) {
+        self.st().rev_parse_by_cwd.insert(cwd.into(), res);
+    }
+
+    /// `GitOp::Status` の既定応答を設定する。
+    pub fn set_status(&self, res: Result<GitOutput, GitError>) {
+        self.st().status = res;
+    }
+
+    /// 特定の `cwd` に対する `GitOp::Status` 応答を設定する（既定より優先）。
+    pub fn set_status_for(&self, cwd: impl Into<PathBuf>, res: Result<GitOutput, GitError>) {
+        self.st().status_by_cwd.insert(cwd.into(), res);
+    }
+
+    /// 特定の `repo_rel` に対する `GitOp::DiffHead` 応答を設定する。
+    pub fn set_diff(&self, repo_rel: impl Into<String>, res: Result<GitOutput, GitError>) {
+        self.st().diffs.insert(repo_rel.into(), res);
+    }
+
+    /// 個別未登録のパスに対する `GitOp::DiffHead` の既定応答を設定する。
+    pub fn set_default_diff(&self, res: Result<GitOutput, GitError>) {
+        self.st().default_diff = res;
+    }
+
+    /// すべての操作を `Err(GitError::NotInstalled)` に設定する（個別登録・ハンドラも解除）。
+    pub fn set_not_installed(&self) {
+        let mut st = self.st();
+        st.rev_parse = Err(GitError::NotInstalled);
+        st.rev_parse_by_cwd.clear();
+        st.status = Err(GitError::NotInstalled);
+        st.status_by_cwd.clear();
+        st.diffs.clear();
+        st.default_diff = Err(GitError::NotInstalled);
+        st.handler = None;
+    }
+
+    /// 呼び出し履歴の写し（古い順）。
+    pub fn calls(&self) -> Vec<(PathBuf, GitOp)> {
+        self.st().calls.clone()
+    }
+
+    /// 呼び出し回数。
+    pub fn call_count(&self) -> usize {
+        self.st().calls.len()
+    }
+
+    /// 呼び出し履歴を消去する。
+    pub fn clear_calls(&self) {
+        self.st().calls.clear();
+    }
+}
+
+impl GitRunner for FakeGitRunner {
+    fn run(
+        &self,
+        cwd: &Path,
+        op: &GitOp,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<GitOutput, GitError> {
+        let (handler, preset) = {
+            let mut st = self.st();
+            st.calls.push((cwd.to_path_buf(), op.clone()));
+            if let Some(h) = st.handler.clone() {
+                (Some(h), None)
+            } else if cancel.load(Ordering::Relaxed) {
+                (None, Some(Err(GitError::Cancelled)))
+            } else {
+                let res = match op {
+                    GitOp::RevParse => st
+                        .rev_parse_by_cwd
+                        .get(cwd)
+                        .cloned()
+                        .unwrap_or_else(|| st.rev_parse.clone()),
+                    GitOp::Status => st
+                        .status_by_cwd
+                        .get(cwd)
+                        .cloned()
+                        .unwrap_or_else(|| st.status.clone()),
+                    GitOp::DiffHead { repo_rel } => st
+                        .diffs
+                        .get(repo_rel)
+                        .cloned()
+                        .unwrap_or_else(|| st.default_diff.clone()),
+                };
+                (None, Some(res))
+            }
+        };
+        if let Some(h) = handler {
+            h(cwd, op, timeout, cancel)
+        } else {
+            preset.unwrap_or(Err(GitError::NotInstalled))
+        }
+    }
+}
+
+#[cfg(test)]
+mod git_tests {
+    use super::*;
+
+    #[test]
+    fn fake_git_runner_defaults_and_call_recording() {
+        let runner = FakeGitRunner::new();
+        let cancel = AtomicBool::new(false);
+        let timeout = Duration::from_secs(5);
+        let dir = PathBuf::from(r"C:\ws");
+
+        let rp = runner
+            .run(&dir, &GitOp::RevParse, timeout, &cancel)
+            .unwrap();
+        assert_eq!(rp.exit_code, 128);
+        let st = runner.run(&dir, &GitOp::Status, timeout, &cancel).unwrap();
+        assert_eq!(st.exit_code, 128);
+        let diff = runner
+            .run(
+                &dir,
+                &GitOp::DiffHead {
+                    repo_rel: "src/main.rs".to_owned(),
+                },
+                timeout,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(diff, GitOutput::ok(Vec::new()));
+
+        assert_eq!(runner.call_count(), 3);
+        assert_eq!(
+            runner.calls(),
+            vec![
+                (dir.clone(), GitOp::RevParse),
+                (dir.clone(), GitOp::Status),
+                (
+                    dir,
+                    GitOp::DiffHead {
+                        repo_rel: "src/main.rs".to_owned(),
+                    }
+                ),
+            ]
+        );
+        runner.clear_calls();
+        assert_eq!(runner.call_count(), 0);
+        assert!(runner.calls().is_empty());
+    }
+
+    #[test]
+    fn fake_git_runner_configured_responses_and_overrides() {
+        let runner = FakeGitRunner::new();
+        let cancel = AtomicBool::new(false);
+        let timeout = Duration::from_secs(5);
+        let repo_a = PathBuf::from(r"C:\repo_a");
+        let repo_b = PathBuf::from(r"C:\repo_b");
+
+        runner.set_rev_parse(Ok(GitOutput::ok(b"C:/repo_a\n.git\n\n")));
+        runner.set_rev_parse_for(
+            &repo_b,
+            Ok(GitOutput {
+                exit_code: 128,
+                stdout: Vec::new(),
+                truncated: false,
+            }),
+        );
+        runner.set_status(Ok(GitOutput::ok(b"# branch.head main\0")));
+        runner.set_status_for(&repo_b, Err(GitError::TimedOut));
+        runner.set_diff("a.rs", Ok(GitOutput::ok(b"@@ -1 +1 @@\n")));
+        runner.set_default_diff(Ok(GitOutput::ok(b"default")));
+
+        assert_eq!(
+            runner
+                .run(&repo_a, &GitOp::RevParse, timeout, &cancel)
+                .unwrap()
+                .stdout,
+            b"C:/repo_a\n.git\n\n"
+        );
+        assert_eq!(
+            runner
+                .run(&repo_b, &GitOp::RevParse, timeout, &cancel)
+                .unwrap()
+                .exit_code,
+            128
+        );
+        assert_eq!(
+            runner
+                .run(&repo_a, &GitOp::Status, timeout, &cancel)
+                .unwrap()
+                .stdout,
+            b"# branch.head main\0"
+        );
+        assert_eq!(
+            runner.run(&repo_b, &GitOp::Status, timeout, &cancel),
+            Err(GitError::TimedOut)
+        );
+        assert_eq!(
+            runner
+                .run(
+                    &repo_a,
+                    &GitOp::DiffHead {
+                        repo_rel: "a.rs".to_owned(),
+                    },
+                    timeout,
+                    &cancel
+                )
+                .unwrap()
+                .stdout,
+            b"@@ -1 +1 @@\n"
+        );
+        assert_eq!(
+            runner
+                .run(
+                    &repo_a,
+                    &GitOp::DiffHead {
+                        repo_rel: "other.rs".to_owned(),
+                    },
+                    timeout,
+                    &cancel
+                )
+                .unwrap()
+                .stdout,
+            b"default"
+        );
+
+        runner.set_not_installed();
+        assert_eq!(
+            runner.run(&repo_a, &GitOp::RevParse, timeout, &cancel),
+            Err(GitError::NotInstalled)
+        );
+        assert_eq!(
+            runner.run(&repo_b, &GitOp::RevParse, timeout, &cancel),
+            Err(GitError::NotInstalled)
+        );
+        assert_eq!(
+            runner.run(&repo_a, &GitOp::Status, timeout, &cancel),
+            Err(GitError::NotInstalled)
+        );
+        assert_eq!(
+            runner.run(
+                &repo_a,
+                &GitOp::DiffHead {
+                    repo_rel: "a.rs".to_owned(),
+                },
+                timeout,
+                &cancel
+            ),
+            Err(GitError::NotInstalled)
+        );
+    }
+
+    #[test]
+    fn fake_git_runner_respects_pre_cancel_and_supports_custom_handler_without_deadlock() {
+        let runner = FakeGitRunner::new();
+        runner.set_status(Ok(GitOutput::ok(b"ok")));
+        let pre_cancelled = AtomicBool::new(true);
+        assert_eq!(
+            runner.run(
+                Path::new(r"C:\repo"),
+                &GitOp::Status,
+                Duration::from_secs(1),
+                &pre_cancelled
+            ),
+            Err(GitError::Cancelled)
+        );
+        assert_eq!(runner.call_count(), 1);
+
+        // カスタムハンドラがブロック中でも別スレッドから call_count() を読めてデッドロックしないこと
+        let async_runner = FakeGitRunner::with_handler(|_cwd, _op, timeout, cancel| {
+            let start = std::time::Instant::now();
+            while !cancel.load(Ordering::Relaxed) {
+                if start.elapsed() >= timeout {
+                    return Err(GitError::TimedOut);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(GitError::Cancelled)
+        });
+        let worker_runner = async_runner.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let handle = std::thread::spawn(move || {
+            worker_runner.run(
+                Path::new(r"C:\repo"),
+                &GitOp::Status,
+                Duration::from_secs(2),
+                &worker_cancel,
+            )
+        });
+
+        let wait_start = std::time::Instant::now();
+        while async_runner.call_count() == 0 {
+            assert!(wait_start.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(handle.join().unwrap(), Err(GitError::Cancelled));
+
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<FakeGitRunner>();
+        let _: &dyn GitRunner = &async_runner;
     }
 }

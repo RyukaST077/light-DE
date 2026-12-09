@@ -1,9 +1,10 @@
 //! M-003 `Workers`（単位 #3 の部分集合：research R-06）。重い処理（読み込み・保存・保存先の存在確認）を
 //! UI スレッドの外で実行する。
 //!
-//! - レーン（`Lane::Io`／`Lane::Scan`）ごとに **最初の `submit` でスレッドを作る**（M-03：起動予算を使わない）。
-//!   `Scan` のスレッドは最初の検索（`Job::Find`、単位 #7）まで作られない。スタック 256 KiB、
-//!   名前 `ulide-worker-io`／`ulide-worker-scan`。待機中はチャネルの受信で止まっているだけ（CPU 0）。
+//! - レーン（`Lane::Io`／`Lane::Scan`／`Lane::Git`）ごとに **最初の `submit` でスレッドを作る**（M-03：起動予算を使わない）。
+//!   `Scan` のスレッドは最初の検索（`Job::Find`、単位 #7）まで、`Git` のスレッドは最初の Git 状態・差分要求
+//!   （単位 #21）まで作られない。スタック 256 KiB、名前 `ulide-worker-io`／`ulide-worker-scan`／`ulide-worker-git`。
+//!   待機中はチャネルの受信で止まっているだけ（CPU 0）。
 //! - ジョブは `catch_unwind` で囲み、パニックは `CoreError::Internal`（E-901）にして結果を返す。
 //! - 結果は `mpsc` に送って `UiWaker::wake()`。UI 側は `try_recv`／`drain` で空になるまで処理する（M-16）。
 //! - 取り消しは `Arc<AtomicBool>`。`load` が区切りで確認する（R-04）。取り消した読み込みは `Cancelled` を返す。
@@ -13,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -23,6 +24,9 @@ use std::time::{Duration, Instant};
 use ulide_core::CoreError;
 use ulide_core::buffer::{BufferSnapshot, Eol};
 use ulide_core::fileio::{self, Loaded, SaveJob};
+use ulide_core::git::{
+    DiffHunk, RepoOperation, RepoStatus, parse_diff_hunks, parse_rev_parse, parse_status,
+};
 use ulide_core::recovery::store::{
     BatchResult, Candidate, RestoreError, Restored, ScanResult, SnapItem, SnapOutcome, Store,
 };
@@ -30,6 +34,7 @@ use ulide_core::search::{Matches, Query, find_all};
 use ulide_core::workspace::index::{self, IndexChunk, IndexCursor, QueryResult};
 use ulide_core::workspace::{ExcludeRules, NodeId, natural};
 use ulide_platform::fs::{DirEntry, FileStat, FsOps, Recycle, RecycleOutcome, SaveOutcome};
+use ulide_platform::git::{GitError, GitOp, GitRunner, NoGitRunner};
 use ulide_platform::ui::UiWaker;
 use ulide_platform::watch::WatchEvent;
 use ulide_platform::{ErrorKind, PlatformError};
@@ -42,6 +47,8 @@ const PROGRESS_MIN_TOTAL: u64 = 1_000_000;
 const PROGRESS_STEP: u64 = 1024 * 1024;
 /// `shutdown` が待つ最大の時間（M-003：1 秒）。
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
+/// Git コマンド 1 回あたりのタイムアウト（単位 #21：5 秒）。
+pub const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// ジョブを実行するレーン（M-003 §4.1）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +57,8 @@ pub enum Lane {
     Io,
     /// 列挙・名前一覧・検索（単位 #7 の `Find` が最初の利用者。スレッドは最初の `Find` で作る）
     Scan,
+    /// Git の状態・差分取得（単位 #21。最初の Git ジョブまでスレッドを作らない）
+    Git,
 }
 
 impl Lane {
@@ -57,6 +66,7 @@ impl Lane {
         match self {
             Lane::Io => 0,
             Lane::Scan => 1,
+            Lane::Git => 2,
         }
     }
 
@@ -64,8 +74,20 @@ impl Lane {
         match self {
             Lane::Io => "ulide-worker-io",
             Lane::Scan => "ulide-worker-scan",
+            Lane::Git => "ulide-worker-git",
         }
     }
+}
+
+/// `Job::GitStatus` の結果種別（単位 #21）。
+#[derive(Debug)]
+pub enum GitStatusOutcome {
+    Ready(Box<RepoStatus>),
+    NotARepo,
+    NotInstalled,
+    TimedOut,
+    Cancelled,
+    Failed,
 }
 
 /// `Job::CreateEntry` が作るものの種類（単位 #9）。
@@ -224,6 +246,25 @@ pub enum Job {
         store: Arc<Mutex<Store>>,
         job: RecoveryJob,
     },
+    /// Git リポジトリ検出・状態取得（`Lane::Git` 固定、単位 #21）。結果は `Notify::GitStatus`。
+    GitStatus {
+        req: u64,
+        repo_gen: u64,
+        ws_root: PathBuf,
+        manual: bool,
+        known_repo: Option<(PathBuf, PathBuf, String)>,
+        cancel: Arc<AtomicBool>,
+    },
+    /// ガター行差分の取得（`Lane::Git` 固定、単位 #21）。結果は `Notify::GitDiff`。
+    GitDiff {
+        req: u64,
+        repo_gen: u64,
+        tab: u32,
+        doc_rev: u64,
+        repo_root: PathBuf,
+        repo_rel: String,
+        cancel: Arc<AtomicBool>,
+    },
     Shutdown,
 }
 
@@ -319,6 +360,23 @@ pub enum Notify {
     },
     /// 退避ストアの結果（単位 #11）。
     Recovery(RecoveryNote),
+    /// Git 状態取得の結果（単位 #21）。
+    GitStatus {
+        req: u64,
+        repo_gen: u64,
+        manual: bool,
+        outcome: GitStatusOutcome,
+        runner_calls: u64,
+    },
+    /// ガター行差分取得の結果（単位 #21）。
+    GitDiff {
+        req: u64,
+        repo_gen: u64,
+        tab: u32,
+        doc_rev: u64,
+        hunks: Option<Vec<DiffHunk>>,
+        runner_calls: u64,
+    },
 }
 
 /// ワーカーのスレッド 1 本（レーン 1 つ）。
@@ -331,11 +389,12 @@ struct LaneThread {
 pub struct Workers {
     fs: Arc<dyn FsOps>,
     recycle: Arc<dyn Recycle>,
+    git: Arc<Mutex<Arc<dyn GitRunner>>>,
     waker: Arc<dyn UiWaker>,
     tx: Sender<Notify>,
     rx: Receiver<Notify>,
-    lanes: [Option<LaneThread>; 2],
-    /// 読み込み・検索中の依頼の取り消しフラグ（`req` → フラグ）。結果を受け取ったら外す。
+    lanes: [Option<LaneThread>; 3],
+    /// 読み込み・検索・Git 実行中の依頼の取り消しフラグ（`req` → フラグ）。結果を受け取ったら外す。
     cancels: HashMap<u64, Arc<AtomicBool>>,
 }
 
@@ -346,12 +405,24 @@ impl Workers {
         Self {
             fs,
             recycle,
+            git: Arc::new(Mutex::new(Arc::new(NoGitRunner))),
             waker,
             tx,
             rx,
-            lanes: [None, None],
+            lanes: [None, None, None],
             cancels: HashMap::new(),
         }
+    }
+
+    /// `GitRunner` を差し替えた `Workers` を返す（ビルダー形式、単位 #21）。
+    pub fn with_git_runner(self, runner: Arc<dyn GitRunner>) -> Self {
+        *self.git.lock().unwrap_or_else(|e| e.into_inner()) = runner;
+        self
+    }
+
+    /// 実行に使用する `GitRunner` を差し替える（`Lane::Git` 起動後でも次回ジョブから反映される）。
+    pub fn set_git_runner(&mut self, runner: Arc<dyn GitRunner>) {
+        *self.git.lock().unwrap_or_else(|e| e.into_inner()) = runner;
     }
 
     /// そのレーンのスレッドが作られているか（テスト・probe 用）。
@@ -369,6 +440,11 @@ impl Workers {
         self.submit(Lane::Io, job);
     }
 
+    /// `Git` レーンへ依頼する（単位 #21）。
+    pub fn submit_git(&mut self, job: Job) {
+        self.submit(Lane::Git, job);
+    }
+
     /// ジョブを待ち行列に入れる。UI スレッドは待たない。レーンのスレッドが無ければここで作る（M-003 §4.1）。
     /// スレッドを作れない・送れないときは、そのジョブの結果を `CoreError::Internal` で返す。
     pub fn submit(&mut self, lane: Lane, job: Job) {
@@ -376,13 +452,19 @@ impl Workers {
             Job::StatTabs { .. } => Lane::Io,
             Job::ClassifyPaths { .. } => Lane::Scan,
             Job::Recovery { .. } => Lane::Io,
+            Job::GitStatus { .. } | Job::GitDiff { .. } => Lane::Git,
             _ => lane,
         };
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = match &job {
+            Job::GitStatus { cancel, .. } | Job::GitDiff { cancel, .. } => cancel.clone(),
+            _ => Arc::new(AtomicBool::new(false)),
+        };
         if let Job::Load { req, .. }
         | Job::Find { req, .. }
         | Job::ListDir { req, .. }
-        | Job::IndexSlice { req, .. } = &job
+        | Job::IndexSlice { req, .. }
+        | Job::GitStatus { req, .. }
+        | Job::GitDiff { req, .. } = &job
         {
             self.cancels.insert(*req, cancel.clone());
         }
@@ -402,17 +484,27 @@ impl Workers {
         let (jtx, jrx) = mpsc::channel::<(Job, Arc<AtomicBool>)>();
         let fs = self.fs.clone();
         let recycle = self.recycle.clone();
+        let git = self.git.clone();
         let waker = self.waker.clone();
         let tx = self.tx.clone();
         let handle = Builder::new()
             .name(lane.thread_name().to_string())
             .stack_size(WORKER_STACK)
-            .spawn(move || worker_loop(&jrx, fs.as_ref(), recycle.as_ref(), &tx, waker.as_ref()))
+            .spawn(move || {
+                worker_loop(
+                    &jrx,
+                    fs.as_ref(),
+                    recycle.as_ref(),
+                    git.as_ref(),
+                    &tx,
+                    waker.as_ref(),
+                );
+            })
             .ok()?;
         Some(LaneThread { tx: jtx, handle })
     }
 
-    /// 読み込み・検索を取り消す（M-003 §4.2）。実行中なら `load` が区切りで気づき `Cancelled` を返す
+    /// 読み込み・検索・Git 実行を取り消す（M-003 §4.2）。実行中なら区切りで気づき `Cancelled` を返す
     /// （検索は `result: None`）。未着手でも開始時に気づく。無い `req` は無視。
     pub fn cancel(&mut self, req: u64) {
         if let Some(flag) = self.cancels.get(&req) {
@@ -428,7 +520,9 @@ impl Workers {
         | Notify::DirListed {
             req, last: true, ..
         }
-        | Notify::IndexChunk { req, .. } = &n
+        | Notify::IndexChunk { req, .. }
+        | Notify::GitStatus { req, .. }
+        | Notify::GitDiff { req, .. } = &n
         {
             self.cancels.remove(req);
         }
@@ -440,8 +534,13 @@ impl Workers {
         std::iter::from_fn(|| self.try_recv()).collect()
     }
 
-    /// 全レーンへ `Shutdown` を送り、最大 1 秒だけ終了を待つ。間に合わなければ切り離す（待たない）。
+    /// 進行中の取り消し可能なジョブをキャンセルし、全レーンへ `Shutdown` を送って最大 1 秒だけ終了を待つ。
+    /// 間に合わなければ切り離す（待たない）。
     pub fn shutdown(&mut self) {
+        for flag in self.cancels.values() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.cancels.clear();
         let mut threads: Vec<LaneThread> = self.lanes.iter_mut().filter_map(Option::take).collect();
         for t in &threads {
             let _ = t.tx.send((Job::Shutdown, Arc::new(AtomicBool::new(false))));
@@ -481,6 +580,7 @@ fn worker_loop(
     jobs: &Receiver<(Job, Arc<AtomicBool>)>,
     fs: &dyn FsOps,
     recycle: &dyn Recycle,
+    git: &Mutex<Arc<dyn GitRunner>>,
     tx: &Sender<Notify>,
     waker: &dyn UiWaker,
 ) {
@@ -490,7 +590,9 @@ fn worker_loop(
         }
         // `catch_unwind` の後は結果（または Internal）だけを使い、パニックしたジョブの状態は捨てる。
         let note = catch_unwind(AssertUnwindSafe(|| {
-            run_entry_job(&job, fs, recycle).or_else(|| run_job(&job, fs, &cancel, tx, waker))
+            run_git_job(&job, fs, git)
+                .or_else(|| run_entry_job(&job, fs, recycle))
+                .or_else(|| run_job(&job, fs, &cancel, tx, waker))
         }))
         .unwrap_or_else(|_| internal_result(&job));
         if let Some(n) = note {
@@ -616,6 +718,32 @@ fn internal_result(job: &Job) -> Option<Notify> {
             // 結果を持たないジョブ（`Finish`）は、失敗しても何も返さない。
             RecoveryJob::Finish { .. } => return None,
         })),
+        Job::GitStatus {
+            req,
+            repo_gen,
+            manual,
+            ..
+        } => Some(Notify::GitStatus {
+            req: *req,
+            repo_gen: *repo_gen,
+            manual: *manual,
+            outcome: GitStatusOutcome::Failed,
+            runner_calls: 0,
+        }),
+        Job::GitDiff {
+            req,
+            repo_gen,
+            tab,
+            doc_rev,
+            ..
+        } => Some(Notify::GitDiff {
+            req: *req,
+            repo_gen: *repo_gen,
+            tab: *tab,
+            doc_rev: *doc_rev,
+            hunks: None,
+            runner_calls: 0,
+        }),
         Job::Shutdown => None,
     }
 }
@@ -783,13 +911,182 @@ fn run_job(
             result: index::query_chunks(chunks, term, index::CANDIDATE_LIMIT),
         }),
         Job::Recovery { store, job } => run_recovery(store, job),
-        // ファイル操作のジョブは `run_entry_job`（`worker_loop` が先に呼ぶ）。
+        // ファイル操作・Git 操作のジョブはそれぞれ `run_entry_job` / `run_git_job`（`worker_loop` が先に呼ぶ）。
         Job::CreateEntry { .. }
         | Job::RenameEntry { .. }
         | Job::RecycleEntry { .. }
         | Job::DeletePermanent { .. }
         | Job::VerifyRemoved { .. }
+        | Job::GitStatus { .. }
+        | Job::GitDiff { .. }
         | Job::Shutdown => None,
+    }
+}
+
+/// Git 操作のジョブ（単位 #21）。他のジョブなら `None`。
+fn run_git_job(job: &Job, fs: &dyn FsOps, git: &Mutex<Arc<dyn GitRunner>>) -> Option<Notify> {
+    match job {
+        Job::GitStatus {
+            req,
+            repo_gen,
+            ws_root,
+            manual,
+            known_repo,
+            cancel,
+        } => {
+            let runner = git.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let (outcome, runner_calls) =
+                run_git_status(fs, runner.as_ref(), ws_root, known_repo.as_ref(), cancel);
+            Some(Notify::GitStatus {
+                req: *req,
+                repo_gen: *repo_gen,
+                manual: *manual,
+                outcome,
+                runner_calls,
+            })
+        }
+        Job::GitDiff {
+            req,
+            repo_gen,
+            tab,
+            doc_rev,
+            repo_root,
+            repo_rel,
+            cancel,
+        } => {
+            let runner = git.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let (hunks, runner_calls) = run_git_diff(runner.as_ref(), repo_root, repo_rel, cancel);
+            Some(Notify::GitDiff {
+                req: *req,
+                repo_gen: *repo_gen,
+                tab: *tab,
+                doc_rev: *doc_rev,
+                hunks,
+                runner_calls,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn map_git_error(err: GitError) -> GitStatusOutcome {
+    match err {
+        GitError::NotInstalled => GitStatusOutcome::NotInstalled,
+        GitError::TimedOut => GitStatusOutcome::TimedOut,
+        GitError::Cancelled => GitStatusOutcome::Cancelled,
+        GitError::Failed(_) => GitStatusOutcome::Failed,
+    }
+}
+
+fn git_path_exists(fs: &dyn FsOps, path: &Path) -> bool {
+    fs.stat(path).is_ok_and(|st| st.exists)
+}
+
+/// `git_dir` 内の標準状態ファイル／ディレクトリから進行中操作を判定する（追加の git プロセスなし：R-02）。
+fn detect_repo_operation(fs: &dyn FsOps, git_dir: &Path) -> RepoOperation {
+    if git_path_exists(fs, &git_dir.join("rebase-merge"))
+        || git_path_exists(fs, &git_dir.join("rebase-apply"))
+    {
+        RepoOperation::Rebase
+    } else if git_path_exists(fs, &git_dir.join("MERGE_HEAD")) {
+        RepoOperation::Merge
+    } else if git_path_exists(fs, &git_dir.join("CHERRY_PICK_HEAD")) {
+        RepoOperation::CherryPick
+    } else if git_path_exists(fs, &git_dir.join("REVERT_HEAD")) {
+        RepoOperation::Revert
+    } else {
+        RepoOperation::None
+    }
+}
+
+fn run_git_status(
+    fs: &dyn FsOps,
+    runner: &dyn GitRunner,
+    ws_root: &Path,
+    known_repo: Option<&(PathBuf, PathBuf, String)>,
+    cancel: &AtomicBool,
+) -> (GitStatusOutcome, u64) {
+    let mut runner_calls = 0u64;
+    if cancel.load(Ordering::Relaxed) {
+        return (GitStatusOutcome::Cancelled, runner_calls);
+    }
+
+    let (repo_root, git_dir, ws_prefix) = if let Some(known) = known_repo {
+        known.clone()
+    } else {
+        runner_calls += 1;
+        match runner.run(ws_root, &GitOp::RevParse, GIT_TIMEOUT, cancel) {
+            Ok(out) => {
+                if out.exit_code != 0 {
+                    return (GitStatusOutcome::NotARepo, runner_calls);
+                }
+                let Some(parsed) = parse_rev_parse(&out.stdout, ws_root) else {
+                    return (GitStatusOutcome::NotARepo, runner_calls);
+                };
+                parsed
+            }
+            Err(err) => return (map_git_error(err), runner_calls),
+        }
+    };
+
+    if cancel.load(Ordering::Relaxed) {
+        return (GitStatusOutcome::Cancelled, runner_calls);
+    }
+
+    let operation = detect_repo_operation(fs, &git_dir);
+
+    runner_calls += 1;
+    match runner.run(&repo_root, &GitOp::Status, GIT_TIMEOUT, cancel) {
+        Ok(out) if out.exit_code == 0 => {
+            let status = parse_status(
+                &out.stdout,
+                repo_root,
+                git_dir,
+                &ws_prefix,
+                operation,
+                out.truncated,
+            );
+            (GitStatusOutcome::Ready(Box::new(status)), runner_calls)
+        }
+        Ok(_) => {
+            if known_repo.is_some() {
+                if cancel.load(Ordering::Relaxed) {
+                    return (GitStatusOutcome::Cancelled, runner_calls);
+                }
+                runner_calls += 1;
+                match runner.run(ws_root, &GitOp::RevParse, GIT_TIMEOUT, cancel) {
+                    Ok(out) => {
+                        if out.exit_code != 0 || parse_rev_parse(&out.stdout, ws_root).is_none() {
+                            (GitStatusOutcome::NotARepo, runner_calls)
+                        } else {
+                            (GitStatusOutcome::Failed, runner_calls)
+                        }
+                    }
+                    Err(err) => (map_git_error(err), runner_calls),
+                }
+            } else {
+                (GitStatusOutcome::Failed, runner_calls)
+            }
+        }
+        Err(err) => (map_git_error(err), runner_calls),
+    }
+}
+
+fn run_git_diff(
+    runner: &dyn GitRunner,
+    repo_root: &Path,
+    repo_rel: &str,
+    cancel: &AtomicBool,
+) -> (Option<Vec<DiffHunk>>, u64) {
+    if cancel.load(Ordering::Relaxed) {
+        return (None, 0);
+    }
+    let op = GitOp::DiffHead {
+        repo_rel: repo_rel.to_owned(),
+    };
+    match runner.run(repo_root, &op, GIT_TIMEOUT, cancel) {
+        Ok(out) if out.exit_code == 0 => (Some(parse_diff_hunks(&out.stdout)), 1),
+        _ => (None, 1),
     }
 }
 
@@ -909,13 +1206,11 @@ fn list_dir_job(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
-    use std::sync::Mutex;
     use ulide_core::buffer::Buffer;
-    use ulide_platform::ErrorKind;
-    use ulide_platform::PlatformError;
-    use ulide_platform::fake::{FakeFs, FakeOp, FakeRecycle, FakeWaker};
+    use ulide_core::git::{FileStatus, HunkKind};
+    use ulide_platform::fake::{FakeFs, FakeGitRunner, FakeOp, FakeRecycle, FakeWaker};
     use ulide_platform::fs::{Baseline, FileRead};
+    use ulide_platform::git::GitOutput;
 
     fn p() -> PathBuf {
         PathBuf::from("C:/t/a.txt")
@@ -949,10 +1244,12 @@ mod tests {
         let (fs, _wk, mut w) = setup();
         assert!(!w.is_started(Lane::Io));
         assert!(!w.is_started(Lane::Scan));
+        assert!(!w.is_started(Lane::Git));
         fs.put(p(), b"x".to_vec());
         w.submit_io(Job::Stat { req: 1, path: p() });
         assert!(w.is_started(Lane::Io));
         assert!(!w.is_started(Lane::Scan), "Scan は作らない");
+        assert!(!w.is_started(Lane::Git), "Git は作らない");
         let _ = wait_one(&mut w);
     }
 
@@ -2185,5 +2482,601 @@ mod tests {
         ));
         assert!(w.is_started(Lane::Io));
         assert!(!w.is_started(Lane::Scan));
+    }
+
+    // ---- 単位 #21（T010）：遅延起動レーン Lane::Git と GitStatus / GitDiff ----
+
+    fn setup_git() -> (Arc<FakeFs>, Arc<FakeWaker>, Arc<FakeGitRunner>, Workers) {
+        let fs = Arc::new(FakeFs::new());
+        let waker = Arc::new(FakeWaker::default());
+        let runner = Arc::new(FakeGitRunner::new());
+        let w = Workers::new(
+            fs.clone(),
+            Arc::new(FakeRecycle::new(fs.clone())),
+            waker.clone(),
+        )
+        .with_git_runner(runner.clone());
+        (fs, waker, runner, w)
+    }
+
+    #[test]
+    fn git_lane_is_lazy_routes_strictly_and_defaults_to_not_installed() {
+        let (fs, _wk, mut w) = setup();
+        fs.put(p(), b"x".to_vec());
+        w.submit_io(Job::Stat { req: 1, path: p() });
+        let _ = wait_one(&mut w);
+        let (find, _) = find_job(2, 0, "abc", "a", 10);
+        w.submit(Lane::Scan, find);
+        let _ = wait_one(&mut w);
+        assert!(w.is_started(Lane::Io));
+        assert!(w.is_started(Lane::Scan));
+        assert!(!w.is_started(Lane::Git), "Git ジョブ前は起動しない");
+
+        // `Lane::Io` を渡しても `Lane::Git` へ強制ルーティングされ、既定の NoGitRunner は NotInstalled を返す。
+        w.submit(
+            Lane::Io,
+            Job::GitStatus {
+                req: 3,
+                repo_gen: 1,
+                ws_root: PathBuf::from(r"C:\repo"),
+                manual: true,
+                known_repo: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        assert!(w.is_started(Lane::Git));
+        match wait_one(&mut w) {
+            Notify::GitStatus {
+                req: 3,
+                repo_gen: 1,
+                manual: true,
+                outcome: GitStatusOutcome::NotInstalled,
+                runner_calls: 1,
+            } => {}
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(w.cancels.is_empty());
+    }
+
+    #[test]
+    fn git_status_happy_path_runs_rev_parse_status_and_detects_merge_head() {
+        let (fs, waker, runner, mut w) = setup_git();
+        let ws_root = PathBuf::from(r"C:\repo");
+        runner.set_rev_parse(Ok(GitOutput::ok(b"C:/repo\n.git\n\n")));
+        let status_bytes = concat!(
+            "# branch.oid 0123456789abcdef\0",
+            "# branch.head main\0",
+            "# branch.ab +2 -1\0",
+            "1 .M N... 100644 100644 100644 1111111 2222222 src/main.rs\0",
+        );
+        runner.set_status(Ok(GitOutput::ok(status_bytes.as_bytes())));
+        fs.put(r"C:\repo\.git\MERGE_HEAD", "deadbeef");
+
+        w.submit_git(Job::GitStatus {
+            req: 10,
+            repo_gen: 4,
+            ws_root: ws_root.clone(),
+            manual: false,
+            known_repo: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(w.is_started(Lane::Git));
+        assert!(!w.is_started(Lane::Io));
+        assert!(!w.is_started(Lane::Scan));
+
+        match wait_one(&mut w) {
+            Notify::GitStatus {
+                req: 10,
+                repo_gen: 4,
+                manual: false,
+                outcome: GitStatusOutcome::Ready(status),
+                runner_calls: 2,
+            } => {
+                assert_eq!(status.repo_root, ws_root);
+                assert_eq!(status.git_dir, PathBuf::from(r"C:\repo\.git"));
+                assert_eq!(status.ws_prefix, "");
+                assert_eq!(status.branch.name, "main");
+                assert_eq!(status.branch.ahead, 2);
+                assert_eq!(status.branch.behind, 1);
+                assert_eq!(status.branch.operation, RepoOperation::Merge);
+                assert_eq!(status.dirty_count, 1);
+                assert_eq!(
+                    status.file_status("src/main.rs"),
+                    Some(FileStatus::Modified)
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(waker.wake_count() >= 1);
+        assert!(w.cancels.is_empty());
+        assert_eq!(
+            runner.calls(),
+            vec![(ws_root.clone(), GitOp::RevParse), (ws_root, GitOp::Status),]
+        );
+    }
+
+    #[test]
+    fn detect_repo_operation_respects_priority_and_nonexistent_files() {
+        let fs = FakeFs::new();
+        let git_dir = PathBuf::from(r"C:\repo\.git");
+        assert_eq!(detect_repo_operation(&fs, &git_dir), RepoOperation::None);
+
+        fs.put(r"C:\repo\.git\REVERT_HEAD", "1");
+        assert_eq!(detect_repo_operation(&fs, &git_dir), RepoOperation::Revert);
+
+        fs.put(r"C:\repo\.git\CHERRY_PICK_HEAD", "2");
+        assert_eq!(
+            detect_repo_operation(&fs, &git_dir),
+            RepoOperation::CherryPick
+        );
+
+        fs.put(r"C:\repo\.git\MERGE_HEAD", "3");
+        assert_eq!(detect_repo_operation(&fs, &git_dir), RepoOperation::Merge);
+
+        fs.put_dir(r"C:\repo\.git\rebase-apply");
+        assert_eq!(detect_repo_operation(&fs, &git_dir), RepoOperation::Rebase);
+
+        fs.remove(Path::new(r"C:\repo\.git\rebase-apply"));
+        fs.put_dir(r"C:\repo\.git\rebase-merge");
+        assert_eq!(detect_repo_operation(&fs, &git_dir), RepoOperation::Rebase);
+    }
+
+    #[test]
+    fn git_status_known_repo_skips_rev_parse_and_rechecks_when_status_fails() {
+        let (_fs, _wk, runner, mut w) = setup_git();
+        let repo_root = PathBuf::from(r"C:\repo");
+        let git_dir = PathBuf::from(r"C:\repo\.git");
+        let known = (repo_root.clone(), git_dir.clone(), String::new());
+        runner.set_status(Ok(GitOutput::ok(b"# branch.head dev\0")));
+
+        w.submit_git(Job::GitStatus {
+            req: 20,
+            repo_gen: 2,
+            ws_root: repo_root.clone(),
+            manual: false,
+            known_repo: Some(known.clone()),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        match wait_one(&mut w) {
+            Notify::GitStatus {
+                req: 20,
+                outcome: GitStatusOutcome::Ready(status),
+                runner_calls: 1,
+                ..
+            } => assert_eq!(status.branch.name, "dev"),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(runner.calls(), vec![(repo_root.clone(), GitOp::Status)]);
+        runner.clear_calls();
+
+        // `.git` が消えた等で `status` が非 0 のときは `rev-parse` で再確認し `NotARepo` にする。
+        runner.set_status(Ok(GitOutput {
+            exit_code: 128,
+            stdout: Vec::new(),
+            truncated: false,
+        }));
+        runner.set_rev_parse(Ok(GitOutput {
+            exit_code: 128,
+            stdout: Vec::new(),
+            truncated: false,
+        }));
+        w.submit_git(Job::GitStatus {
+            req: 21,
+            repo_gen: 2,
+            ws_root: repo_root.clone(),
+            manual: true,
+            known_repo: Some(known.clone()),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitStatus {
+                req: 21,
+                outcome: GitStatusOutcome::NotARepo,
+                runner_calls: 2,
+                ..
+            }
+        ));
+
+        // `rev-parse` は通るが `status` が失敗するときは `Failed`。
+        runner.set_rev_parse(Ok(GitOutput::ok(b"C:/repo\n.git\n\n")));
+        w.submit_git(Job::GitStatus {
+            req: 22,
+            repo_gen: 2,
+            ws_root: repo_root,
+            manual: false,
+            known_repo: Some(known),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitStatus {
+                req: 22,
+                outcome: GitStatusOutcome::Failed,
+                runner_calls: 2,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn git_status_reports_not_a_repo_not_installed_timed_out_failed_and_cancelled() {
+        let (_fs, _wk, runner, mut w) = setup_git();
+        let ws = PathBuf::from(r"C:\plain");
+
+        // 1. NotARepo（FakeGitRunner の既定は exit_code 128）
+        w.submit_git(Job::GitStatus {
+            req: 30,
+            repo_gen: 1,
+            ws_root: ws.clone(),
+            manual: false,
+            known_repo: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitStatus {
+                req: 30,
+                outcome: GitStatusOutcome::NotARepo,
+                runner_calls: 1,
+                ..
+            }
+        ));
+
+        // 2. Cancelled（開始前に取り消し済み → runner を呼ばない）
+        runner.clear_calls();
+        w.submit_git(Job::GitStatus {
+            req: 31,
+            repo_gen: 1,
+            ws_root: ws.clone(),
+            manual: false,
+            known_repo: None,
+            cancel: Arc::new(AtomicBool::new(true)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitStatus {
+                req: 31,
+                outcome: GitStatusOutcome::Cancelled,
+                runner_calls: 0,
+                ..
+            }
+        ));
+        assert_eq!(runner.call_count(), 0);
+
+        // 3. TimedOut
+        runner.set_rev_parse(Err(GitError::TimedOut));
+        w.submit_git(Job::GitStatus {
+            req: 32,
+            repo_gen: 1,
+            ws_root: ws.clone(),
+            manual: false,
+            known_repo: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitStatus {
+                req: 32,
+                outcome: GitStatusOutcome::TimedOut,
+                runner_calls: 1,
+                ..
+            }
+        ));
+
+        // 4. Failed
+        runner.set_rev_parse(Err(GitError::Failed(5)));
+        w.submit_git(Job::GitStatus {
+            req: 33,
+            repo_gen: 1,
+            ws_root: ws.clone(),
+            manual: false,
+            known_repo: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitStatus {
+                req: 33,
+                outcome: GitStatusOutcome::Failed,
+                runner_calls: 1,
+                ..
+            }
+        ));
+
+        // 5. NotInstalled（`set_git_runner` で起動後に差し替えても反映される）
+        let fresh = Arc::new(FakeGitRunner::new());
+        fresh.set_not_installed();
+        w.set_git_runner(fresh);
+        w.submit_git(Job::GitStatus {
+            req: 34,
+            repo_gen: 1,
+            ws_root: ws,
+            manual: true,
+            known_repo: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitStatus {
+                req: 34,
+                manual: true,
+                outcome: GitStatusOutcome::NotInstalled,
+                runner_calls: 1,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn git_diff_parses_hunks_and_handles_cancel_and_errors() {
+        let (_fs, _wk, runner, mut w) = setup_git();
+        let repo = PathBuf::from(r"C:\repo");
+        let diff_out = concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "@@ -2,0 +3,2 @@\n",
+            "+added1\n",
+            "+added2\n",
+            "@@ -10 +12 @@\n",
+            "-old\n",
+            "+new\n",
+            "@@ -20,2 +21,0 @@\n",
+            "-del1\n",
+            "-del2\n",
+        );
+        runner.set_diff("src/lib.rs", Ok(GitOutput::ok(diff_out.as_bytes())));
+
+        // `Lane::Scan` を指定しても `Lane::Git` へルーティングされる。
+        w.submit(
+            Lane::Scan,
+            Job::GitDiff {
+                req: 40,
+                repo_gen: 3,
+                tab: 7,
+                doc_rev: 11,
+                repo_root: repo.clone(),
+                repo_rel: "src/lib.rs".to_owned(),
+                cancel: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        assert!(w.is_started(Lane::Git));
+        assert!(!w.is_started(Lane::Scan));
+        match wait_one(&mut w) {
+            Notify::GitDiff {
+                req: 40,
+                repo_gen: 3,
+                tab: 7,
+                doc_rev: 11,
+                hunks: Some(hunks),
+                runner_calls: 1,
+            } => {
+                assert_eq!(
+                    hunks,
+                    vec![
+                        DiffHunk {
+                            kind: HunkKind::Added,
+                            start: 2,
+                            count: 2,
+                        },
+                        DiffHunk {
+                            kind: HunkKind::Modified,
+                            start: 11,
+                            count: 1,
+                        },
+                        DiffHunk {
+                            kind: HunkKind::Deleted,
+                            start: 21,
+                            count: 0,
+                        },
+                    ]
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // 実行エラー時は `hunks: None`（`runner_calls: 1`）。
+        runner.set_diff("src/err.rs", Err(GitError::TimedOut));
+        w.submit_git(Job::GitDiff {
+            req: 41,
+            repo_gen: 3,
+            tab: 7,
+            doc_rev: 12,
+            repo_root: repo.clone(),
+            repo_rel: "src/err.rs".to_owned(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitDiff {
+                req: 41,
+                hunks: None,
+                runner_calls: 1,
+                ..
+            }
+        ));
+
+        // 終了コード非 0 でも `hunks: None`（`runner_calls: 1`）。
+        runner.set_diff(
+            "src/nonzero.rs",
+            Ok(GitOutput {
+                exit_code: 128,
+                stdout: b"@@ -1 +1 @@\n".to_vec(),
+                truncated: false,
+            }),
+        );
+        w.submit_git(Job::GitDiff {
+            req: 42,
+            repo_gen: 3,
+            tab: 7,
+            doc_rev: 13,
+            repo_root: repo.clone(),
+            repo_rel: "src/nonzero.rs".to_owned(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitDiff {
+                req: 42,
+                hunks: None,
+                runner_calls: 1,
+                ..
+            }
+        ));
+
+        // 開始前キャンセル時は `hunks: None` かつ `runner_calls: 0`。
+        runner.clear_calls();
+        w.submit_git(Job::GitDiff {
+            req: 43,
+            repo_gen: 3,
+            tab: 7,
+            doc_rev: 14,
+            repo_root: repo,
+            repo_rel: "src/lib.rs".to_owned(),
+            cancel: Arc::new(AtomicBool::new(true)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitDiff {
+                req: 43,
+                hunks: None,
+                runner_calls: 0,
+                ..
+            }
+        ));
+        assert_eq!(runner.call_count(), 0);
+        assert!(w.cancels.is_empty());
+    }
+
+    struct PanickyGitRunner;
+    impl GitRunner for PanickyGitRunner {
+        fn run(
+            &self,
+            _cwd: &Path,
+            _op: &GitOp,
+            _timeout: Duration,
+            _cancel: &AtomicBool,
+        ) -> Result<GitOutput, GitError> {
+            panic!("git boom (expected in test)");
+        }
+    }
+
+    #[test]
+    fn git_panic_becomes_failed_or_none_and_worker_survives() {
+        let (_fs, _wk, mut w) = setup();
+        w.set_git_runner(Arc::new(PanickyGitRunner));
+        w.submit_git(Job::GitStatus {
+            req: 50,
+            repo_gen: 1,
+            ws_root: PathBuf::from(r"C:\repo"),
+            manual: true,
+            known_repo: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitStatus {
+                req: 50,
+                repo_gen: 1,
+                manual: true,
+                outcome: GitStatusOutcome::Failed,
+                runner_calls: 0,
+            }
+        ));
+        w.submit_git(Job::GitDiff {
+            req: 51,
+            repo_gen: 1,
+            tab: 2,
+            doc_rev: 9,
+            repo_root: PathBuf::from(r"C:\repo"),
+            repo_rel: "a.rs".to_owned(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitDiff {
+                req: 51,
+                repo_gen: 1,
+                tab: 2,
+                doc_rev: 9,
+                hunks: None,
+                runner_calls: 0,
+            }
+        ));
+
+        // 差し替え後も同じワーカーで次のジョブを処理できる。
+        let ok_runner = Arc::new(FakeGitRunner::new());
+        ok_runner.set_rev_parse(Ok(GitOutput::ok(b"C:/repo\n.git\n\n")));
+        ok_runner.set_status(Ok(GitOutput::ok(b"# branch.head main\0")));
+        w.set_git_runner(ok_runner);
+        w.submit_git(Job::GitStatus {
+            req: 52,
+            repo_gen: 2,
+            ws_root: PathBuf::from(r"C:\repo"),
+            manual: false,
+            known_repo: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitStatus {
+                req: 52,
+                outcome: GitStatusOutcome::Ready(_),
+                runner_calls: 2,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn shutdown_cancels_in_flight_git_job_and_joins_cleanly() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_in = entered.clone();
+        let runner = Arc::new(FakeGitRunner::with_handler(
+            move |_cwd, _op, timeout, cancel| {
+                entered_in.store(true, Ordering::SeqCst);
+                let start = Instant::now();
+                while !cancel.load(Ordering::Relaxed) {
+                    if start.elapsed() >= timeout {
+                        return Err(GitError::TimedOut);
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(GitError::Cancelled)
+            },
+        ));
+        let fs = Arc::new(FakeFs::new());
+        let mut w = Workers::new(
+            fs.clone(),
+            Arc::new(FakeRecycle::new(fs)),
+            Arc::new(FakeWaker::default()),
+        )
+        .with_git_runner(runner);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        w.submit_git(Job::GitStatus {
+            req: 60,
+            repo_gen: 1,
+            ws_root: PathBuf::from(r"C:\repo"),
+            manual: false,
+            known_repo: None,
+            cancel: cancel.clone(),
+        });
+        let wait_start = Instant::now();
+        while !entered.load(Ordering::SeqCst) {
+            assert!(wait_start.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let t = Instant::now();
+        w.shutdown();
+        assert!(
+            cancel.load(Ordering::Relaxed),
+            "shutdown が取り消しを立てる"
+        );
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "キャンセルにより即座に終了・join する"
+        );
+        assert!(!w.is_started(Lane::Git));
     }
 }

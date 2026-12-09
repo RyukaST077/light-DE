@@ -23,7 +23,7 @@ use ulide_ui::overlays::find_bar::{FindAction, FindBar, FindInit, FindMode, Find
 use ulide_ui::{Area, NOTICE_MS, Notice};
 
 use crate::controller::{AppHandler, AppState};
-use crate::workers::{Job, Lane, Workers};
+use crate::workers::{Job, Lane};
 
 /// 前回の検索語・置換語・大文字小文字の区別（セッション中だけ：A-005）。バーを閉じても残る。
 /// 起動時は空の `String` 2 つだけ（原則 III）。
@@ -257,30 +257,38 @@ pub(crate) fn on_timer(h: &mut AppHandler, win: &dyn Window) {
 /// アクティブなタブの今の内容の写し（`BufferSnapshot`：rope の参照を増やすだけ）を `Lane::Scan` へ出す。
 /// 前の依頼は取り消す（F09）。ワーカーは最初の依頼で作る。
 fn submit_find(st: &mut AppState, win: &dyn Window) {
-    let (Some(bar), Some(tab)) = (st.find.as_mut(), st.tabs.active()) else {
-        return;
+    let (tab_id, snapshot, query, prev_req) = {
+        let (Some(bar), Some(tab)) = (st.find.as_mut(), st.tabs.active()) else {
+            return;
+        };
+        if bar.state.query.text.is_empty() {
+            bar.state.pending = false;
+            return;
+        }
+        (
+            tab.id.0,
+            tab.editor.buffer.snapshot(),
+            bar.state.query.clone(),
+            bar.req,
+        )
     };
-    if bar.state.query.text.is_empty() {
-        bar.state.pending = false;
-        return;
-    }
-    let workers = st
-        .workers
-        .get_or_insert_with(|| Workers::new(st.fs.clone(), st.recycle.clone(), win.waker()));
-    if bar.req != 0 {
-        workers.cancel(bar.req);
-    }
     st.find_job.seq += 1;
     let req = FIND_REQ_BASE + st.find_job.seq;
-    bar.req = req;
-    bar.state.pending = true;
+    if let Some(bar) = st.find.as_mut() {
+        bar.req = req;
+        bar.state.pending = true;
+    }
+    let workers = st.ensure_workers(win);
+    if prev_req != 0 {
+        workers.cancel(prev_req);
+    }
     workers.submit(
         Lane::Scan,
         Job::Find {
             req,
-            tab: tab.id.0,
-            snapshot: tab.editor.buffer.snapshot(),
-            query: bar.state.query.clone(),
+            tab: tab_id,
+            snapshot,
+            query,
             limit: MATCH_LIMIT,
         },
     );

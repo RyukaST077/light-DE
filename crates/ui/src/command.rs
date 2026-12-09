@@ -128,11 +128,17 @@ pub enum Command {
     TerminalPrev,
     TerminalCopy,
     TerminalPaste,
+    /// Git の状態を手動で更新する（021）。
+    GitRefresh,
+    /// 次の変更箇所（差分ハンク）へ移動する（Alt+F5：021）。
+    GitNextChange,
+    /// 前の変更箇所（差分ハンク）へ移動する（Shift+Alt+F5：021）。
+    GitPrevChange,
 }
 
 impl Command {
     /// 全列挙子（`ViewResizePanel`・`Tab*Id` は引数 0 の代表）。表駆動テスト・メニュー定義用。
-    pub const ALL: [Command; 50] = [
+    pub const ALL: [Command; 53] = [
         Command::FileNew,
         Command::FileOpen,
         Command::FileOpenFolder,
@@ -183,6 +189,9 @@ impl Command {
         Command::TerminalPrev,
         Command::TerminalCopy,
         Command::TerminalPaste,
+        Command::GitRefresh,
+        Command::GitNextChange,
+        Command::GitPrevChange,
     ];
 
     /// 内部コマンド名（07 共通 §5。ログ・テスト表示用）。
@@ -238,6 +247,9 @@ impl Command {
             Command::TerminalPrev => "terminal.prev",
             Command::TerminalCopy => "terminal.copy",
             Command::TerminalPaste => "terminal.paste",
+            Command::GitRefresh => "git.refresh",
+            Command::GitNextChange => "git.next_change",
+            Command::GitPrevChange => "git.prev_change",
         }
     }
 
@@ -295,6 +307,9 @@ impl Command {
                 | Command::TerminalPrev
                 | Command::TerminalCopy
                 | Command::TerminalPaste
+                | Command::GitRefresh
+                | Command::GitNextChange
+                | Command::GitPrevChange
         ) || (TREE_OPS_WIRED
             && matches!(
                 self,
@@ -351,6 +366,8 @@ impl Command {
             Command::TerminalClose => cx.terminal_running || cx.terminal_count >= 1,
             Command::TerminalCopy => cx.terminal_running,
             Command::TerminalPaste => cx.terminal_running && !cx.terminal_exited,
+            Command::GitRefresh => cx.workspace_open,
+            Command::GitNextChange | Command::GitPrevChange => cx.has_tabs,
             _ => true,
         }
     }
@@ -417,6 +434,8 @@ mod tests {
                 Command::ViewResizePanel(0),
                 Command::TerminalNew,
                 Command::TerminalNewWindow,
+                Command::GitNextChange,
+                Command::GitPrevChange,
             ]
         );
         assert!(enabled.iter().all(Command::is_available));
@@ -592,7 +611,7 @@ mod tests {
 
     #[test]
     fn cm09_all_commands_have_unique_names() {
-        assert_eq!(Command::ALL.len(), 50);
+        assert_eq!(Command::ALL.len(), 53);
         let mut names: Vec<&str> = Command::ALL.iter().map(Command::name).collect();
         names.sort_unstable();
         names.dedup();
@@ -685,6 +704,45 @@ mod tests {
     fn ui05_app_settings_is_always_available() {
         assert!(Command::AppSettings.is_available());
         assert!(Command::AppSettings.is_enabled(&CommandContext::for_this_unit()));
+    }
+
+    #[test]
+    fn git_commands_follow_workspace_and_tab_state() {
+        // 021（contracts/ui-app.md §1）：GitRefresh はワークスペース有無、Next/Prev はタブ有無。
+        assert_eq!(Command::GitRefresh.name(), "git.refresh");
+        assert_eq!(Command::GitNextChange.name(), "git.next_change");
+        assert_eq!(Command::GitPrevChange.name(), "git.prev_change");
+        for c in [
+            Command::GitRefresh,
+            Command::GitNextChange,
+            Command::GitPrevChange,
+        ] {
+            assert!(c.is_available(), "{}", c.name());
+            assert!(Command::ALL.contains(&c), "{}", c.name());
+        }
+        let base = CommandContext::for_this_unit(); // has_tabs = true, workspace_open = false
+        assert!(!Command::GitRefresh.is_enabled(&base));
+        assert!(Command::GitNextChange.is_enabled(&base));
+        assert!(Command::GitPrevChange.is_enabled(&base));
+
+        let ws_only = CommandContext {
+            has_tabs: false,
+            tab_count: 0,
+            workspace_open: true,
+            ..base
+        };
+        assert!(Command::GitRefresh.is_enabled(&ws_only));
+        assert!(!Command::GitNextChange.is_enabled(&ws_only));
+        assert!(!Command::GitPrevChange.is_enabled(&ws_only));
+
+        let ws_ro_tab = CommandContext {
+            workspace_open: true,
+            active_read_only: true,
+            ..base
+        };
+        assert!(Command::GitRefresh.is_enabled(&ws_ro_tab));
+        assert!(Command::GitNextChange.is_enabled(&ws_ro_tab));
+        assert!(Command::GitPrevChange.is_enabled(&ws_ro_tab));
     }
 
     #[test]

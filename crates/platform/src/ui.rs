@@ -1105,6 +1105,37 @@ pub trait WindowHandler {
     fn probe_terminal(&self) -> Option<TerminalProbe> {
         None
     }
+
+    // ---- 単位 #21 の追加（既定は何もしない：specs/021-git-status-indicators/contracts/perf-cli.md §1） ----
+
+    /// 測定時だけ：Git 状態表示の要約（probe の JSON に `git` として足す）。
+    fn probe_git(&self) -> Option<GitProbe> {
+        None
+    }
+}
+
+/// 測定時だけ：Git 状態表示の要約（単位 #21。パス・ファイル内容は含めない：原則 V）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GitProbe {
+    pub enabled: bool,
+    pub active: bool,
+    pub branch: String,
+    pub detached: bool,
+    pub initial: bool,
+    /// `"none"` | `"merge"` | `"rebase"` | `"cherry_pick"` | `"revert"`
+    pub operation: &'static str,
+    pub dirty_count: usize,
+    pub ahead: u32,
+    pub behind: u32,
+    pub status_text: String,
+    pub tree_marked: usize,
+    pub hunks: usize,
+    pub hunk_added: usize,
+    pub hunk_modified: usize,
+    pub hunk_deleted: usize,
+    pub refreshes: u64,
+    pub diff_runs: u64,
+    pub runner_calls: u64,
 }
 
 /// 測定時だけ：ターミナルの要約（単位 #12。内容・パスは出さない：FR-040）。
@@ -1416,5 +1447,34 @@ mod tests {
         assert!(!R.intersects(&r(0.0, 20.0, 10.0, 40.0)));
         // 空の矩形
         assert!(!R.intersects(&r(20.0, 30.0, 0.0, 0.0)));
+    }
+
+    #[test]
+    fn git_probe_default_and_window_handler_default() {
+        struct EmptyHandler;
+        impl WindowHandler for EmptyHandler {
+            fn paint(&mut self, _win: &dyn Window, _r: &mut dyn Renderer, _dirty: RectDip) {}
+            fn resized(&mut self, _win: &dyn Window, _size: SizeDip) {}
+            fn key_down(&mut self, _win: &dyn Window, _e: KeyEvent) -> bool {
+                false
+            }
+            fn key_up(&mut self, _win: &dyn Window, _e: KeyEvent) -> bool {
+                false
+            }
+            fn mouse(&mut self, _win: &dyn Window, _e: MouseEvent) {}
+            fn cursor_at(&self, _p: PointDip) -> CursorShape {
+                CursorShape::Arrow
+            }
+            fn menu_result(&mut self, _win: &dyn Window, _r: MenuOutcome) {}
+            fn close_requested(&mut self, _win: &dyn Window) {}
+        }
+
+        let handler = EmptyHandler;
+        assert_eq!(handler.probe_git(), None);
+        let probe = GitProbe::default();
+        assert!(!probe.enabled);
+        assert!(!probe.active);
+        assert!(probe.branch.is_empty());
+        assert_eq!(probe.runner_calls, 0);
     }
 }

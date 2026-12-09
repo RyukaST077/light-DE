@@ -28,14 +28,15 @@ fn sep_positions(menu: usize) -> Vec<usize> {
 }
 
 #[test]
-fn five_menus_with_titles_and_access_keys() {
-    assert_eq!(MENUS.len(), 5);
+fn six_menus_with_titles_and_access_keys() {
+    assert_eq!(MENUS.len(), 6);
     let want = [
         ("ファイル", 'F'),
         ("編集", 'E'),
         ("ワークスペース", 'W'),
         ("表示", 'V'),
         ("ターミナル", 'T'),
+        ("Git", 'G'),
     ];
     for (m, (title, access)) in MENUS.iter().zip(want) {
         assert_eq!(m.title, title);
@@ -53,12 +54,13 @@ fn five_menus_with_titles_and_access_keys() {
 #[test]
 fn item_counts_and_separator_positions() {
     // 項目数（区切り線を含む）と区切り線の位置（0 始まり）。
-    let want: [(usize, &[usize]); 5] = [
+    let want: [(usize, &[usize]); 6] = [
         (13, &[4, 9, 11]),
         (13, &[2, 7, 10]),
         (4, &[]),
         (8, &[2, 5]),
         (6, &[3]),
+        (4, &[1]),
     ];
     for (i, (n, seps)) in want.iter().enumerate() {
         assert_eq!(MENUS[i].items.len(), *n, "{}", MENUS[i].title);
@@ -117,6 +119,15 @@ fn item_labels_match_design() {
             None,
             Some("コピー(Y)"),
             Some("貼り付け(P)")
+        ]
+    );
+    assert_eq!(
+        labels(5),
+        [
+            Some("状態の更新(R)"),
+            None,
+            Some("次の変更箇所へ移動(N)"),
+            Some("前の変更箇所へ移動(P)")
         ]
     );
     // 編集
@@ -203,6 +214,15 @@ fn shortcuts_match_bindings() {
         Some("Ctrl+/")
     );
     assert_eq!(shortcut_text(Command::TerminalClose), None);
+    assert_eq!(shortcut_text(Command::GitRefresh), None);
+    assert_eq!(
+        shortcut_text(Command::GitNextChange).as_deref(),
+        Some("Alt+F5")
+    );
+    assert_eq!(
+        shortcut_text(Command::GitPrevChange).as_deref(),
+        Some("Shift+Alt+F5")
+    );
     assert!(!BINDINGS.is_empty());
 }
 
@@ -257,6 +277,9 @@ fn only_twenty_items_enabled_in_this_unit() {
             Command::TerminalNew,
             // 020：専用ウィンドウを開くのは常に有効
             Command::TerminalNewWindow,
+            // 021：［Git］の次／前の変更箇所へ移動はタブがあるとき有効（状態の更新はワークスペースありのとき）
+            Command::GitNextChange,
+            Command::GitPrevChange,
         ]
     );
 }
@@ -353,7 +376,7 @@ fn popup_conversion_ids_are_one_based_serials_of_command_items() {
 #[test]
 fn popup_enabled_set_for_this_unit() {
     let mut enabled = Vec::new();
-    for i in 0..5 {
+    for i in 0..MENUS.len() {
         for e in popup(i).items {
             if let PopupEntry::Item {
                 label,
@@ -393,7 +416,9 @@ fn popup_enabled_set_for_this_unit() {
             "次の領域へ(F)",
             "前の領域へ(B)",
             "新しいターミナル(N)",
-            "新しいターミナルウィンドウ(W)"
+            "新しいターミナルウィンドウ(W)",
+            "次の変更箇所へ移動(N)",
+            "前の変更箇所へ移動(P)"
         ]
     );
 }
@@ -569,11 +594,11 @@ fn mw01_term_window_opens_only_the_terminal_menu() {
 }
 
 #[test]
-fn mw02_term_window_alt_f_e_w_v_do_not_open_a_menu() {
+fn mw02_term_window_alt_f_e_w_v_g_do_not_open_a_menu() {
     use ulide_platform::ui::KeyEvent;
     use ulide_ui::MenuBarState;
     let cx = CommandContext::for_this_unit();
-    for vk in [0x46, 0x45, 0x57, 0x56] {
+    for vk in [0x46, 0x45, 0x57, 0x56, 0x47] {
         let mut s = term_window_shell();
         let r = s.on_key_down(
             &KeyEvent {

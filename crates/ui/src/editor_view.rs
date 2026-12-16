@@ -25,6 +25,7 @@ use crate::overlays::FindHighlights;
 use crate::theme::Theme;
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
+use ulide_core::git::{DiffHunk, HunkKind};
 use ulide_core::search::MatchRange;
 use ulide_core::syntax::{Budget, Highlighter, Settle, Span};
 use ulide_core::tabs::{TabId, TabView};
@@ -61,6 +62,16 @@ pub const THUMB_MIN: f32 = 24.0;
 pub const GUTTER_PAD: f32 = 16.0;
 /// 番号の右の余白。
 pub const NUMBER_RIGHT_PAD: f32 = 8.0;
+/// Git ガター追加・変更帯の幅（DIP：単位 #21、contracts/ui-app.md §3.3）。
+const GIT_BAR_W: f32 = 3.0;
+/// Git ガター追加・変更帯のガター右端からのオフセット（DIP）。
+const GIT_BAR_RIGHT_INSET: f32 = 4.0;
+/// Git ガター削除境界印の幅（DIP）。
+const GIT_DEL_W: f32 = 5.0;
+/// Git ガター削除境界印の高さ（DIP）。
+const GIT_DEL_H: f32 = 3.0;
+/// Git ガター削除境界印のガター右端からのオフセット（DIP）。
+const GIT_DEL_RIGHT_INSET: f32 = 6.0;
 /// キャレットの幅（DIP）。
 pub const CARET_W: f32 = 2.0;
 /// 横スクロールで残す余白の桁数（FR-011）と、横ホイールの 1 行あたりの桁数（A-012）。
@@ -1805,10 +1816,28 @@ impl EditorView {
 
     /// 表示領域のうち `dirty` に交差する行だけを描く（M-030 §4.1、FR-019〜FR-024）。
     ///
+    /// Git ガター差分なし版。差分インジケータを描く場合は [`EditorView::paint_with_git`] を使う。
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint(
+        &mut self,
+        r: &mut dyn Renderer,
+        shaper: &dyn TextShaper,
+        ed: &EditorState,
+        hl: &mut Highlighter,
+        find: Option<FindHighlights<'_>>,
+        theme: &Theme,
+        dirty: RectDip,
+        focused: bool,
+    ) {
+        self.paint_with_git(r, shaper, ed, hl, find, &[], theme, dirty, focused);
+    }
+
+    /// 表示領域のうち `dirty` に交差する行だけを描く（Git ガター差分付き：単位 #21、contracts/ui-app.md §3.3）。
+    ///
     /// 行ごとの順序：現在行の背景（ガター＋本文）→ 検索の一致の背景 → 選択 → 本文（`draw_shaped`）→
-    /// 現在の一致の枠 → 行番号 → キャレット（`focused` のときだけ。点滅なし）。最後にスクロールバー
-    /// （溝 `chrome_bg`、つまみ `line_number`、検索の一致の目印）。
-    /// 背景（`theme.bg`）は `Shell::paint_editor_base` が塗る。
+    /// 現在の一致の枠 →（横スクロール時のガター塗り直し）→ 行番号 → Git ガター差分印 → キャレット
+    /// （`focused` のときだけ。点滅なし）。最後にスクロールバー（溝 `chrome_bg`、つまみ `line_number`、
+    /// 検索の一致の目印）。背景（`theme.bg`）は `Shell::paint_editor_base` が塗る。
     ///
     /// 構文ハイライト：`hl` が Rust のときだけ、1 回の描画で 1 つの予算（4 ms）を使って行ごとに
     /// `spans` → [`color_runs`] → `draw_shaped(.., theme.fg, runs)`。予算切れの行はプレーンで描いて
@@ -1820,14 +1849,18 @@ impl EditorView {
     /// `partition_point` で行の分だけを探し、長い行は窓（`Want::X`）の中だけ描く。変換中の行は強調しない。
     /// 縦スクロールバーの溝には、2 DIP の帯ごとに一致があれば左端に 2×2 DIP の目印を描く（`focus_border`）。
     /// `find` が `None` か一致が空なら、命令列は強調のない描画と同じ。
+    ///
+    /// Git ガター差分（`git_hunks`：`start` 昇順・非重複）：ガター幅は変えず、表示行だけを描画する（CON-004）。
+    /// `git_hunks` が空なら、命令列は差分なしの描画と同じ。
     #[allow(clippy::too_many_arguments)]
-    pub fn paint(
+    pub fn paint_with_git(
         &mut self,
         r: &mut dyn Renderer,
         shaper: &dyn TextShaper,
         ed: &EditorState,
         hl: &mut Highlighter,
         find: Option<FindHighlights<'_>>,
+        git_hunks: &[DiffHunk],
         theme: &Theme,
         dirty: RectDip,
         focused: bool,
@@ -1876,6 +1909,7 @@ impl EditorView {
             .filter(|i| i.shown(tab) && i.shaped.is_some());
         // 構文ハイライトの予算は 1 回の描画で 1 つ（Plain は何もしない）
         let mut budget = hl.is_rust().then(|| self.syntax_budget(SYNTAX_BUDGET_MS));
+        let mut hunk_cursor = git_hunks.partition_point(|h| hunk_before_line(h, top));
         let cache = self.cache.get_mut();
         for row in 0..vis {
             let line = top + row;
@@ -2042,6 +2076,10 @@ impl EditorView {
                 theme.line_number
             };
             r.draw_shaped(&nl, PointDip { x: nx, y }, nc, &[]);
+            if !git_hunks.is_empty() {
+                let markers = line_git_markers(git_hunks, &mut hunk_cursor, line);
+                paint_git_gutter(r, &g, y, m.line_h, markers, theme);
+            }
             if focused && is_cur {
                 let cx = ox
                     + match ime_row {
@@ -2125,6 +2163,113 @@ fn find_markers(
             let h = BAND.min(groove.bottom() - y);
             fill(r, groove.x, y, BAND.min(groove.w), h, c);
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum GitBar {
+    Added,
+    Modified,
+}
+
+#[derive(Clone, Copy)]
+struct LineGitMarkers {
+    bar: Option<GitBar>,
+    del_top: bool,
+    del_bottom: bool,
+}
+
+/// ハンク `h` が `line` およびそれ以降の行に影響しないとき `true`（`partition_point` 用の単調述語）。
+fn hunk_before_line(h: &DiffHunk, line: usize) -> bool {
+    match h.kind {
+        HunkKind::Added | HunkKind::Modified => h.start.saturating_add(h.count) <= line,
+        HunkKind::Deleted => h.start.saturating_sub(1) < line,
+    }
+}
+
+/// 表示行 `line` に描画する Git ガター印を `cursor` から進めて求める（アロケーションなし）。
+fn line_git_markers(hunks: &[DiffHunk], cursor: &mut usize, line: usize) -> LineGitMarkers {
+    while *cursor < hunks.len() && hunk_before_line(&hunks[*cursor], line) {
+        *cursor += 1;
+    }
+    let mut markers = LineGitMarkers {
+        bar: None,
+        del_top: false,
+        del_bottom: false,
+    };
+    let mut idx = *cursor;
+    while idx < hunks.len() {
+        let h = &hunks[idx];
+        if h.start > line.saturating_add(1) {
+            break;
+        }
+        match h.kind {
+            HunkKind::Added => {
+                if h.start <= line && line < h.start.saturating_add(h.count) {
+                    markers.bar = Some(GitBar::Added);
+                }
+            }
+            HunkKind::Modified => {
+                if h.start <= line && line < h.start.saturating_add(h.count) {
+                    markers.bar = Some(GitBar::Modified);
+                }
+            }
+            HunkKind::Deleted => {
+                if h.start == 0 && line == 0 {
+                    markers.del_top = true;
+                } else if h.start.checked_sub(1) == Some(line) {
+                    markers.del_bottom = true;
+                }
+            }
+        }
+        idx += 1;
+    }
+    markers
+}
+
+/// 表示行の Git ガター印を `g.gutter` 内に収めて描く（削除境界印は追加・変更帯の後に描く）。
+fn paint_git_gutter(
+    r: &mut dyn Renderer,
+    g: &Geo,
+    y: f32,
+    line_h: f32,
+    markers: LineGitMarkers,
+    theme: &Theme,
+) {
+    if let Some(bar) = markers.bar {
+        let color = match bar {
+            GitBar::Added => theme.git_added,
+            GitBar::Modified => theme.git_gutter_modified,
+        };
+        let x = g.gutter.x + g.gutter_w - GIT_BAR_RIGHT_INSET;
+        fill_clamped(r, g.gutter, x, y, GIT_BAR_W, line_h, color);
+    }
+    if markers.del_top || markers.del_bottom {
+        let x = g.gutter.x + g.gutter_w - GIT_DEL_RIGHT_INSET;
+        if markers.del_top {
+            fill_clamped(r, g.gutter, x, y, GIT_DEL_W, GIT_DEL_H, theme.git_deleted);
+        }
+        if markers.del_bottom {
+            fill_clamped(
+                r,
+                g.gutter,
+                x,
+                y + line_h - GIT_DEL_H,
+                GIT_DEL_W,
+                GIT_DEL_H,
+                theme.git_deleted,
+            );
+        }
+    }
+}
+
+fn fill_clamped(r: &mut dyn Renderer, bounds: RectDip, x: f32, y: f32, w: f32, h: f32, c: Color) {
+    let x0 = x.max(bounds.x);
+    let y0 = y.max(bounds.y);
+    let x1 = (x + w).min(bounds.right());
+    let y1 = (y + h).min(bounds.bottom());
+    if x1 > x0 && y1 > y0 {
+        fill(r, x0, y0, x1 - x0, y1 - y0, c);
     }
 }
 

@@ -7,11 +7,12 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-/// 読み取った値。設定が使わない型は `Other`（"float"・"boolean"・"datetime"・"table"・"array-table"）。
+/// 読み取った値。設定が使わない型は `Other`（"float"・"datetime"・"table"・"array-table"）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
     Str(String),
     Int(i64),
+    Bool(bool),
     Array(Vec<Value>),
     Other(&'static str),
 }
@@ -636,8 +637,11 @@ impl P<'_> {
 }
 
 fn classify(t: &str) -> Option<Value> {
-    if t == "true" || t == "false" {
-        return Some(Value::Other("boolean"));
+    if t == "true" {
+        return Some(Value::Bool(true));
+    }
+    if t == "false" {
+        return Some(Value::Bool(false));
     }
     if is_datetime(t) {
         return Some(Value::Other("datetime"));

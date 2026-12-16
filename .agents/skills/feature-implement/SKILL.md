@@ -3,7 +3,7 @@ name: "feature-implement"
 description: "Execute the implementation plan by processing and executing all tasks defined in tasks.md"
 argument-hint: "Optional implementation guidance or task filter"
 compatibility: "Requires spec-kit project structure with .specify/ directory; a cross-platform Node script is bundled"
-allowed-tools: Bash(node ${CLAUDE_SKILL_DIR}/scripts/check-prerequisites.cjs *)
+allowed-tools: Bash(node .agents/skills/feature-implement/scripts/check-prerequisites.cjs *)
 metadata:
   author: "github-spec-kit"
   source: "templates/commands/implement.md"
@@ -79,9 +79,10 @@ file-writing implementation to **Sonnet subagents** to maximize token efficiency
 - **Sonnet implementer subagents**: receive one task (or one parallel batch),
   write/edit the code, and return a concise report of what changed.
 
-**Dispatch protocol** — for each task (or parallel batch) spawn a subagent via the
-Agent tool with `subagent_type: "Codex"` and `model: "sonnet"`. The prompt MUST be
-self-contained and include:
+**Dispatch protocol** — for each task (or parallel batch) spawn a subagent:
+  - In **Antigravity**: call `invoke_subagent` with `TypeName: "feature-implementer"` (or `"self"` if unavailable), a descriptive `Role` (e.g. `"Task T001 Implementer"`), and `Model: "inherit"`. Send follow-up feedback via `send_message` using its returned `conversationId`.
+  - In **Codex / Claude**: use the platform's subagent tool (`feature-implementer`).
+  The prompt MUST be self-contained and include:
   - The task ID(s) and exact description from tasks.md
   - The precise file path(s) to create or modify
   - Relevant excerpts from plan.md / data-model.md / contracts / constitution
@@ -115,8 +116,8 @@ self-contained and include:
 1. Run the check-prerequisites script from repo root and parse the FEATURE_DIR and AVAILABLE_DOCS list. **Prefer the project's own script when the project ships one** (picking the variant that matches your shell); otherwise use the bundled fallback. All three emit identical JSON (`{"FEATURE_DIR":"...","AVAILABLE_DOCS":[...]}`) and resolve per-project state (`.specify/feature.json`) via the project's `.specify/` directory:
    - Project (PowerShell): `.specify/scripts/powershell/check-prerequisites.ps1 -Json -RequireTasks -IncludeTasks`
    - Project (bash): `.specify/scripts/bash/check-prerequisites.sh --json --require-tasks --include-tasks`
-   - **Bundled fallback (any OS)**: `node ${CLAUDE_SKILL_DIR}/scripts/check-prerequisites.cjs --json --require-tasks --include-tasks`
-   - The bundled script requires the shared module at `.Codex/skills/_shared/speckit-common.cjs` — when installing this skill into another project, copy `_shared/` along with it. All paths must be absolute. (bash only) For single quotes in args like "I'm Groot", use escape syntax: e.g 'I'\''m Groot' (or double-quote if possible: "I'm Groot").
+   - **Bundled fallback (any OS)**: `node .agents/skills/feature-implement/scripts/check-prerequisites.cjs --json --require-tasks --include-tasks`
+   - The bundled script requires the shared module at `.agents/skills/_shared/speckit-common.cjs` — when installing this skill into another project, copy `_shared/` along with it. All paths must be absolute. (bash only) For single quotes in args like "I'm Groot", use escape syntax: e.g 'I'\''m Groot' (or double-quote if possible: "I'm Groot").
 
 2. **Check checklists status** (if FEATURE_DIR/checklists/ exists):
    - Scan all checklist files in the checklists/ directory

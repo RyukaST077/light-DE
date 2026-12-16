@@ -1,7 +1,7 @@
 ---
 name: consult-knowledge
 description: On errors, failed tests/builds, crashes, timeouts, misconfiguration, or requests to search past troubles, query `knowledge/` before investigating and reuse only verified relevant fixes.
-allowed-tools: Bash(node ${CLAUDE_SKILL_DIR}/scripts/search-knowledge.cjs *)
+allowed-tools: Bash(node .agents/skills/consult-knowledge/scripts/search-knowledge.cjs *)
 ---
 
 # Purpose
@@ -94,7 +94,7 @@ Run the helper script with the extracted terms (it handles "folder missing / emp
 gracefully and ranks files by how many distinct terms they hit):
 
 ```
-node ${CLAUDE_SKILL_DIR}/scripts/search-knowledge.cjs "<term1>" "<term2>" "<term3>"
+node .agents/skills/consult-knowledge/scripts/search-knowledge.cjs "<term1>" "<term2>" "<term3>"
 ```
 
 > One command for all platforms (Linux / macOS / Windows). Works from either the Bash or the

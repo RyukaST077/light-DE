@@ -1,0 +1,23 @@
+{
+  "knowledge-and-quality-loop": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hooks/antigravity-hooks.cjs pre-invocation",
+        "timeout": 10
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/antigravity-hooks.cjs post-tool-use",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

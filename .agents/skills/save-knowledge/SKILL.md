@@ -1,24 +1,20 @@
 ---
 name: save-knowledge
 description: Write a structured trouble report and Active Lesson only inside a recording fork. In the main session, delegate explicit recording requests to `record-trouble` instead.
-allowed-tools: Bash(node ${CLAUDE_SKILL_DIR}/scripts/new-knowledge.cjs *), Bash(node ${CLAUDE_SKILL_DIR}/scripts/append-index.cjs *), Bash(node ${CLAUDE_SKILL_DIR}/scripts/update-active-lessons.cjs *)
+allowed-tools: Bash(node .agents/skills/save-knowledge/scripts/new-knowledge.cjs *), Bash(node .agents/skills/save-knowledge/scripts/append-index.cjs *), Bash(node .agents/skills/save-knowledge/scripts/update-active-lessons.cjs *)
 ---
 
 # STOP — are you in the main session?
 
-**Check first: `printenv CLAUDE_KNOWLEDGE_FORK`**
+**Check first: does your prompt include `[非対話モード / knowledge 記録専用フォーク]`, OR is `CLAUDE_KNOWLEDGE_FORK` set to `1`?**
 
-- **Not `1`** → you are in the user's working session. **Do not run this flow here.** It costs
-  10–20k tokens and stays in context for the rest of the session. Instead run:
+- **Neither holds** → you are in the user's main working session. **Do not run this flow here.** It costs
+  10–20k tokens and stays in context for the rest of the session. Instead follow the **`record-trouble`** skill
+  (`.agents/skills/record-trouble/SKILL.md`): in Antigravity, delegate via `invoke_subagent` (`TypeName: "self"`,
+  `Role: "Knowledge Recorder"`) with `[非対話モード / knowledge 記録専用フォーク]` in its prompt; in CLI fork environments, run
+  `node .codex/hooks/knowledge-fork-launch.cjs "<what to record>"`. Never fall back to recording inline.
 
-  ```
-  node ${CLAUDE_PROJECT_DIR}/.Codex/hooks/knowledge-fork-launch.cjs "<what to record>"
-  ```
-
-  then report its one-line result and stop. (That is the whole of the `record-trouble` skill —
-  see it for how to read `FORKED` / `NOT_FORKED`.) Never fall back to recording inline.
-
-- **Exactly `1`** → you ARE the recording fork. Do not launch another one. Follow this document
+- **Either holds** → you ARE the recording subagent/fork. Do not launch another one. Follow this document
   in **non-interactive mode** (see below) and write the report.
 
 ---
@@ -92,10 +88,9 @@ Do **not** write anything to disk (the report, INDEX, or ACTIVE_LESSONS) before 
 ## Non-interactive mode (forked session)
 
 Recording a trouble inside the main working session eats context that the main task still
-needs. So the entry point (`.Codex/hooks/knowledge-fork-launch.cjs`, run by the `record-trouble`
-skill) branches a **forked session** — `Codex -p --resume <id> --fork-session` — which inherits
-the whole conversation and runs this skill there. The main session spends **zero** recording
-context.
+needs. So the `record-trouble` skill runs this flow in an isolated **subagent** (`invoke_subagent`
+in Antigravity) or **forked CLI session** (`.codex/hooks/knowledge-fork-launch.cjs`). The main
+session spends **minimal** context.
 
 When the launcher was given a target (`記録対象の指定（ユーザの依頼）:` appears in your prompt),
 record **that** trouble rather than picking one yourself.
@@ -188,7 +183,7 @@ How:
 2. Ask the user **once, in a single batch**, only for fields that can't be filled or that you're
    unsure about (don't drip-feed questions).
    - Especially confirm: **Confirmed Cause** / **Final Fix** / **Verification results** / **Prevention**.
-   - Use `AskUserQuestion` or a concise bullet list.
+   - Use `ask_question` (or `AskUserQuestion`) or a concise bullet list.
 3. For anything still unknown, put `N/A` or `Unknown (needs confirmation)` (**no blanks, no guessing
    stated as fact**).
 4. Assign tags (Tech / Error Type / Library / Keywords) and `cause_category`.
@@ -241,7 +236,7 @@ How:
 1. Generate the save path deterministically (handles `knowledge/` creation, date prefix, collisions):
 
    ```
-   node ${CLAUDE_SKILL_DIR}/scripts/new-knowledge.cjs "<slug>"
+   node .agents/skills/save-knowledge/scripts/new-knowledge.cjs "<slug>"
    ```
 
    - One command for all platforms (Linux / macOS / Windows). Works from either the Bash or the
@@ -261,7 +256,7 @@ How:
 1. Validate and update the active lesson from the saved report first:
 
    ```
-   node ${CLAUDE_SKILL_DIR}/scripts/update-active-lessons.cjs "knowledge/YYYY-MM-DD-<slug>.md"
+   node .agents/skills/save-knowledge/scripts/update-active-lessons.cjs "knowledge/YYYY-MM-DD-<slug>.md"
    ```
 
    - This validates required metadata, including cross-report `incident_id` uniqueness. Resolve any
@@ -277,7 +272,7 @@ How:
 2. Update `knowledge/INDEX.md` by **script**, not by `Edit`:
 
    ```
-   node ${CLAUDE_SKILL_DIR}/scripts/append-index.cjs "- [YYYY-MM-DD] [<Title>](./YYYY-MM-DD-<slug>.md) — \`<cause_category>\` / tags: tech, error_type …"
+   node .agents/skills/save-knowledge/scripts/append-index.cjs "- [YYYY-MM-DD] [<Title>](./YYYY-MM-DD-<slug>.md) — \`<cause_category>\` / tags: tech, error_type …"
    ```
 
    - Inserts the line at the **top of `## Entries`** (newest first), creates INDEX.md if absent.

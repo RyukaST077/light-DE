@@ -3,7 +3,7 @@ name: "feature-clarify"
 description: "Identify underspecified areas in the current feature spec by asking up to 5 highly targeted clarification questions and encoding answers back into the spec."
 argument-hint: "Optional areas to clarify in the spec"
 compatibility: "Requires a feature created by /feature-specify (.specify/feature.json); a cross-platform Node script is bundled, no .specify/scripts/ needed"
-allowed-tools: Bash(node ${CLAUDE_SKILL_DIR}/scripts/check-prerequisites.cjs *)
+allowed-tools: Bash(node .agents/skills/feature-clarify/scripts/check-prerequisites.cjs *)
 metadata:
   author: "github-spec-kit"
   source: "templates/commands/clarify.md"
@@ -77,11 +77,11 @@ Execution steps:
 
    Prefer the project's own script when the project ships one, picking the variant that matches
    your shell; otherwise fall back to the script bundled with this skill, which runs on every
-   platform. (The bundled script requires the shared module at `.Codex/skills/_shared/speckit-common.cjs`
+   platform. (The bundled script requires the shared module at `.agents/skills/_shared/speckit-common.cjs`
    — when installing this skill into another project, copy `_shared/` along with it.)
    - Project (bash): `.specify/scripts/bash/check-prerequisites.sh --json --paths-only`
    - Project (PowerShell): `.specify/scripts/powershell/check-prerequisites.ps1 -Json -PathsOnly`
-   - **Bundled fallback (any OS)**: `node ${CLAUDE_SKILL_DIR}/scripts/check-prerequisites.cjs --json --paths-only`
+   - **Bundled fallback (any OS)**: `node .agents/skills/feature-clarify/scripts/check-prerequisites.cjs --json --paths-only`
 
    (All variants resolve per-project state — `.specify/feature.json` — via the project's `.specify/` directory.) Parse minimal JSON payload fields:
    - `FEATURE_DIR`

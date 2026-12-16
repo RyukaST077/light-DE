@@ -43,6 +43,12 @@ pub struct Theme {
     pub syntax_char: Color,
     pub syntax_comment: Color,
     pub syntax_number: Color,
+    /// Git 状態表示（単位 #21：data-model §3.2）。
+    pub git_added: Color,
+    pub git_modified: Color,
+    pub git_gutter_modified: Color,
+    pub git_deleted: Color,
+    pub git_ignored: Color,
     /// ターミナルの 16 色（0〜7 が通常、8〜15 が明るい色）。
     pub term_ansi: [Color; 16],
 }
@@ -70,6 +76,11 @@ pub static LIGHT: Theme = Theme {
     syntax_char: rgb(0x811F3F),
     syntax_comment: rgb(0x008000),
     syntax_number: rgb(0x098658),
+    git_added: rgb(0x1E7E34),
+    git_modified: rgb(0x895503),
+    git_gutter_modified: rgb(0x0067C0),
+    git_deleted: rgb(0xC42B1C),
+    git_ignored: rgb(0x8A8A8A),
     // One Half Light
     term_ansi: [
         rgb(0x383A42),
@@ -114,6 +125,11 @@ pub static DARK: Theme = Theme {
     syntax_char: rgb(0xD7BA7D),
     syntax_comment: rgb(0x6A9955),
     syntax_number: rgb(0xB5CEA8),
+    git_added: rgb(0x73C991),
+    git_modified: rgb(0xE2C08D),
+    git_gutter_modified: rgb(0x3794FF),
+    git_deleted: rgb(0xF14C4C),
+    git_ignored: rgb(0x858585),
     // Campbell
     term_ansi: [
         rgb(0x0C0C0C),
@@ -241,5 +257,20 @@ mod tests {
         assert_eq!(LIGHT.term_ansi[15], Color(0xFFFFFF));
         assert_eq!(DARK.term_ansi[0], Color(0x0C0C0C));
         assert_eq!(DARK.term_ansi[15], Color(0xF2F2F2));
+    }
+
+    #[test]
+    fn git_tokens_match_design() {
+        assert_eq!(LIGHT.git_added, Color(0x1E7E34));
+        assert_eq!(LIGHT.git_modified, Color(0x895503));
+        assert_eq!(LIGHT.git_gutter_modified, Color(0x0067C0));
+        assert_eq!(LIGHT.git_deleted, Color(0xC42B1C));
+        assert_eq!(LIGHT.git_ignored, Color(0x8A8A8A));
+
+        assert_eq!(DARK.git_added, Color(0x73C991));
+        assert_eq!(DARK.git_modified, Color(0xE2C08D));
+        assert_eq!(DARK.git_gutter_modified, Color(0x3794FF));
+        assert_eq!(DARK.git_deleted, Color(0xF14C4C));
+        assert_eq!(DARK.git_ignored, Color(0x858585));
     }
 }

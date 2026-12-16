@@ -181,7 +181,7 @@ impl MenuBar {
 }
 
 impl Shell {
-    /// メニューの並び（IDE は 5 つ、ターミナル専用は 1 つ）。
+    /// メニューの並び（IDE は 6 つ、ターミナル専用は 1 つ）。
     pub(super) fn menus(&self) -> &'static [MenuDef] {
         if self.term_only {
             &TERM_WINDOW_MENUS
@@ -774,8 +774,14 @@ mod tests {
     }
 
     #[test]
-    fn m04_alt_e_w_v_t_open_their_menus() {
-        for (v, index, n) in [(0x45, 1, 13), (0x57, 2, 4), (0x56, 3, 8), (0x54, 4, 6)] {
+    fn m04_alt_e_w_v_t_g_open_their_menus() {
+        for (v, index, n) in [
+            (0x45, 1, 13),
+            (0x57, 2, 4),
+            (0x56, 3, 8),
+            (0x54, 4, 6),
+            (0x47, 5, 4),
+        ] {
             let mut s = shell();
             let r = down(&mut s, v, "A");
             assert!(r.handled, "vk={v:#X}");
@@ -788,16 +794,16 @@ mod tests {
     fn m05_right_left_wrap_in_menu_bar() {
         let mut s = shell();
         tap_alt(&mut s);
-        for want in [1, 2, 3, 4, 0] {
+        for want in [1, 2, 3, 4, 5, 0] {
             let r = down(&mut s, vk::RIGHT, "");
             assert!(r.handled && r.repaint);
             assert_eq!(s.menu_bar_state(), MenuBarState::Focused { index: want });
         }
         let r = down(&mut s, vk::LEFT, "");
         assert!(r.handled);
-        assert_eq!(s.menu_bar_state(), MenuBarState::Focused { index: 4 });
+        assert_eq!(s.menu_bar_state(), MenuBarState::Focused { index: 5 });
         down(&mut s, vk::LEFT, "");
-        assert_eq!(s.menu_bar_state(), MenuBarState::Focused { index: 3 });
+        assert_eq!(s.menu_bar_state(), MenuBarState::Focused { index: 4 });
     }
 
     #[test]
@@ -891,14 +897,17 @@ mod tests {
         let mut s = shell();
         down(&mut s, 0x54, "A"); // Alt+T（index 4）
         let r = s.on_menu_result(MenuOutcome::MoveRight, &CX);
+        assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 5 });
+        assert_eq!(r.open_menu.expect("次のポップアップ").items.len(), 4);
+        let r = s.on_menu_result(MenuOutcome::MoveRight, &CX);
         assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 0 });
         assert_eq!(r.open_menu.expect("次のポップアップ").items.len(), 13);
         let r = s.on_menu_result(MenuOutcome::MoveLeft, &CX);
+        assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 5 });
+        assert_eq!(r.open_menu.expect("前のポップアップ").items.len(), 4);
+        let r = s.on_menu_result(MenuOutcome::MoveLeft, &CX);
         assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 4 });
         assert_eq!(r.open_menu.expect("前のポップアップ").items.len(), 6);
-        let r = s.on_menu_result(MenuOutcome::MoveLeft, &CX);
-        assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 3 });
-        assert_eq!(r.open_menu.expect("前のポップアップ").items.len(), 8);
     }
 
     #[test]
@@ -959,7 +968,7 @@ mod tests {
         assert_eq!(m.items.len(), 4);
         assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 2 });
         assert_eq!(s.focus(), Area::MenuBar);
-        assert!(s.open_menu_at(5, &CX).is_none());
+        assert!(s.open_menu_at(6, &CX).is_none());
         s.on_menu_result(MenuOutcome::Cancelled, &CX);
         s.on_menu_result(MenuOutcome::Cancelled, &CX); // 無視される
         down(&mut s, vk::ESCAPE, "");
@@ -992,7 +1001,7 @@ mod tests {
         // Alt 押下中。
         down(&mut s, vk::MENU, "A");
         let l = lines(&mut s);
-        assert_eq!(l.len(), 5, "5 つの見出しすべて");
+        assert_eq!(l.len(), 6, "6 つの見出しすべて");
         // 「ファイル(F)」：先頭「ファイル(」は 5 文字×7 DIP、F は 7 DIP。
         let x0 = s.menu_title_ranges()[0].0 + MENU_PAD + 35.0;
         let (a, b) = l[0];
@@ -1003,12 +1012,12 @@ mod tests {
         assert_eq!(a.y, b.y);
         up(&mut s, vk::MENU, "");
         // Focused。
-        assert_eq!(lines(&mut s).len(), 5);
+        assert_eq!(lines(&mut s).len(), 6);
         down(&mut s, vk::ESCAPE, "");
         assert!(lines(&mut s).is_empty(), "Esc の後は下線なし");
         // Open。
         down(&mut s, 0x45, "A");
-        assert_eq!(lines(&mut s).len(), 5);
+        assert_eq!(lines(&mut s).len(), 6);
         up(&mut s, vk::MENU, "");
         s.on_menu_result(MenuOutcome::Selected(0), &CX);
         down(&mut s, vk::ESCAPE, "");

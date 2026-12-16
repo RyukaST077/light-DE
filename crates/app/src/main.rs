@@ -9,6 +9,7 @@ mod external_flow;
 mod file_flow;
 #[allow(dead_code)]
 mod find_flow;
+mod git_flow;
 mod goto_flow;
 mod recovery_flow;
 mod settings_flow;
@@ -27,8 +28,8 @@ use controller::AppHandler;
 use startup::StartMode;
 use ulide_platform::ui::Display;
 use ulide_platform_win32::{
-    Win32Clock, Win32Display, Win32Fs, Win32FsWatch, Win32Launcher, Win32Paths, Win32Pty,
-    Win32Recycle, Win32Window, fatal_message_box, init_process, perf_theme_override,
+    Win32Clock, Win32Display, Win32Fs, Win32FsWatch, Win32GitRunner, Win32Launcher, Win32Paths,
+    Win32Pty, Win32Recycle, Win32Window, fatal_message_box, init_process, perf_theme_override,
 };
 use ulide_ui::{ThemeSetting, messages, resolve_theme};
 
@@ -114,6 +115,7 @@ fn ide_options(handler: AppHandler) -> AppHandler {
         Vec::new()
     };
     let handler = handler
+        .with_git_runner(Arc::new(Win32GitRunner))
         .with_perf_open(perf_open)
         .with_perf_workspace(perf_workspace)
         .with_perf_excludes(excludes);

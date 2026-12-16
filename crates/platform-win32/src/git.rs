@@ -1,0 +1,1053 @@
+//! 読み取り専用の Git 実行の Win32 実装（単位 #21、contracts/git-platform.md §2、ASM-031・BRL-017）。
+//!
+//! 許可された `GitOp` のみを、カレントディレクトリを参照しない `PATH` 探索で見つけた `git.exe` の絶対パスで
+//! 非表示起動する。`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` で継承ハンドルを `NUL` と stdout パイプ書き込み端だけに
+//! 厳格限定し、専用 Job Object（`KILL_ON_JOB_CLOSE`）へ割り当ててから再開することで、タイムアウト・キャンセル・
+//! 異常終了時の子孫プロセス残存 0 を保証する。
+
+use std::ffi::{OsStr, OsString, c_void};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ulide_platform::git::{GitError, GitOp, GitOutput, GitRunner};
+use windows::Win32::Foundation::{
+    ERROR_BROKEN_PIPE, ERROR_INVALID_PARAMETER, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+    HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows::Win32::Security::SECURITY_ATTRIBUTES;
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile,
+};
+use windows::Win32::System::Pipes::CreatePipe;
+use windows::Win32::System::Threading::{
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+};
+use windows_core::{PCWSTR, PWSTR, w};
+
+use crate::error::win32_code;
+use crate::job::Job;
+
+const READER_STACK: usize = 64 * 1024;
+const READ_CHUNK: usize = 16 * 1024;
+const CAP_REV_PARSE: usize = 64 * 1024;
+const CAP_STATUS: usize = 8 * 1024 * 1024;
+const CAP_DIFF_HEAD: usize = 4 * 1024 * 1024;
+const WAIT_SLICE: Duration = Duration::from_millis(50);
+
+/// すべての Git 実行の先頭へ必ず付与する読み取り専用・安全オーバーライド引数（GP02、FR-003）。
+const SAFE_PREFIX_ARGS: &str = "--no-optional-locks -c core.fsmonitor=false -c core.pager=cat -c diff.external= -c core.quotePath=false";
+
+/// `GitRunner` の Win32 実装。状態を持たず、アイドル時のスレッド・タイマーは 0。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Win32GitRunner;
+
+impl Win32GitRunner {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl GitRunner for Win32GitRunner {
+    fn run(
+        &self,
+        cwd: &Path,
+        op: &GitOp,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<GitOutput, GitError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(GitError::Cancelled);
+        }
+        let git_exe = resolve_git_exe().ok_or(GitError::NotInstalled)?;
+        let mut app_wide = encode_wide_no_nul(git_exe.as_os_str())?;
+        app_wide.push(0);
+        let mut cwd_wide = encode_wide_no_nul(cwd.as_os_str())?;
+        cwd_wide.push(0);
+        let mut cmdline = build_command_line(&git_exe, op)?;
+        let env_block = build_env_block(std::env::vars_os());
+        run_process(
+            &app_wide,
+            &mut cmdline,
+            &cwd_wide,
+            &env_block,
+            output_cap(op),
+            timeout,
+            cancel,
+        )
+    }
+}
+
+fn output_cap(op: &GitOp) -> usize {
+    match op {
+        GitOp::RevParse => CAP_REV_PARSE,
+        GitOp::Status => CAP_STATUS,
+        GitOp::DiffHead { .. } => CAP_DIFF_HEAD,
+    }
+}
+
+fn handle_of(h: &OwnedHandle) -> HANDLE {
+    HANDLE(h.as_raw_handle())
+}
+
+fn owned(h: HANDLE) -> OwnedHandle {
+    // SAFETY: 呼び出し側は、いま作られた一意のハンドルだけを渡す。
+    unsafe { OwnedHandle::from_raw_handle(h.0) }
+}
+
+fn win32_err(e: windows_core::Error) -> GitError {
+    GitError::Failed(win32_code(e.code().0 as u32))
+}
+
+/// ジョブを終了して閉じ、リーダースレッドの終了を待つ（失敗・タイムアウト・キャンセル共通の後始末）。
+fn reap(job: Job, reader: thread::JoinHandle<ReadResult>) {
+    job.terminate(1);
+    drop(job);
+    let _ = reader.join();
+}
+
+fn last_win32_code() -> u32 {
+    // SAFETY: 引数なしでスレッドのエラー値を読むだけ。
+    win32_code(unsafe { GetLastError().0 })
+}
+
+// ---------------------------------------------------------------------------
+// GP01: 安全な git.exe 探索
+
+/// `PATH` の絶対パス要素だけを走査して `git.exe` を探す（カレントディレクトリ・相対パスは除外）。
+fn resolve_git_exe_in_path_with<F: Fn(&Path) -> bool>(
+    path_var: &OsStr,
+    is_file: F,
+) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_var) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join("git.exe");
+        if is_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_git_exe_in_path(path_var: &OsStr) -> Option<PathBuf> {
+    resolve_git_exe_in_path_with(path_var, |p| p.is_file())
+}
+
+fn resolve_git_exe() -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    resolve_git_exe_in_path(&path_var)
+}
+
+// ---------------------------------------------------------------------------
+// GP02: 安全な固定引数・エスケープ・環境変数ブロック
+
+fn encode_wide_no_nul(s: &OsStr) -> Result<Vec<u16>, GitError> {
+    let mut wide = Vec::with_capacity(s.len());
+    for unit in s.encode_wide() {
+        if unit == 0 {
+            return Err(GitError::Failed(ERROR_INVALID_PARAMETER.0));
+        }
+        wide.push(unit);
+    }
+    Ok(wide)
+}
+
+/// Windows のコマンドライン引用規則（MSVCRT / `CommandLineToArgvW`）に従って引数を `"..."` で囲む。
+fn push_quoted_wide(out: &mut Vec<u16>, arg: &[u16]) {
+    const QUOTE: u16 = b'"' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+    out.push(QUOTE);
+    let mut backslashes = 0usize;
+    for &unit in arg {
+        if unit == BACKSLASH {
+            backslashes += 1;
+        } else if unit == QUOTE {
+            out.extend(std::iter::repeat_n(BACKSLASH, backslashes * 2 + 1));
+            out.push(QUOTE);
+            backslashes = 0;
+        } else {
+            if backslashes > 0 {
+                out.extend(std::iter::repeat_n(BACKSLASH, backslashes));
+                backslashes = 0;
+            }
+            out.push(unit);
+        }
+    }
+    if backslashes > 0 {
+        out.extend(std::iter::repeat_n(BACKSLASH, backslashes * 2));
+    }
+    out.push(QUOTE);
+}
+
+/// `git_exe` と固定の安全引数・`GitOp` から NUL 終端 UTF-16 コマンドラインを組み立てる（GP02）。
+fn build_command_line(git_exe: &Path, op: &GitOp) -> Result<Vec<u16>, GitError> {
+    let exe_wide = encode_wide_no_nul(git_exe.as_os_str())?;
+    let mut cmd = Vec::with_capacity(exe_wide.len() + SAFE_PREFIX_ARGS.len() + 96);
+    push_quoted_wide(&mut cmd, &exe_wide);
+    cmd.push(b' ' as u16);
+    cmd.extend(SAFE_PREFIX_ARGS.encode_utf16());
+    cmd.push(b' ' as u16);
+    match op {
+        GitOp::RevParse => {
+            cmd.extend("rev-parse --show-toplevel --git-dir --show-prefix".encode_utf16());
+        }
+        GitOp::Status => {
+            cmd.extend(
+                "status --porcelain=v2 --branch --ignored=matching -unormal -z".encode_utf16(),
+            );
+        }
+        GitOp::DiffHead { repo_rel } => {
+            if repo_rel.contains('\0') {
+                return Err(GitError::Failed(ERROR_INVALID_PARAMETER.0));
+            }
+            cmd.extend(
+                "diff --no-color --no-ext-diff --no-textconv --unified=0 HEAD -- ".encode_utf16(),
+            );
+            let rel_wide: Vec<u16> = repo_rel.encode_utf16().collect();
+            push_quoted_wide(&mut cmd, &rel_wide);
+        }
+    }
+    cmd.push(0);
+    Ok(cmd)
+}
+
+fn fold_upper_utf16(units: &[u16]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(units.len());
+    for r in char::decode_utf16(units.iter().copied()) {
+        match r {
+            Ok(c) => {
+                for uc in c.to_uppercase() {
+                    let mut buf = [0u16; 2];
+                    out.extend_from_slice(uc.encode_utf16(&mut buf));
+                }
+            }
+            Err(e) => out.push(e.unpaired_surrogate()),
+        }
+    }
+    out
+}
+
+/// 現在プロセスの環境を引き継ぎ、`GIT_TERMINAL_PROMPT=0` と `GIT_OPTIONAL_LOCKS=0` を
+/// 大文字小文字非区別で上書き・重複排除・ソートした `CREATE_UNICODE_ENVIRONMENT` 用ブロックを返す（GP02）。
+fn build_env_block<I>(vars: I) -> Vec<u16>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    const EQ: u16 = b'=' as u16;
+    // 折り畳みキー昇順の挿入ソート済み Vec（環境変数は高々数十件。後勝ちで置換）。
+    let mut map: Vec<(Vec<u16>, Vec<u16>, Vec<u16>)> = Vec::new();
+    let mut put = |k_wide: Vec<u16>, v_wide: Vec<u16>| {
+        let folded = fold_upper_utf16(&k_wide);
+        let entry = (folded, k_wide, v_wide);
+        match map.binary_search_by(|e| e.0.cmp(&entry.0)) {
+            Ok(i) => map[i] = entry,
+            Err(i) => map.insert(i, entry),
+        }
+    };
+    for (k, v) in vars {
+        let k_wide: Vec<u16> = k.encode_wide().collect();
+        let v_wide: Vec<u16> = v.encode_wide().collect();
+        if k_wide.is_empty()
+            || k_wide.contains(&0)
+            || v_wide.contains(&0)
+            || k_wide[1..].contains(&EQ)
+        {
+            continue;
+        }
+        put(k_wide, v_wide);
+    }
+    for (k, v) in [("GIT_TERMINAL_PROMPT", "0"), ("GIT_OPTIONAL_LOCKS", "0")] {
+        let k_wide: Vec<u16> = k.encode_utf16().collect();
+        let v_wide: Vec<u16> = v.encode_utf16().collect();
+        put(k_wide, v_wide);
+    }
+    let mut block = Vec::new();
+    for (_, k, v) in map {
+        block.extend_from_slice(&k);
+        block.push(EQ);
+        block.extend_from_slice(&v);
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+// ---------------------------------------------------------------------------
+// GP03・GP04: 非表示起動・ハンドル継承限定・Job Object・パイプ読み取り・タイムアウト・キャンセル
+
+struct AttrListGuard(LPPROC_THREAD_ATTRIBUTE_LIST);
+
+impl Drop for AttrListGuard {
+    fn drop(&mut self) {
+        // SAFETY: `InitializeProcThreadAttributeList` が成功した属性リストを 1 回だけ解放する。
+        unsafe { DeleteProcThreadAttributeList(self.0) };
+    }
+}
+
+struct ReadResult {
+    stdout: Vec<u8>,
+    truncated: bool,
+    io_err: Option<u32>,
+}
+
+fn read_pipe(pipe_read: OwnedHandle, cap: usize) -> ReadResult {
+    let h = handle_of(&pipe_read);
+    let mut buf = vec![0u8; READ_CHUNK];
+    let mut out = Vec::new();
+    let mut truncated = false;
+    let mut io_err = None;
+    loop {
+        let mut n = 0u32;
+        // SAFETY: `h` は有効なパイプの読み取り端、`buf` と `n` は呼び出しの間生きている。
+        let r = unsafe { ReadFile(h, Some(&mut buf), Some(&mut n), None) };
+        match r {
+            Ok(()) if n > 0 => {
+                let chunk = &buf[..n as usize];
+                if !truncated {
+                    let remaining = cap.saturating_sub(out.len());
+                    if chunk.len() <= remaining {
+                        out.extend_from_slice(chunk);
+                    } else {
+                        out.extend_from_slice(&chunk[..remaining]);
+                        truncated = true;
+                    }
+                }
+            }
+            Ok(()) => break,
+            Err(e) => {
+                let code = win32_code(e.code().0 as u32);
+                if code != ERROR_BROKEN_PIPE.0 {
+                    io_err = Some(code);
+                }
+                break;
+            }
+        }
+    }
+    ReadResult {
+        stdout: out,
+        truncated,
+        io_err,
+    }
+}
+
+fn run_process(
+    app_wide: &[u16],
+    cmdline: &mut [u16],
+    cwd_wide: &[u16],
+    env_block: &[u16],
+    cap: usize,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<GitOutput, GitError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(GitError::Cancelled);
+    }
+
+    let sa_inherit = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: TRUE,
+    };
+
+    let (mut read_raw, mut write_raw) = (HANDLE::default(), HANDLE::default());
+    // SAFETY: 出力先と `sa_inherit` は有効なローカル変数。
+    unsafe { CreatePipe(&mut read_raw, &mut write_raw, Some(&sa_inherit), 0) }
+        .map_err(win32_err)?;
+    let pipe_read = owned(read_raw);
+    let pipe_write = owned(write_raw);
+
+    // 読み取り端は子プロセスへ継承させない（GP03）。
+    // SAFETY: いま作った有効な読み取り側パイプハンドル。
+    unsafe {
+        SetHandleInformation(
+            handle_of(&pipe_read),
+            HANDLE_FLAG_INHERIT.0,
+            HANDLE_FLAGS(0),
+        )
+    }
+    .map_err(win32_err)?;
+
+    // stdin / stderr 用の NUL デバイスを開く（GP03）。
+    // SAFETY: 定数ワイド文字列と有効な `sa_inherit` へのポインタを渡す。
+    let nul_raw = unsafe {
+        CreateFileW(
+            w!("NUL"),
+            (GENERIC_READ | GENERIC_WRITE).0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            Some(&sa_inherit),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .map_err(win32_err)?;
+    let nul = owned(nul_raw);
+
+    // 起動前に Job Object を確保しておく（失敗時はプロセスを起動しない）。
+    let job = Job::kill_on_close().map_err(|e| GitError::Failed(win32_code(e.code)))?;
+
+    let pi = {
+        // 継承するハンドルを `[nul, pipe_write]` の 2 つだけに厳格限定する（INC-20261203-001 対策）。
+        // `inherit_handles` は `_attr_guard` より先に宣言して解放順序を保証する。
+        let inherit_handles = [handle_of(&nul), handle_of(&pipe_write)];
+        let mut bytes = 0usize;
+        // SAFETY: 必要サイズ取得のため `None` を渡す。
+        let _ = unsafe { InitializeProcThreadAttributeList(None, 1, None, &mut bytes) };
+        let mut attr_buf = vec![0usize; bytes.div_ceil(size_of::<usize>()).max(1)];
+        let attrs = LPPROC_THREAD_ATTRIBUTE_LIST(attr_buf.as_mut_ptr() as *mut c_void);
+        // SAFETY: `attr_buf` は `bytes` 以上のサイズを持ち、成功直後に `_attr_guard` へ渡す。
+        unsafe { InitializeProcThreadAttributeList(Some(attrs), 1, None, &mut bytes) }
+            .map_err(win32_err)?;
+        let _attr_guard = AttrListGuard(attrs);
+        // SAFETY: `attrs` は初期化済み、`inherit_handles` は `_attr_guard` 解放まで生存する。
+        unsafe {
+            UpdateProcThreadAttribute(
+                attrs,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                Some(inherit_handles.as_ptr() as *const c_void),
+                size_of_val(&inherit_handles),
+                None,
+                None,
+            )
+        }
+        .map_err(win32_err)?;
+
+        let mut si = STARTUPINFOEXW::default();
+        si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = handle_of(&nul);
+        si.StartupInfo.hStdOutput = handle_of(&pipe_write);
+        si.StartupInfo.hStdError = handle_of(&nul);
+        si.lpAttributeList = attrs;
+
+        let mut pi = PROCESS_INFORMATION::default();
+        let flags = CREATE_NO_WINDOW
+            | CREATE_SUSPENDED
+            | CREATE_UNICODE_ENVIRONMENT
+            | EXTENDED_STARTUPINFO_PRESENT;
+        // SAFETY: 各ワイド文字列・環境ブロック・属性リスト・`si`・`pi` は CreateProcessW 呼び出しの間生きている。
+        unsafe {
+            CreateProcessW(
+                PCWSTR(app_wide.as_ptr()),
+                Some(PWSTR(cmdline.as_mut_ptr())),
+                None,
+                None,
+                true,
+                flags,
+                Some(env_block.as_ptr() as *const c_void),
+                PCWSTR(cwd_wide.as_ptr()),
+                &si.StartupInfo,
+                &mut pi,
+            )
+        }
+        .map_err(win32_err)?;
+        pi
+    };
+
+    // 子プロセスが引き継いだ端は親側ですぐ閉じる（子終了時にパイプが確実に EOF になる）。
+    drop(pipe_write);
+    drop(nul);
+
+    let process = owned(pi.hProcess);
+    let thread = owned(pi.hThread);
+
+    if let Err(e) = job.assign(handle_of(&process)) {
+        // SAFETY: 停止中の有効なプロセスハンドル。ジョブ割り当て失敗時は残さず終了する。
+        let _ = unsafe { TerminateProcess(handle_of(&process), 1) };
+        return Err(GitError::Failed(win32_code(e.code)));
+    }
+
+    let reader = match thread::Builder::new()
+        .name("ulide-git-read".into())
+        .stack_size(READER_STACK)
+        .spawn(move || read_pipe(pipe_read, cap))
+    {
+        Ok(h) => h,
+        Err(_) => {
+            job.terminate(1);
+            return Err(GitError::Failed(0));
+        }
+    };
+
+    // SAFETY: 作ったばかりの停止中スレッドハンドル。
+    if unsafe { ResumeThread(handle_of(&thread)) } == u32::MAX {
+        let code = last_win32_code();
+        reap(job, reader);
+        return Err(GitError::Failed(code));
+    }
+    drop(thread);
+
+    let deadline = Instant::now().checked_add(timeout);
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            reap(job, reader);
+            return Err(GitError::Cancelled);
+        }
+        let slice_ms = match deadline {
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    reap(job, reader);
+                    return Err(GitError::TimedOut);
+                }
+                let rem = dl.saturating_duration_since(now);
+                (rem.as_millis().min(WAIT_SLICE.as_millis()) as u32).max(1)
+            }
+            None => WAIT_SLICE.as_millis() as u32,
+        };
+        // SAFETY: 有効なプロセスハンドル。
+        let wait = unsafe { WaitForSingleObject(handle_of(&process), slice_ms) };
+        if wait == WAIT_OBJECT_0 {
+            break;
+        }
+        if wait != WAIT_TIMEOUT {
+            let code = last_win32_code();
+            reap(job, reader);
+            return Err(GitError::Failed(code));
+        }
+    }
+
+    let mut exit_code = 0u32;
+    // SAFETY: 終了済みの有効なプロセスハンドル。
+    unsafe { GetExitCodeProcess(handle_of(&process), &mut exit_code) }.map_err(win32_err)?;
+
+    // 万一孫プロセスが残っていても `KILL_ON_JOB_CLOSE` で終了させてパイプ EOF を保証する。
+    drop(job);
+
+    let read = reader.join().map_err(|_| GitError::Failed(0))?;
+    if let Some(code) = read.io_err {
+        return Err(GitError::Failed(code));
+    }
+    Ok(GitOutput {
+        exit_code,
+        stdout: read.stdout,
+        truncated: read.truncated,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::UI::Shell::CommandLineToArgvW;
+
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "ulide-git-test-{}-{}-{n}",
+                std::process::id(),
+                label
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn split_cmdline(cmd: &[u16]) -> Vec<String> {
+        let mut argc = 0;
+        // SAFETY: `cmd` は NUL 終端。戻りは argc 個の NUL 終端文字列で、読み取り後に LocalFree する。
+        unsafe {
+            let argv = CommandLineToArgvW(PCWSTR(cmd.as_ptr()), &mut argc);
+            assert!(!argv.is_null());
+            let out = (0..argc as usize)
+                .map(|i| {
+                    let p = (*argv.add(i)).0;
+                    let mut n = 0;
+                    while *p.add(n) != 0 {
+                        n += 1;
+                    }
+                    String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
+                })
+                .collect();
+            LocalFree(Some(HLOCAL(argv as *mut _)));
+            out
+        }
+    }
+
+    fn parse_env_block(block: &[u16]) -> Vec<(String, String)> {
+        assert!(block.len() >= 2);
+        assert_eq!(block[block.len() - 1], 0);
+        assert_eq!(block[block.len() - 2], 0);
+        let mut entries = Vec::new();
+        let mut start = 0;
+        while start < block.len() && block[start] != 0 {
+            let mut end = start;
+            while block[end] != 0 {
+                end += 1;
+            }
+            let s = String::from_utf16_lossy(&block[start..end]);
+            // 先頭 `=`（例：`=C:=C:\work`）を壊さないよう、インデックス 1 以降から最初の `=` を探す。
+            let eq = s[1..].find('=').expect("env entry must contain '='") + 1;
+            entries.push((s[..eq].to_string(), s[eq + 1..].to_string()));
+            start = end + 1;
+        }
+        assert_eq!(start, block.len() - 1);
+        entries
+    }
+
+    /// タイムアウト・キャンセル・環境変数受け渡し試験用の子プロセス入口。
+    /// 環境変数 `ULIDE_GIT_TEST_MODE` が無ければ即座に戻る。
+    #[test]
+    #[ignore = "helper entry for GP02/GP04 child process tests"]
+    fn gp04_child_helper() {
+        let Ok(mode) = std::env::var("ULIDE_GIT_TEST_MODE") else {
+            return;
+        };
+        match mode.as_str() {
+            "sleep" => thread::sleep(Duration::from_secs(30)),
+            "env" => {
+                println!(
+                    "PROMPT={}",
+                    std::env::var("GIT_TERMINAL_PROMPT").unwrap_or_default()
+                );
+                println!(
+                    "LOCKS={}",
+                    std::env::var("GIT_OPTIONAL_LOCKS").unwrap_or_default()
+                );
+            }
+            other => panic!("unknown ULIDE_GIT_TEST_MODE: {other}"),
+        }
+    }
+
+    #[test]
+    fn runner_is_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Win32GitRunner>();
+    }
+
+    /// GP01: 相対パスやカレントディレクトリを無視し、絶対パスの PATH 要素だけから `git.exe` を解決する。
+    #[test]
+    fn gp01_resolve_git_exe_ignores_relative_and_cwd() {
+        let tmp = TempDir::new("gp01");
+        let bin1 = tmp.path().join("bin1");
+        let bin2 = tmp.path().join("bin2");
+        fs::create_dir_all(&bin1).unwrap();
+        fs::create_dir_all(&bin2).unwrap();
+        let fake_git = bin2.join("git.exe");
+        fs::write(&fake_git, b"").unwrap();
+
+        // 相対パスだけの PATH は、存在判定が true を返しても絶対に採用しない。
+        let rel_only = OsString::from(".;sub\\dir;C:rel;\\drive_rel;");
+        assert_eq!(resolve_git_exe_in_path_with(&rel_only, |_| true), None);
+
+        // 空・相対・git.exe なし絶対パスを飛ばして、最初に見つかった絶対パスの git.exe を返す。
+        let path_var = std::env::join_paths([
+            PathBuf::new(),
+            PathBuf::from("."),
+            PathBuf::from("relative"),
+            bin1.clone(),
+            bin2.clone(),
+        ])
+        .unwrap();
+        assert_eq!(resolve_git_exe_in_path(&path_var), Some(fake_git));
+
+        // 存在しないディレクトリだけの PATH なら None。
+        let absent = std::env::join_paths([bin1]).unwrap();
+        assert_eq!(resolve_git_exe_in_path(&absent), None);
+    }
+
+    /// GP02: 安全固定引数・各 GitOp のサブコマンド・引用符エスケープ・NUL 拒否。
+    #[test]
+    fn gp02_command_line_safe_flags_and_quoting() {
+        let exe = Path::new(r"C:\Program Files\Git\cmd\git.exe");
+        let expected_prefix = [
+            r"C:\Program Files\Git\cmd\git.exe",
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.pager=cat",
+            "-c",
+            "diff.external=",
+            "-c",
+            "core.quotePath=false",
+        ];
+
+        let rev = split_cmdline(&build_command_line(exe, &GitOp::RevParse).unwrap());
+        assert_eq!(
+            rev,
+            [
+                &expected_prefix[..],
+                &["rev-parse", "--show-toplevel", "--git-dir", "--show-prefix"],
+            ]
+            .concat()
+        );
+
+        let st = split_cmdline(&build_command_line(exe, &GitOp::Status).unwrap());
+        assert_eq!(
+            st,
+            [
+                &expected_prefix[..],
+                &[
+                    "status",
+                    "--porcelain=v2",
+                    "--branch",
+                    "--ignored=matching",
+                    "-unormal",
+                    "-z",
+                ],
+            ]
+            .concat()
+        );
+
+        let tricky_paths = [
+            "src/main.rs",
+            "dir with spaces/file name.txt",
+            "日本語 フォルダ/設定.toml",
+            "-leading-dash.txt",
+            "--no-ext-diff",
+            "quote\"inside.txt",
+            r#"bs\"quote.txt"#,
+            r"trailing\",
+            r"trailing\\",
+            "a&b%PATH%^c.txt",
+        ];
+        for p in tricky_paths {
+            let cmd = build_command_line(
+                exe,
+                &GitOp::DiffHead {
+                    repo_rel: p.to_string(),
+                },
+            )
+            .unwrap();
+            let argv = split_cmdline(&cmd);
+            let mut want: Vec<&str> = expected_prefix.to_vec();
+            want.extend_from_slice(&[
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--unified=0",
+                "HEAD",
+                "--",
+                p,
+            ]);
+            assert_eq!(argv, want, "round-trip failed for {p:?}");
+        }
+
+        // NUL バイトを含むパスは拒否する。
+        let err = build_command_line(
+            exe,
+            &GitOp::DiffHead {
+                repo_rel: "bad\0path.txt".to_string(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, GitError::Failed(ERROR_INVALID_PARAMETER.0));
+    }
+
+    /// GP02: 環境変数ブロックは `GIT_TERMINAL_PROMPT=0` / `GIT_OPTIONAL_LOCKS=0` を上書きし、
+    /// 大文字小文字非区別で重複排除・ソートされ、二重 NUL 終端される。
+    #[test]
+    fn gp02_env_block_overrides_dedups_and_sorts() {
+        let vars = vec![
+            (OsString::from("zeta"), OsString::from("last")),
+            (OsString::from("git_terminal_prompt"), OsString::from("1")),
+            (OsString::from("Git_Optional_Locks"), OsString::from("1")),
+            (OsString::from("PATH"), OsString::from(r"C:\Windows")),
+            (OsString::from("=C:"), OsString::from(r"C:\work")),
+            (OsString::from("alpha"), OsString::from("first")),
+        ];
+        let block = build_env_block(vars);
+        let entries = parse_env_block(&block);
+
+        let prompt: Vec<_> = entries
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("GIT_TERMINAL_PROMPT"))
+            .collect();
+        assert_eq!(prompt.len(), 1);
+        assert_eq!(prompt[0].1, "0");
+
+        let locks: Vec<_> = entries
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("GIT_OPTIONAL_LOCKS"))
+            .collect();
+        assert_eq!(locks.len(), 1);
+        assert_eq!(locks[0].1, "0");
+
+        assert!(
+            entries
+                .iter()
+                .any(|(k, v)| k == "PATH" && v == r"C:\Windows")
+        );
+        assert!(entries.iter().any(|(k, v)| k == "=C:" && v == r"C:\work"));
+
+        // 大文字小文字非区別の昇順で並んでいること。
+        let keys: Vec<Vec<u16>> = entries
+            .iter()
+            .map(|(k, _)| fold_upper_utf16(&k.encode_utf16().collect::<Vec<_>>()))
+            .collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted);
+    }
+
+    /// GP03: 実 `git.exe` で一時リポジトリに対し `RevParse` / `Status` / `DiffHead` を実行できる。
+    #[test]
+    fn gp03_real_git_rev_parse_status_and_diff_head() {
+        let Some(git_exe) = resolve_git_exe() else {
+            return;
+        };
+        let tmp = TempDir::new("gp03");
+        let repo = tmp.path().join("repo");
+        let non_repo = tmp.path().join("non_repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&non_repo).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new(&git_exe)
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .expect("spawn git for test setup");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        git(&["init"]);
+        git(&["config", "user.name", "ULIDE Test"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+
+        let dash_file = "-dash 日本語.txt";
+        fs::write(repo.join("hello.txt"), "line1\nline2\n").unwrap();
+        fs::write(repo.join(dash_file), "alpha\nbeta\n").unwrap();
+        git(&["add", "--", "hello.txt", dash_file]);
+        git(&["commit", "-m", "initial"]);
+
+        // 変更＋未追跡を作成
+        fs::write(repo.join("hello.txt"), "line1\nline2-mod\nline3\n").unwrap();
+        fs::write(repo.join(dash_file), "alpha\nbeta-changed\n").unwrap();
+        fs::write(repo.join("untracked.txt"), "new\n").unwrap();
+
+        let runner = Win32GitRunner::new();
+        let cancel = AtomicBool::new(false);
+        let timeout = Duration::from_secs(5);
+
+        // RevParse（リポジトリ内）
+        let rev = runner
+            .run(&repo, &GitOp::RevParse, timeout, &cancel)
+            .unwrap();
+        assert_eq!(rev.exit_code, 0);
+        assert!(!rev.truncated);
+        let rev_txt = String::from_utf8(rev.stdout).unwrap();
+        let lines: Vec<&str> = rev_txt.lines().collect();
+        assert!(lines.len() >= 2, "rev-parse stdout: {rev_txt:?}");
+        assert!(lines[1].ends_with(".git"), "git-dir: {:?}", lines[1]);
+
+        // RevParse（非リポジトリ）
+        let non = runner
+            .run(&non_repo, &GitOp::RevParse, timeout, &cancel)
+            .unwrap();
+        assert_ne!(non.exit_code, 0);
+
+        // Status
+        let st = runner.run(&repo, &GitOp::Status, timeout, &cancel).unwrap();
+        assert_eq!(st.exit_code, 0);
+        assert!(!st.truncated);
+        let st_txt = String::from_utf8_lossy(&st.stdout);
+        assert!(st_txt.contains("# branch.oid "));
+        assert!(st_txt.contains("hello.txt"));
+        assert!(st_txt.contains(dash_file));
+        assert!(st_txt.contains("? untracked.txt"));
+
+        // DiffHead（先頭ハイフン＋日本語ファイル名も安全に渡せる）
+        let diff = runner
+            .run(
+                &repo,
+                &GitOp::DiffHead {
+                    repo_rel: dash_file.to_string(),
+                },
+                timeout,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(diff.exit_code, 0);
+        assert!(!diff.truncated);
+        let diff_txt = String::from_utf8_lossy(&diff.stdout);
+        assert!(
+            diff_txt.contains("@@ -2 +2 @@"),
+            "diff stdout: {diff_txt:?}"
+        );
+    }
+
+    /// GP04: 事前キャンセルは起動せず `Cancelled` を返す。
+    #[test]
+    fn gp04_pre_cancelled_returns_cancelled() {
+        let cancel = AtomicBool::new(true);
+        let err = Win32GitRunner::new()
+            .run(
+                Path::new(r"C:\no-such-dir-ulide"),
+                &GitOp::RevParse,
+                Duration::from_secs(5),
+                &cancel,
+            )
+            .unwrap_err();
+        assert_eq!(err, GitError::Cancelled);
+    }
+
+    /// GP04: 0 タイムアウト・短タイムアウト・実行中キャンセルで子プロセスを確実に強制終了し、ハングしない。
+    #[test]
+    fn gp04_timeout_and_mid_flight_cancel() {
+        let tmp = TempDir::new("gp04");
+        let cancel = AtomicBool::new(false);
+
+        if resolve_git_exe().is_some() {
+            let err = Win32GitRunner::new()
+                .run(tmp.path(), &GitOp::RevParse, Duration::ZERO, &cancel)
+                .unwrap_err();
+            assert_eq!(err, GitError::TimedOut);
+        }
+
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut app_wide = encode_wide_no_nul(exe.as_os_str()).unwrap();
+        app_wide.push(0);
+        let mut cwd_wide = encode_wide_no_nul(tmp.path().as_os_str()).unwrap();
+        cwd_wide.push(0);
+
+        let make_cmd = || {
+            let mut cmd = Vec::new();
+            push_quoted_wide(&mut cmd, &app_wide[..app_wide.len() - 1]);
+            cmd.extend(
+                " --ignored --exact git::tests::gp04_child_helper --nocapture".encode_utf16(),
+            );
+            cmd.push(0);
+            cmd
+        };
+
+        // 実プロセスへ GIT_TERMINAL_PROMPT=0 と GIT_OPTIONAL_LOCKS=0 が確実に渡ること。
+        let env_check_block = build_env_block(
+            std::env::vars_os()
+                .chain([(OsString::from("ULIDE_GIT_TEST_MODE"), OsString::from("env"))])
+                .chain([(OsString::from("git_terminal_prompt"), OsString::from("1"))])
+                .chain([(OsString::from("git_optional_locks"), OsString::from("1"))]),
+        );
+        let mut env_cmd = make_cmd();
+        let env_out = run_process(
+            &app_wide,
+            &mut env_cmd,
+            &cwd_wide,
+            &env_check_block,
+            CAP_REV_PARSE,
+            Duration::from_secs(5),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(env_out.exit_code, 0);
+        let env_txt = String::from_utf8_lossy(&env_out.stdout);
+        assert!(env_txt.contains("PROMPT=0"), "stdout: {env_txt:?}");
+        assert!(env_txt.contains("LOCKS=0"), "stdout: {env_txt:?}");
+
+        let sleep_env_block = build_env_block(std::env::vars_os().chain([(
+            OsString::from("ULIDE_GIT_TEST_MODE"),
+            OsString::from("sleep"),
+        )]));
+
+        // 短タイムアウトで強制終了されること。
+        let mut cmd = make_cmd();
+        let t0 = Instant::now();
+        let err = run_process(
+            &app_wide,
+            &mut cmd,
+            &cwd_wide,
+            &sleep_env_block,
+            CAP_REV_PARSE,
+            Duration::from_millis(150),
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(err, GitError::TimedOut);
+        assert!(t0.elapsed() < Duration::from_secs(3));
+
+        // 実行中キャンセルで速やかに終了されること。
+        let cancel_arc = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = cancel_arc.clone();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            cancel_trigger.store(true, Ordering::Relaxed);
+        });
+        let mut cmd2 = make_cmd();
+        let t1 = Instant::now();
+        let err = run_process(
+            &app_wide,
+            &mut cmd2,
+            &cwd_wide,
+            &sleep_env_block,
+            CAP_REV_PARSE,
+            Duration::from_secs(10),
+            &cancel_arc,
+        )
+        .unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(err, GitError::Cancelled);
+        assert!(t1.elapsed() < Duration::from_secs(3));
+    }
+
+    /// GP04: 出力上限超過時は `truncated = true` かつ上限バイト数ちょうどで打ち切る。
+    #[test]
+    fn gp04_output_cap_truncates_cleanly() {
+        let Some(git_exe) = resolve_git_exe() else {
+            return;
+        };
+        let tmp = TempDir::new("gp04-cap");
+        let out = std::process::Command::new(&git_exe)
+            .current_dir(tmp.path())
+            .args(["init"])
+            .output()
+            .expect("git init");
+        assert!(out.status.success());
+
+        let mut app_wide = encode_wide_no_nul(git_exe.as_os_str()).unwrap();
+        app_wide.push(0);
+        let mut cwd_wide = encode_wide_no_nul(tmp.path().as_os_str()).unwrap();
+        cwd_wide.push(0);
+        let mut cmd = build_command_line(&git_exe, &GitOp::RevParse).unwrap();
+        let env_block = build_env_block(std::env::vars_os());
+        let cancel = AtomicBool::new(false);
+
+        let out = run_process(
+            &app_wide,
+            &mut cmd,
+            &cwd_wide,
+            &env_block,
+            8,
+            Duration::from_secs(5),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert!(out.truncated);
+        assert_eq!(out.stdout.len(), 8);
+    }
+}

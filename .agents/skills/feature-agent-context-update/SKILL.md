@@ -11,7 +11,7 @@ disable-model-invocation: false
 
 # Update Coding Agent Context
 
-Refresh the managed Spec Kit section inside the active coding agent's context/instruction file (e.g. `AGENTS.md`, `AGENTS.md`, `.github/copilot-instructions.md`) so it points at the current feature's implementation plan.
+Refresh the managed Spec Kit section inside the active coding agent's context/instruction file (e.g. `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`) so it points at the current feature's implementation plan.
 
 ## User Input
 
@@ -54,6 +54,7 @@ Resolve the following, in order, before touching any file:
 
    - Use the **project-relative** path for the plan reference (e.g. `specs/003-user-auth/plan.md`), not an absolute path.
    - If the context file already contains both markers, replace the content between them (keep the markers themselves).
+   - If sibling agent context files at the project root (such as `AGENTS.md` or `CLAUDE.md`) also exist and already contain both markers, update their managed block to the same `plan_path` so multi-agent setups stay in sync.
    - If the file exists but contains no markers, append the block to the end of the file, separated by one blank line.
    - If the file does not exist, create it containing only the block.
    - Do not modify anything outside the managed block.

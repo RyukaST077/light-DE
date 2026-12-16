@@ -7,12 +7,13 @@
 
 use std::borrow::Cow;
 
+use ulide_core::git::{DirStatus, FileStatus, RepoStatus};
 use ulide_core::search::fold;
 use ulide_core::workspace::{DirState, NodeId, NodeKind, ROOT, Tree, escape_display};
 use ulide_platform::ui::{
-    FontRole, ImeEvent, KeyEvent, MonoShaper, MouseButton, MouseEvent, MouseKind, NameEditProbe,
-    NoClipboard, PointDip, RectDip, Renderer, TextShaper, TreeProbe, TreeRowProbe, Window,
-    layout_owner,
+    Color, FontRole, ImeEvent, KeyEvent, MonoShaper, MouseButton, MouseEvent, MouseKind,
+    NameEditProbe, NoClipboard, PointDip, RectDip, Renderer, TextShaper, TreeProbe, TreeRowProbe,
+    Window, layout_owner,
 };
 
 use crate::command::TreeSel;
@@ -45,6 +46,8 @@ const TIP_GAP: f32 = 2.0;
 const TIP_MAX_W: f32 = 600.0;
 /// 表示するまでの無効化用の矩形の高さ（実際の高さより大きく見積もる）。
 const TIP_EST_H: f32 = 32.0;
+/// Git 状態バッジの左右の余白（DIP：contracts/ui-app.md §3.2）。
+const BADGE_PAD: f32 = 4.0;
 
 /// 読み込み中の疑似行（`node` は読み込み中のフォルダ、字下げは子の位置）。
 const F_LOADING: u16 = 1;
@@ -249,12 +252,12 @@ fn fit<'a>(r: &mut dyn Renderer, s: &'a str, max_w: f32) -> Cow<'a, str> {
 }
 
 fn fit_with(s: &str, max_w: f32, mut width: impl FnMut(&str) -> f32) -> Cow<'_, str> {
-    if s.chars().count() as f32 * MAX_CHAR_W <= max_w || width(s) <= max_w {
+    if s.is_empty() || s.chars().count() as f32 * MAX_CHAR_W <= max_w || width(s) <= max_w {
         return Cow::Borrowed(s);
     }
     let cuts: Vec<usize> = s.char_indices().map(|(i, _)| i).collect();
     // 収まる最大の文字数を二分探索（0 文字なら「…」だけ）
-    let (mut lo, mut hi) = (0usize, cuts.len());
+    let (mut lo, mut hi) = (0usize, cuts.len().saturating_sub(1));
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
         let cand = format!("{}…", &s[..cuts[mid]]);
@@ -265,6 +268,42 @@ fn fit_with(s: &str, max_w: f32, mut width: impl FnMut(&str) -> f32) -> Cow<'_, 
         }
     }
     Cow::Owned(format!("{}…", &s[..cuts[lo]]))
+}
+
+/// 1 行の Git 装飾（文字色・右端バッジ・無視フラグ：contracts/ui-app.md §3.2）。
+fn git_row_style(
+    tree: &Tree,
+    id: NodeId,
+    kind: NodeKind,
+    theme: &Theme,
+    git: Option<&RepoStatus>,
+) -> (Color, Option<&'static str>, bool) {
+    let Some(status) = git else {
+        return (theme.chrome_fg, None, false);
+    };
+    if id == ROOT {
+        return (theme.chrome_fg, None, false);
+    }
+    let ws_rel = tree.rel_dir_of(id);
+    if kind == NodeKind::File {
+        match status.file_status(&ws_rel) {
+            Some(FileStatus::Conflict) => (theme.git_deleted, Some("C"), false),
+            Some(FileStatus::Modified) => (theme.git_modified, Some("M"), false),
+            Some(FileStatus::Added) => (theme.git_added, Some("A"), false),
+            Some(FileStatus::Renamed) => (theme.git_modified, Some("R"), false),
+            Some(FileStatus::Untracked) => (theme.git_added, Some("U"), false),
+            Some(FileStatus::Ignored) => (theme.git_ignored, None, true),
+            None => (theme.chrome_fg, None, false),
+        }
+    } else {
+        match status.dir_status(&ws_rel) {
+            Some(DirStatus::Conflict) => (theme.git_deleted, Some("C"), false),
+            Some(DirStatus::Changed) => (theme.git_modified, Some("●"), false),
+            Some(DirStatus::Untracked) => (theme.git_added, Some("U"), false),
+            Some(DirStatus::Ignored) => (theme.git_ignored, None, true),
+            None => (theme.chrome_fg, None, false),
+        }
+    }
 }
 
 /// 表示用のルートのパス（`\\?\C:\…` の接頭辞は外す）。S-13 の置き換え済み。
@@ -823,6 +862,20 @@ impl TreeView {
         theme: &Theme,
         focused: bool,
     ) {
+        self.paint_with_git(r, shaper, tree, theme, focused, None);
+    }
+
+    /// Git 状態装飾つきで描画する（単位 #21：contracts/ui-app.md §3.2）。`git` が `None` のときは
+    /// [`TreeView::paint_with`] と同じ。見えている行だけを対象に相対パスから色と右端バッジを引く（CON-004）。
+    pub fn paint_with_git(
+        &mut self,
+        r: &mut dyn Renderer,
+        shaper: &dyn TextShaper,
+        tree: Option<&Tree>,
+        theme: &Theme,
+        focused: bool,
+        git: Option<&RepoStatus>,
+    ) {
         let rect = self.rect;
         r.fill_rect(rect, theme.chrome_bg);
         let Some(tree) = tree else {
@@ -881,6 +934,17 @@ impl TreeView {
             }
             let id = row.node;
             let kind = tree.kind(id);
+            let is_renaming = self
+                .editing
+                .as_ref()
+                .is_some_and(|e| e.target == EditTarget::Rename { node: id });
+            let is_deleting = tree.is_deleting(id);
+            let is_unreadable = kind != NodeKind::File && tree.state(id) == DirState::Unreadable;
+            let (row_color, badge, ignored) = if is_renaming || is_deleting || is_unreadable {
+                (theme.chrome_fg, None, false)
+            } else {
+                git_row_style(tree, id, kind, theme, git)
+            };
             if kind != NodeKind::File {
                 let glyph = if tree.is_expanded(id) {
                     GLYPH_EXPANDED
@@ -891,7 +955,12 @@ impl TreeView {
                     x: bx + GLYPH_DX,
                     y: ty,
                 };
-                r.draw_text(glyph, FontRole::Ui, o, theme.chrome_fg);
+                let glyph_color = if ignored {
+                    theme.git_ignored
+                } else {
+                    theme.chrome_fg
+                };
+                r.draw_text(glyph, FontRole::Ui, o, glyph_color);
             }
             let name = self.display_name(tree, id);
             let o = PointDip { x: nx, y: ty };
@@ -908,19 +977,40 @@ impl TreeView {
                 };
                 ed.input
                     .paint(r, shaper, theme, ir, focused, theme.focus_border);
-            } else if tree.is_deleting(id) {
+            } else if is_deleting {
                 let full = format!("{name} {}", messages::TREE_DELETING);
                 let s = fit_with(&full, avail, |text| {
                     r.measure_transient_text(text, FontRole::Ui).w
                 });
                 r.draw_transient_text(&s, FontRole::Ui, o, theme.line_number);
-            } else if kind != NodeKind::File && tree.state(id) == DirState::Unreadable {
+            } else if is_unreadable {
                 let full = format!("{name} {}", messages::TREE_UNREADABLE);
                 let s = fit(r, &full, avail);
                 r.draw_text(&s, FontRole::Ui, o, theme.line_number);
             } else {
-                let s = fit(r, &name, avail);
-                r.draw_text(&s, FontRole::Ui, o, theme.chrome_fg);
+                // バッジは名前の右端。名前に 1 文字も割けない幅なら出さない。
+                let mut name_avail = avail;
+                let mut badge_at = None;
+                if let Some(b) = badge {
+                    let bw = r.measure_text(b, FontRole::Ui).w;
+                    let bx_badge = text_right - BADGE_PAD - bw;
+                    if bx_badge > nx {
+                        badge_at = Some((b, bx_badge));
+                        name_avail = (bx_badge - BADGE_PAD - nx).max(0.0);
+                    }
+                }
+                if name_avail > 0.0 {
+                    let s = fit(r, &name, name_avail);
+                    if badge_at.is_none()
+                        || s.as_ref() != "…"
+                        || r.measure_text("…", FontRole::Ui).w <= name_avail
+                    {
+                        r.draw_text(&s, FontRole::Ui, o, row_color);
+                    }
+                }
+                if let Some((b, bx_badge)) = badge_at {
+                    r.draw_text(b, FontRole::Ui, PointDip { x: bx_badge, y: ty }, row_color);
+                }
             }
         }
         if bar {
@@ -3203,5 +3293,415 @@ mod tests {
         assert_eq!(probe_of(&v, &t).op, "editing");
         v.end_edit();
         assert_eq!(probe_of(&v, &t).op, "confirm");
+    }
+
+    // ---- Git 状態装飾（単位 #21：contracts/ui-app.md §3.2） ----
+
+    fn paint_git(
+        v: &mut TreeView,
+        t: Option<&Tree>,
+        theme: &Theme,
+        git: Option<&RepoStatus>,
+    ) -> Vec<DrawOp> {
+        let mut r = RecordingRenderer::new();
+        v.paint_with_git(&mut r, &MonoShaper, t, theme, true, git);
+        r.ops
+    }
+
+    /// 指定した行番号 `row_idx`（画面上 0 始まり）の `DrawText` 命令一覧（`(text, origin.x, color)`）。
+    fn row_texts(ops: &[DrawOp], rect_y: f32, row_idx: usize) -> Vec<(String, f32, Color)> {
+        let y_lo = rect_y + row_idx as f32 * ROW_H;
+        let y_hi = y_lo + ROW_H;
+        ops.iter()
+            .filter_map(|o| match o {
+                DrawOp::DrawText { s, origin, c, .. } if origin.y >= y_lo && origin.y < y_hi => {
+                    Some((s.clone(), origin.x, *c))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn git_file_decorations_draw_exact_badges_and_colors() {
+        let mut t = mk(&[
+            ("src", true),
+            ("a_added.rs", false),
+            ("c_conflict.rs", false),
+            ("clean.rs", false),
+            ("i_ignored.log", false),
+            ("m_mod.rs", false),
+            ("r_ren.rs", false),
+            ("u_untracked.rs", false),
+        ]);
+        let src = child(&t, ROOT, "src");
+        load(&mut t, src, &[("Nested.rs", false)]);
+        let mut v = view(&t);
+
+        let mut st = RepoStatus::default();
+        st.files
+            .insert("c_conflict.rs".into(), FileStatus::Conflict);
+        st.files.insert("m_mod.rs".into(), FileStatus::Modified);
+        st.files.insert("a_added.rs".into(), FileStatus::Added);
+        st.files.insert("r_ren.rs".into(), FileStatus::Renamed);
+        st.files
+            .insert("u_untracked.rs".into(), FileStatus::Untracked);
+        st.files.insert("i_ignored.log".into(), FileStatus::Ignored);
+        st.files
+            .insert("src/nested.rs".into(), FileStatus::Modified);
+        st.dirs.insert("src".into(), DirStatus::Changed);
+
+        // LIGHT と DARK の両方で全ファイル状態・色・右端バッジ位置を確認
+        for theme in [&LIGHT, &crate::theme::DARK] {
+            let ops = paint_git(&mut v, Some(&t), theme, Some(&st));
+            // バッジ幅は RecordingRenderer で 1 文字 = 7.0 DIP、スクロールバーなし
+            let badge_x = RECT.right() - BADGE_PAD - 7.0;
+
+            let cases: &[(&str, Color, Option<&str>)] = &[
+                ("c_conflict.rs", theme.git_deleted, Some("C")),
+                ("m_mod.rs", theme.git_modified, Some("M")),
+                ("a_added.rs", theme.git_added, Some("A")),
+                ("r_ren.rs", theme.git_modified, Some("R")),
+                ("u_untracked.rs", theme.git_added, Some("U")),
+                ("i_ignored.log", theme.git_ignored, None),
+                ("clean.rs", theme.chrome_fg, None),
+                ("Nested.rs", theme.git_modified, Some("M")),
+            ];
+
+            for &(fname, want_color, want_badge) in cases {
+                let id = if fname == "Nested.rs" {
+                    child(&t, src, fname)
+                } else {
+                    child(&t, ROOT, fname)
+                };
+                let row_idx = v.row_of(id).expect("visible row");
+                let items = row_texts(&ops, RECT.y, row_idx);
+                assert!(
+                    items.iter().any(|(s, _, c)| s == fname && *c == want_color),
+                    "{fname}: items={items:?}"
+                );
+                match want_badge {
+                    Some(b) => {
+                        assert_eq!(items.len(), 2, "{fname}: {items:?}");
+                        assert!(
+                            items
+                                .iter()
+                                .any(|(s, x, c)| s == b && *x == badge_x && *c == want_color),
+                            "{fname} badge {b}: items={items:?}"
+                        );
+                    }
+                    None => {
+                        assert_eq!(items.len(), 1, "{fname} must have no badge: {items:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn git_folder_propagation_and_root_undecorated() {
+        let mut t = mk(&[
+            ("d_changed", true),
+            ("d_clean", true),
+            ("d_conflict", true),
+            ("d_ignored", true),
+            ("d_untracked", true),
+        ]);
+        let d_ignored = child(&t, ROOT, "d_ignored");
+        load(&mut t, d_ignored, &[("cache.bin", false)]);
+        let d_untracked = child(&t, ROOT, "d_untracked");
+        load(&mut t, d_untracked, &[("draft.txt", false)]);
+        let mut v = view(&t);
+
+        let mut st = RepoStatus::default();
+        // ルート "" に Conflict があっても ROOT 行は装飾しない
+        st.dirs.insert(String::new(), DirStatus::Conflict);
+        st.dirs.insert("d_changed".into(), DirStatus::Changed);
+        st.dirs.insert("d_conflict".into(), DirStatus::Conflict);
+        st.dirs.insert("d_untracked".into(), DirStatus::Untracked);
+        st.untracked_dirs.push("d_untracked/".into());
+        st.dirs.insert("d_ignored".into(), DirStatus::Ignored);
+        st.ignored_dirs.push("d_ignored/".into());
+
+        let ops = paint_git(&mut v, Some(&t), &LIGHT, Some(&st));
+        let badge_x = RECT.right() - BADGE_PAD - 7.0;
+
+        // ROOT 行（行 0）：展開記号とルート名のみ、装飾・バッジなし
+        let root_items = row_texts(&ops, RECT.y, 0);
+        assert_eq!(root_items.len(), 2, "ROOT: {root_items:?}");
+        assert!(
+            root_items
+                .iter()
+                .any(|(s, _, c)| s == "▾" && *c == LIGHT.chrome_fg)
+        );
+        assert!(
+            root_items
+                .iter()
+                .any(|(s, _, c)| s == "ws" && *c == LIGHT.chrome_fg)
+        );
+
+        let dir_cases: &[(&str, &str, Color, Color, Option<&str>)] = &[
+            (
+                "d_changed",
+                "▸",
+                LIGHT.chrome_fg,
+                LIGHT.git_modified,
+                Some("●"),
+            ),
+            (
+                "d_conflict",
+                "▸",
+                LIGHT.chrome_fg,
+                LIGHT.git_deleted,
+                Some("C"),
+            ),
+            (
+                "d_untracked",
+                "▾",
+                LIGHT.chrome_fg,
+                LIGHT.git_added,
+                Some("U"),
+            ),
+            ("d_ignored", "▾", LIGHT.git_ignored, LIGHT.git_ignored, None),
+            ("d_clean", "▸", LIGHT.chrome_fg, LIGHT.chrome_fg, None),
+        ];
+        for &(dname, glyph, exp_color, name_color, want_badge) in dir_cases {
+            let id = child(&t, ROOT, dname);
+            let row_idx = v.row_of(id).unwrap();
+            let items = row_texts(&ops, RECT.y, row_idx);
+            assert!(
+                items.iter().any(|(s, _, c)| s == glyph && *c == exp_color),
+                "{dname} expander: {items:?}"
+            );
+            assert!(
+                items.iter().any(|(s, _, c)| s == dname && *c == name_color),
+                "{dname} name: {items:?}"
+            );
+            match want_badge {
+                Some(b) => {
+                    assert_eq!(items.len(), 3, "{dname}: {items:?}");
+                    assert!(
+                        items
+                            .iter()
+                            .any(|(s, x, c)| s == b && *x == badge_x && *c == name_color),
+                        "{dname} badge: {items:?}"
+                    );
+                }
+                None => {
+                    assert_eq!(items.len(), 2, "{dname} must have no badge: {items:?}");
+                }
+            }
+        }
+
+        // 無視フォルダ配下のファイルは Ignored 継承、未追跡フォルダ配下のファイルは Untracked 継承
+        let cache_row = v.row_of(child(&t, d_ignored, "cache.bin")).unwrap();
+        let cache_items = row_texts(&ops, RECT.y, cache_row);
+        assert_eq!(cache_items.len(), 1);
+        assert_eq!(cache_items[0].0, "cache.bin");
+        assert_eq!(cache_items[0].2, LIGHT.git_ignored);
+
+        let draft_row = v.row_of(child(&t, d_untracked, "draft.txt")).unwrap();
+        let draft_items = row_texts(&ops, RECT.y, draft_row);
+        assert_eq!(draft_items.len(), 2);
+        assert!(
+            draft_items
+                .iter()
+                .any(|(s, _, c)| s == "draft.txt" && *c == LIGHT.git_added)
+        );
+        assert!(
+            draft_items
+                .iter()
+                .any(|(s, x, c)| s == "U" && *x == badge_x && *c == LIGHT.git_added)
+        );
+    }
+
+    #[test]
+    fn git_narrow_width_truncates_name_without_overlapping_badge_or_scrollbar() {
+        let long_name = "a_very_long_modified_file_name_for_truncation.rs";
+        let t = mk(&[(long_name, false), ("x", false)]);
+        let mut st = RepoStatus::default();
+        st.files.insert(long_name.into(), FileStatus::Modified);
+        st.files.insert("x".into(), FileStatus::Added);
+
+        // 狭い幅（120 DIP）：名前がバッジと重ならずに「…」で切られる
+        let narrow = RectDip {
+            x: 0.0,
+            y: 26.0,
+            w: 120.0,
+            h: 200.0,
+        };
+        let mut v = TreeView::new();
+        v.set_rect(narrow);
+        v.rebuild_rows(&t);
+        let ops = paint_git(&mut v, Some(&t), &LIGHT, Some(&st));
+
+        let row1 = row_texts(&ops, narrow.y, 1);
+        assert_eq!(row1.len(), 2, "{row1:?}");
+        let (drawn_name, nx, nc) = &row1[0];
+        let (drawn_badge, bx, bc) = &row1[1];
+        assert!(drawn_name.ends_with('…'), "truncated: {drawn_name}");
+        assert_eq!(*nc, LIGHT.git_modified);
+        assert_eq!(drawn_badge, "M");
+        assert_eq!(*bc, LIGHT.git_modified);
+        let name_w = drawn_name.chars().count() as f32 * 7.0;
+        let badge_w = 7.0;
+        assert!(
+            *nx + name_w + BADGE_PAD <= *bx,
+            "name ({nx}..{}) must not overlap badge at {bx}",
+            *nx + name_w
+        );
+        assert!(
+            *bx + badge_w <= narrow.right() - BADGE_PAD,
+            "badge ({bx}..{}) exceeds right pad",
+            *bx + badge_w
+        );
+
+        // 極端に狭い幅（nx = 36）：パニックせず重なりも出ない
+        for w in [42.0, 48.0, 50.0, 54.0, 58.0] {
+            let tiny = RectDip { w, ..narrow };
+            v.set_rect(tiny);
+            let ops = paint_git(&mut v, Some(&t), &LIGHT, Some(&st));
+            for row_idx in [1, 2] {
+                let items = row_texts(&ops, tiny.y, row_idx);
+                if items.len() == 2 {
+                    let (n_str, n_x, _) = &items[0];
+                    let (_, b_x, _) = &items[1];
+                    let n_w = n_str.chars().count() as f32 * 7.0;
+                    assert!(
+                        *n_x + n_w <= *b_x,
+                        "w={w}, row={row_idx}: overlap ({n_str} at {n_x}+{n_w} > {b_x})"
+                    );
+                }
+            }
+        }
+
+        // スクロールバーがあるとき：バッジはスクロールバー左端 − 4 DIP に収まる
+        let t_many = mk_files(100);
+        let mut st_many = RepoStatus::default();
+        st_many.files.insert("f0000".into(), FileStatus::Conflict);
+        let mut v_many = view(&t_many);
+        assert!(v_many.has_bar());
+        let ops = paint_git(&mut v_many, Some(&t_many), &LIGHT, Some(&st_many));
+        let f0_items = row_texts(&ops, RECT.y, 1);
+        let badge = f0_items.iter().find(|(s, _, _)| s == "C").expect("badge C");
+        assert_eq!(badge.1, RECT.right() - BAR_W - BADGE_PAD - 7.0);
+        assert_eq!(badge.2, LIGHT.git_deleted);
+    }
+
+    #[test]
+    fn git_none_matches_existing_paint_identically() {
+        let mut t = mk_ws();
+        let src = child(&t, ROOT, "src");
+        let b = child(&t, ROOT, "b.txt");
+        let mut v = view(&t);
+        v.select(b, &t);
+
+        let ops_paint = paint(&mut v, Some(&t));
+        let ops_paint_with = paint_ed(&mut v, &t);
+        let ops_git_none = paint_git(&mut v, Some(&t), &LIGHT, None);
+        assert_eq!(ops_git_none, ops_paint);
+        assert_eq!(ops_git_none, ops_paint_with);
+
+        // ワークスペースなしでも一致
+        assert_eq!(paint_git(&mut v, None, &LIGHT, None), paint(&mut v, None));
+        // 読み込み中でも一致
+        t.begin_load(src);
+        let ops_with = paint_ed(&mut v, &t);
+        let ops_none = paint_git(&mut v, Some(&t), &LIGHT, None);
+        assert_eq!(ops_none, ops_with);
+    }
+
+    #[test]
+    fn git_skips_virtual_renaming_deleting_unreadable_and_offscreen_rows() {
+        // 1) 名前変更・削除中・読み取り不可・仮の行は既存スタイルを保持しバッジを出さない
+        let mut t = mk(&[
+            ("d_del", true),
+            ("d_unr", true),
+            ("d_load", true),
+            ("ren.rs", false),
+        ]);
+        let d_del = child(&t, ROOT, "d_del");
+        let d_unr = child(&t, ROOT, "d_unr");
+        let d_load = child(&t, ROOT, "d_load");
+        let ren = child(&t, ROOT, "ren.rs");
+
+        t.set_deleting(d_del, true);
+        t.begin_load(d_unr);
+        t.finish_load(d_unr, Err(ErrorKind::PermissionDenied));
+        t.begin_load(d_load);
+        t.set_expanded(d_load, true);
+
+        let mut st = RepoStatus::default();
+        st.dirs.insert("d_del".into(), DirStatus::Ignored);
+        st.dirs.insert("d_unr".into(), DirStatus::Ignored);
+        st.dirs.insert("d_load".into(), DirStatus::Conflict);
+        st.files.insert("ren.rs".into(), FileStatus::Conflict);
+
+        let mut v = view(&t);
+        v.begin_rename(ren, &t);
+        let ops = paint_git(&mut v, Some(&t), &LIGHT, Some(&st));
+
+        // d_del：削除中ラベル（line_number）・展開記号は chrome_fg・バッジなし
+        let del_items = row_texts(&ops, RECT.y, v.row_of(d_del).unwrap());
+        assert_eq!(del_items.len(), 2, "d_del: {del_items:?}");
+        assert!(
+            del_items
+                .iter()
+                .any(|(s, _, c)| s == "▸" && *c == LIGHT.chrome_fg)
+        );
+        assert!(
+            del_items
+                .iter()
+                .any(|(s, _, c)| s == "d_del 削除中…" && *c == LIGHT.line_number)
+        );
+
+        // d_unr：読み取り不可（line_number）・展開記号は chrome_fg・バッジなし
+        let unr_items = row_texts(&ops, RECT.y, v.row_of(d_unr).unwrap());
+        assert_eq!(unr_items.len(), 2, "d_unr: {unr_items:?}");
+        assert!(
+            unr_items
+                .iter()
+                .any(|(s, _, c)| s == "▸" && *c == LIGHT.chrome_fg)
+        );
+        assert!(
+            unr_items
+                .iter()
+                .any(|(s, _, c)| s.contains(messages::TREE_UNREADABLE) && *c == LIGHT.line_number)
+        );
+
+        // d_load の直後の読み込み中疑似行：line_number・バッジなし
+        let load_row_idx = v.row_of(d_load).unwrap() + 1;
+        let load_items = row_texts(&ops, RECT.y, load_row_idx);
+        assert_eq!(load_items.len(), 1, "loading virtual: {load_items:?}");
+        assert_eq!(load_items[0].0, messages::TREE_LOADING);
+        assert_eq!(load_items[0].2, LIGHT.line_number);
+
+        // ren.rs：名前変更中は DrawText なし（TextInput が DrawShaped で描く）・バッジなし
+        let ren_items = row_texts(&ops, RECT.y, v.row_of(ren).unwrap());
+        assert!(
+            ren_items.is_empty(),
+            "renaming row must not draw text/badge: {ren_items:?}"
+        );
+
+        // 仮の新規作成行でもバッジなし
+        v.begin_new(ROOT, NodeKind::File, &t);
+        let ops = paint_git(&mut v, Some(&t), &LIGHT, Some(&st));
+        let edit_items = row_texts(&ops, RECT.y, 1);
+        assert!(edit_items.is_empty(), "new-file edit row: {edit_items:?}");
+
+        // 2) CON-004：大量の変更ファイルがあっても見えている行だけを描画する
+        let t_big = mk_files(1000);
+        let mut st_big = RepoStatus::default();
+        for i in 0..1000 {
+            st_big
+                .files
+                .insert(format!("f{i:04}"), FileStatus::Modified);
+        }
+        let mut v_big = view(&t_big);
+        let ops = paint_git(&mut v_big, Some(&t_big), &LIGHT, Some(&st_big));
+        // ルート（展開記号＋名前 = 2）＋ 表示ファイル 33 行 ×（名前＋バッジ = 2）= 68
+        assert_eq!(texts(&ops).len(), 2 + (VIS - 1) * 2);
+        assert!(has_text(&ops, "f0000", LIGHT.git_modified));
+        assert!(!has_text(&ops, "f0100", LIGHT.git_modified));
     }
 }

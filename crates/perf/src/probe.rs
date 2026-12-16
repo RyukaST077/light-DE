@@ -178,6 +178,58 @@ pub struct Full {
     pub terminal: Option<TermInfo>,
     /// 単位 #14：設定の状態（`settings`）。古い IDE・`"settings":null` の応答では None
     pub settings: Option<SettingsProbe>,
+    /// 単位 #21：Git 状態表示の要約（`git`）。古い IDE・`"git":null` の応答では None
+    pub git: Option<GitInfo>,
+}
+
+/// 単位 #21：`git`（specs/021-git-status-indicators/contracts/perf-cli.md §1）。パス・内容は持たない（原則 V）
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GitInfo {
+    pub enabled: bool,
+    pub active: bool,
+    pub branch: String,
+    pub detached: bool,
+    pub initial: bool,
+    /// `"none"|"merge"|"rebase"|"cherry_pick"|"revert"`
+    pub operation: String,
+    pub dirty_count: u64,
+    pub ahead: u64,
+    pub behind: u64,
+    pub status_text: String,
+    pub tree_marked: u64,
+    pub hunks: u64,
+    pub hunk_added: u64,
+    pub hunk_modified: u64,
+    pub hunk_deleted: u64,
+    pub refreshes: u64,
+    pub diff_runs: u64,
+    pub runner_calls: u64,
+}
+
+impl GitInfo {
+    pub fn brief(&self) -> String {
+        format!(
+            "git enabled {} active {} branch {:?} detached {} initial {} op {} dirty {} ahead {} behind {} text {:?} marked {} hunks {} (+{} ~{} -{}) refreshes {} diffs {} runner_calls {}",
+            self.enabled,
+            self.active,
+            self.branch,
+            self.detached,
+            self.initial,
+            self.operation,
+            self.dirty_count,
+            self.ahead,
+            self.behind,
+            self.status_text,
+            self.tree_marked,
+            self.hunks,
+            self.hunk_added,
+            self.hunk_modified,
+            self.hunk_deleted,
+            self.refreshes,
+            self.diff_runs,
+            self.runner_calls
+        )
+    }
 }
 
 /// 単位 #14：`settings`（specs/014-settings-theme-font/contracts/platform-settings.md §5）。
@@ -761,6 +813,7 @@ pub fn parse_full(json: &str) -> Option<Full> {
         errlog: parse_errlog(json),
         terminal: parse_terminal(json),
         settings: parse_settings(json),
+        git: parse_git(json),
         dialog_folder: json_bool(json, "dialog_folder"),
         dialog_unsaved: json_u64(json, "dialog_unsaved"),
         dialog_reason: json_string(json, "dialog_reason"),
@@ -1344,6 +1397,31 @@ fn parse_settings(json: &str) -> Option<SettingsProbe> {
     })
 }
 
+/// `"git":{…}`（無い・null・欠けたキーは None）
+fn parse_git(json: &str) -> Option<GitInfo> {
+    let b = object_body(json, "git")?;
+    Some(GitInfo {
+        enabled: json_bool(b, "enabled")?,
+        active: json_bool(b, "active")?,
+        branch: json_string(b, "branch")?,
+        detached: json_bool(b, "detached")?,
+        initial: json_bool(b, "initial")?,
+        operation: json_string(b, "operation")?,
+        dirty_count: json_u64(b, "dirty_count")?,
+        ahead: json_u64(b, "ahead")?,
+        behind: json_u64(b, "behind")?,
+        status_text: json_string(b, "status_text")?,
+        tree_marked: json_u64(b, "tree_marked")?,
+        hunks: json_u64(b, "hunks")?,
+        hunk_added: json_u64(b, "hunk_added")?,
+        hunk_modified: json_u64(b, "hunk_modified")?,
+        hunk_deleted: json_u64(b, "hunk_deleted")?,
+        refreshes: json_u64(b, "refreshes")?,
+        diff_runs: json_u64(b, "diff_runs")?,
+        runner_calls: json_u64(b, "runner_calls")?,
+    })
+}
+
 /// `"terminal":{…}`（無い・null・欠けたキーは None）
 fn parse_terminal(json: &str) -> Option<TermInfo> {
     let b = object_body(json, "terminal")?;
@@ -1590,6 +1668,13 @@ impl Drop for ProbeWindow {
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
+    }
+}
+
+impl ProbeWindow {
+    /// 単位 #21：probe の `git` だけ（応答なし・`git` なしは None。`probe_full_diag` より軽い）
+    pub fn git(&self, ide: HWND) -> Option<GitInfo> {
+        parse_git(&self.raw(ide, 0)?)
     }
 }
 
@@ -2336,5 +2421,37 @@ mod tests {
         assert!(old.settings.is_none());
         let nul = parse_full(&format!("{base},\"settings\":null}}")).expect("parse");
         assert!(nul.settings.is_none());
+    }
+
+    #[test]
+    fn parses_git_and_absent_is_none() {
+        let body = concat!(
+            "{\"enabled\":true,\"active\":true,\"branch\":\"ma\\\"in\",\"detached\":false,\"initial\":false,",
+            "\"operation\":\"merge\",\"dirty_count\":3,\"ahead\":1,\"behind\":2,\"status_text\":\"main *3 ↑1\",",
+            "\"tree_marked\":3,\"hunks\":2,\"hunk_added\":1,\"hunk_modified\":1,\"hunk_deleted\":0,",
+            "\"refreshes\":4,\"diff_runs\":5,\"runner_calls\":6}"
+        );
+        let base = &RECOVERY_JSON[..RECOVERY_JSON.find(",\"recovery\"").unwrap()];
+        let f = parse_full(&format!("{base},\"git\":{body}}}")).expect("parse");
+        let g = f.git.expect("git");
+        assert!(g.enabled && g.active && !g.detached && !g.initial);
+        assert_eq!(
+            (g.branch.as_str(), g.operation.as_str()),
+            ("ma\"in", "merge")
+        );
+        assert_eq!(
+            (g.dirty_count, g.ahead, g.behind, g.tree_marked),
+            (3, 1, 2, 3)
+        );
+        assert_eq!(g.status_text, "main *3 ↑1");
+        assert_eq!(
+            (g.hunks, g.hunk_added, g.hunk_modified, g.hunk_deleted),
+            (2, 1, 1, 0)
+        );
+        assert_eq!((g.refreshes, g.diff_runs, g.runner_calls), (4, 5, 6));
+        let old = parse_full(&format!("{base}}}")).expect("parse");
+        assert!(old.git.is_none());
+        let nul = parse_full(&format!("{base},\"git\":null}}")).expect("parse");
+        assert!(nul.git.is_none());
     }
 }

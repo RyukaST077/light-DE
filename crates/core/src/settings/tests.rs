@@ -1,4 +1,5 @@
-//! settings・settings::toml のテスト（contracts/core-settings.md の TR01〜TR30、ST01〜ST30、SV01〜SV16）。
+//! settings・settings::toml のテスト（contracts/core-settings.md の TR01〜TR30、ST01〜ST30、SV01〜SV16、
+//! contracts/git-core.md の SG01〜SG05）。
 
 use super::toml::{self, SyntaxError, Value};
 use super::*;
@@ -71,6 +72,7 @@ fn example_settings() -> Settings {
         exclude: ["target", "node_modules", "*.log", "docs/generated"]
             .map(String::from)
             .to_vec(),
+        git_status: true,
     }
 }
 
@@ -220,8 +222,8 @@ fn tr12_bad_floats() {
 
 #[test]
 fn tr13_booleans() {
-    assert_eq!(one("a = true"), Value::Other("boolean"));
-    assert_eq!(one("a = false"), Value::Other("boolean"));
+    assert_eq!(one("a = true"), Value::Bool(true));
+    assert_eq!(one("a = false"), Value::Bool(false));
     perr("a = True");
 }
 
@@ -539,6 +541,7 @@ fn st08_no_version_all_items() {
             terminal_font: f(9),
             shell: "pwsh.exe".into(),
             exclude: vec!["a".into()],
+            git_status: true,
         }
     );
 }
@@ -1080,7 +1083,7 @@ fn sv12_theme_eol_passthrough() {
 #[test]
 fn sv13_diff_single_changes() {
     let base = example_settings();
-    let cases: [(Settings, Changes); 6] = [
+    let cases: [(Settings, Changes); 7] = [
         (
             Settings {
                 theme: ThemeChoice::Light,
@@ -1129,6 +1132,13 @@ fn sv13_diff_single_changes() {
             },
             Changes::EOL,
         ),
+        (
+            Settings {
+                git_status: false,
+                ..base.clone()
+            },
+            Changes::GIT_STATUS,
+        ),
     ];
     let all = [
         Changes::THEME,
@@ -1137,6 +1147,7 @@ fn sv13_diff_single_changes() {
         Changes::EXCLUDE,
         Changes::SHELL,
         Changes::EOL,
+        Changes::GIT_STATUS,
     ];
     for (new, want) in cases {
         let d = diff(&base, &new);
@@ -1190,5 +1201,96 @@ fn exclude_grammar_shared() {
         ("a\u{1}", false),
     ] {
         assert_eq!(valid_exclude_item(v), ok, "{v:?}");
+    }
+}
+
+// ---- SG (git.status) ----
+
+#[test]
+fn sg01_git_status_omitted_defaults_true() {
+    for src in ["", EXAMPLE, "[git]\n"] {
+        let r = ld(src);
+        assert!(r.settings.git_status, "{src:?}");
+        assert_eq!(r.notice, Notice::None, "{src:?}");
+    }
+    let r = load(ReadOutcome::NotFound, &|_| false);
+    assert!(r.settings.git_status);
+    assert_eq!(r.notice, Notice::None);
+}
+
+#[test]
+fn sg02_git_status_false() {
+    for src in ["[git]\nstatus = false\n", "git.status = false\n"] {
+        let r = ld(src);
+        assert!(!r.settings.git_status, "{src:?}");
+        assert_eq!(r.notice, Notice::None, "{src:?}");
+    }
+}
+
+#[test]
+fn sg03_git_status_true() {
+    for src in ["[git]\nstatus = true\n", "git.status = true\n"] {
+        let r = ld(src);
+        assert!(r.settings.git_status, "{src:?}");
+        assert_eq!(r.notice, Notice::None, "{src:?}");
+    }
+}
+
+#[test]
+fn sg04_git_status_invalid_types() {
+    for v in [
+        "\"no\"",
+        "\"false\"",
+        "\"true\"",
+        "1",
+        "0",
+        "1.0",
+        "[false]",
+    ] {
+        let r = ld(&format!(
+            "[appearance]\ntheme = \"dark\"\n[git]\nstatus = {v}\n"
+        ));
+        assert!(r.settings.git_status, "{v}");
+        assert_eq!(r.settings.theme, ThemeChoice::Dark, "{v}");
+        assert_eq!(r.notice, w002(&["git.status"]), "{v}");
+    }
+}
+
+#[test]
+fn sg05_git_status_serialize_and_roundtrip() {
+    let def_text = serialize(&Settings::default());
+    assert!(!def_text.contains("[git]"));
+    assert_eq!(serialize(&example_settings()), EXAMPLE);
+
+    let disabled = Settings {
+        git_status: false,
+        ..Settings::default()
+    };
+    let disabled_text = serialize(&disabled);
+    assert_eq!(
+        disabled_text,
+        format!("{def_text}\n[git]\nstatus = false\n")
+    );
+
+    let ex_disabled = Settings {
+        git_status: false,
+        ..example_settings()
+    };
+    let ex_disabled_text = serialize(&ex_disabled);
+    assert_eq!(
+        ex_disabled_text,
+        format!("{EXAMPLE}\n[git]\nstatus = false\n")
+    );
+
+    for st in [
+        Settings::default(),
+        example_settings(),
+        disabled,
+        ex_disabled,
+    ] {
+        let text = serialize(&st);
+        let r = ld(&text);
+        assert_eq!(r.settings, st, "{text}");
+        assert_eq!(r.notice, Notice::None, "{text}");
     }
 }

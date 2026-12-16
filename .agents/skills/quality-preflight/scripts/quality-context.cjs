@@ -14,7 +14,7 @@ const root = process.env.CLAUDE_PROJECT_DIR && process.env.CLAUDE_PROJECT_DIR.tr
   ? process.env.CLAUDE_PROJECT_DIR
   : process.cwd();
 const lessonsPath = path.join(root, 'knowledge', 'ACTIVE_LESSONS.md');
-const cacheDir = path.join(root, '.claude', '.cache', 'quality-gate');
+const cacheDir = path.join(root, '.claude', '.cache', 'agents', 'quality-gate');
 const cachePath = /^[a-f0-9]{32}$/.test(token || '')
   ? path.join(cacheDir, `${token}.preflight.json`)
   : '';
@@ -181,9 +181,17 @@ function selectLessons(lessons, paths, terms) {
   return selected;
 }
 
+function mkdirp(dir) {
+  const target = path.resolve(dir);
+  if (fs.existsSync(target)) return;
+  const parent = path.dirname(target);
+  if (parent !== target && !fs.existsSync(parent)) mkdirp(parent);
+  try { fs.mkdirSync(target); } catch (e) { if (!e || e.code !== 'EEXIST') throw e; }
+}
+
 function writeCache(value) {
   if (!cachePath) return;
-  fs.mkdirSync(cacheDir, { recursive: true });
+  mkdirp(cacheDir);
   const temporary = `${cachePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
   try {
     fs.writeFileSync(temporary, `${JSON.stringify(value)}\n`, { flag: 'wx' });

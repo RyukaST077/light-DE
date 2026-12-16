@@ -1,7 +1,7 @@
 ---
 name: 01_specify
 description: シニアBA（ビジネスアナリスト）として、ユーザーとの対話から要件定義書（01_Requirements.md）と業務フロー／業務ルール定義（02_Business_Process.md）をフェーズ制・確認ゲート方式で作成するスキル。不明点はAIの推奨案で仮置き（ASSUMPTION）して作業を止めずに進め、各ゲートで推奨案を一括承認してもらう（個別の質問は推奨案を出せない事項に限る）。BP/BRL/EX→BREQ→FR→ACのトレーサビリティを担保する。ユーザが「要件定義をしたい」「要件をまとめたい」「業務プロセスを整理したい」「仕様化して」「specifyして」と言ったら起動する。
-disable-model-invocation: true
+disable-model-invocation: false
 user-invocable: true
 ---
 
@@ -60,7 +60,7 @@ ASM-001（前提） / DEP-001（依存） / RSK-001（リスク） / SC-001（�
 | 6        | NFR・CON・ASM/DEP/RSK                        | 01_Requirements     | NFR/CONが測定可能か                  |
 | 7        | トレーサビリティ表・最終レビュー             | 両方                | 重要論点が未確定のまま残っていないか |
 
-各フェーズ末尾の **確認ゲート** は、AskUserQuestion の1問で行う。選択肢は「推奨案をすべて承認して次へ」と「修正あり（その他欄に記載）」の2つ。仮置きを1件ずつ選ばせる確認はしない。修正があった項目だけ直して次のフェーズへ進む。
+各フェーズ末尾の **確認ゲート** は、`ask_question`（または `AskUserQuestion`）の1問で行う。選択肢は「推奨案をすべて承認して次へ」と「修正あり（その他欄に記載）」の2つ。仮置きを1件ずつ選ばせる確認はしない。修正があった項目だけ直して次のフェーズへ進む。
 
 ## 初回応答の構成（必須）
 
@@ -85,12 +85,12 @@ ASM-001（前提） / DEP-001（依存） / RSK-001（リスク） / SC-001（�
 `scripts/check_traceability.py` で機械チェックを行う：
 
 ```bash
-python3 .Codex/skills/01_specify/scripts/check_traceability.py \
+python3 .agents/skills/01_specify/scripts/check_traceability.py \
   docs/01_Project_Design/01_Requirements.md \
   docs/01_Project_Design/02_Business_Process.md
 ```
 
-> Windows / PowerShell では `python3` が無い場合があります。`python` または `py` に読み替えてください（例: `py .Codex/skills/01_specify/scripts/check_traceability.py ...`）。
+> Windows / PowerShell では `python3` が無い場合があります。`python` または `py` に読み替えてください（例: `py .agents/skills/01_specify/scripts/check_traceability.py ...`）。
 
 検出内容：ID種別ごとの件数、**ACが1つも紐付かないFR**、曖昧語の残存箇所（ファイル:行番号）。指摘があれば修正案を提示してからゲートに進む。
 

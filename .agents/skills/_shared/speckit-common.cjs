@@ -150,7 +150,10 @@ function persistFeatureJson(repoRoot, featureDirValue) {
 
   if (readFeatureJsonFeatureDirectory(repoRoot) === value) return;
 
-  fs.mkdirSync(path.join(repoRoot, '.specify'), { recursive: true });
+  const specifyDir = path.join(repoRoot, '.specify');
+  if (!fs.existsSync(specifyDir)) {
+    try { fs.mkdirSync(specifyDir); } catch (e) { if (!e || e.code !== 'EEXIST') throw e; }
+  }
   fs.writeFileSync(
     path.join(repoRoot, '.specify', 'feature.json'),
     JSON.stringify({ feature_directory: value }) + '\n',

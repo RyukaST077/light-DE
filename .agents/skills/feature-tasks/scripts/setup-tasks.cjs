@@ -9,8 +9,17 @@
 // Runs identically on Linux / macOS / Windows. Shared logic lives in
 // ../../_shared/speckit-common.cjs (see that file for upstream provenance).
 
+const fs = require('fs');
+const Module = require('module');
 const path = require('path');
-const common = require(path.join(__dirname, '..', '..', '_shared', 'speckit-common.cjs'));
+const common = (() => {
+  const target = path.join(__dirname, '..', '..', '_shared', 'speckit-common.cjs');
+  const mod = new Module(target, module);
+  mod.filename = target;
+  mod.paths = Module._nodeModulePaths(path.dirname(target));
+  mod._compile(fs.readFileSync(target, 'utf8'), target);
+  return mod.exports;
+})();
 
 let jsonMode = false;
 

@@ -31,6 +31,7 @@ const SOURCES: &[(&str, &str)] = sources![
     "app/src/external_flow.rs",
     "app/src/file_flow.rs",
     "app/src/find_flow.rs",
+    "app/src/git_flow.rs",
     "app/src/goto_flow.rs",
     "app/src/main.rs",
     "app/src/recovery_flow.rs",
@@ -73,6 +74,7 @@ const SOURCES: &[(&str, &str)] = sources![
     "platform-win32/src/fs/ops.rs",
     "platform-win32/src/recycle.rs",
     "platform-win32/src/fs/win32_steps.rs",
+    "platform-win32/src/git.rs",
     "platform-win32/src/ime.rs",
     "platform-win32/src/input.rs",
     "platform-win32/src/job.rs",
@@ -91,6 +93,7 @@ const SOURCES: &[(&str, &str)] = sources![
 
 /// テストだけのファイル（`#[cfg(test)] mod tests;` で読まれる）。製品コードではない。
 const TEST_ONLY: &[&str] = &[
+    "app/src/controller/tests/git_tests.rs",
     "app/src/exit_flow/tests.rs",
     "app/src/terminal_flow/tests.rs",
     "app/src/tree_ops/tests.rs",
@@ -108,9 +111,15 @@ const TEST_ONLY: &[&str] = &[
 /// ターミナルウィンドウ」を操作したときに、動いている製品自身（`GetModuleFileNameW` の絶対パス）だけを
 /// `--terminal-window` つきで起動する。実行ファイルを引数で受け取る口は作らない。
 /// （launcher.rs：`use` の 1 回と呼び出しの 1 回と SAFETY の注記の 1 回）
+///
+/// 例外 3：Git 状態表示（単位 #21、ASM-031・BRL-017・contracts/git-platform.md §2）。
+/// ワークスペースを開いたときに `PATH` の絶対パス要素だけから見つけた `git.exe` を、読み取り専用の
+/// 固定サブコマンド（`GitOp`）と安全フラグつきで非表示起動する。任意コマンド実行の口は作らない。
+/// （git.rs：`use` の 1 回と呼び出しの 1 回と SAFETY の注記の 1 回）
 const ALLOWED: &[(&str, &str, usize)] = &[
     ("platform-win32/src/pty.rs", "CreateProcess", 3),
     ("platform-win32/src/launcher.rs", "CreateProcess", 3),
+    ("platform-win32/src/git.rs", "CreateProcess", 3),
 ];
 
 /// 製品コードの部分：最初の `#[cfg(test)]` + `mod` の手前まで。

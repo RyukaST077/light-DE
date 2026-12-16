@@ -1,7 +1,7 @@
 ---
 name: record-trouble
-description: When the user explicitly asks to save a resolved error or failure as project knowledge, launch the recording fork so the main session does not draft the report inline.
-allowed-tools: Bash(node ${CLAUDE_PROJECT_DIR}/.Codex/hooks/knowledge-fork-launch.cjs *)
+description: When the user explicitly asks to save a resolved error or failure as project knowledge, launch the recording subagent/fork so the main session does not draft the report inline.
+allowed-tools: Bash(node .codex/hooks/knowledge-fork-launch.cjs *)
 ---
 
 # Record Trouble
@@ -10,15 +10,18 @@ Move expensive knowledge writing out of the working session.
 
 ## Action
 
-Run exactly one command:
+- **In Antigravity** (recommended): call `invoke_subagent` with `TypeName: "self"` and `Role: "Knowledge Recorder"` so recording runs in an isolated subagent context instead of bloating the main conversation.
+  - Start the subagent `Prompt` with `[非対話モード / knowledge 記録専用フォーク]` and tell it to read and execute `.agents/skills/save-knowledge/SKILL.md` in non-interactive mode.
+  - Because a fresh subagent does not automatically inherit your chat messages, include a concise factual brief in `Prompt`: the symptom/error message, environment/context, failed attempts (if any), confirmed root cause, final fix & verification command/files, and any user target note. Do **not** draft the full Markdown report or touch `knowledge/` in the main session.
+- **In CLI fork environments** (Codex / Claude CLI): run one command:
 
-```bash
-node ${CLAUDE_PROJECT_DIR}/.Codex/hooks/knowledge-fork-launch.cjs "<optional target trouble>"
-```
+  ```bash
+  node .codex/hooks/knowledge-fork-launch.cjs "<optional target trouble>"
+  ```
 
-Omit the argument for the latest unrecorded trouble. Use one short sentence only when several
-troubles make the target ambiguous. The fork inherits the conversation: do not gather diffs, read
-reports, summarize the failure, or draft anything here.
+Omit the target note for the latest unrecorded trouble. Use one short sentence only when several
+troubles make the target ambiguous. Do not gather full diffs, read existing knowledge reports, or
+draft the report inline in the main session.
 
 ## Result
 

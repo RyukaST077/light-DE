@@ -62,22 +62,30 @@ pub fn cursor_pos(line: usize, col: usize) -> String {
 }
 
 /// メニューバーの見出し（00_Screen_Common §3.7、SCR-001 の図。表示は「名前(アクセスキー)」）。
-pub const MENU_BAR_LABELS: [&str; 5] = [
+pub const MENU_BAR_LABELS: [&str; 6] = [
     "ファイル(F)",
     "編集(E)",
     "ワークスペース(W)",
     "表示(V)",
     "ターミナル(T)",
+    "Git(G)",
 ];
 
 /// ターミナル専用のウィンドウのメニューバーの見出し（［ターミナル(T)］だけ：020）。
 pub const TERM_WINDOW_MENU_LABELS: [&str; 1] = ["ターミナル(T)"];
 
 /// メニューの見出し（アクセスキーなし）。
-pub const MENU_TITLES: [&str; 5] = ["ファイル", "編集", "ワークスペース", "表示", "ターミナル"];
+pub const MENU_TITLES: [&str; 6] = [
+    "ファイル",
+    "編集",
+    "ワークスペース",
+    "表示",
+    "ターミナル",
+    "Git",
+];
 
 /// メニューのアクセスキー（`MENU_TITLES` と同じ並び）。
-pub const MENU_ACCESS: [char; 5] = ['F', 'E', 'W', 'V', 'T'];
+pub const MENU_ACCESS: [char; 6] = ['F', 'E', 'W', 'V', 'T', 'G'];
 
 /// E-901 の主文の先頭（00_Screen_Common §3.2.2）。続けて原因文 `{cause}` を付ける。
 pub const E901_MAIN: &str = "内部エラーのため操作を実行できませんでした。";
@@ -995,6 +1003,19 @@ pub fn settings_texts() -> SettingsTexts {
 pub const TERM_MENU_COPY: (u32, &str, char) = (1, "コピー(C)", 'C');
 pub const TERM_MENU_PASTE: (u32, &str, char) = (2, "貼り付け(P)", 'P');
 
+// ---------------------------------------------------------------------------
+// 単位 #21：Git の状態表示（contracts/ui-app.md §2、I-401〜I-404）。
+
+/// 通知の ID：I-401〜I-404（probe の `notice`）。
+pub const NOTICE_I401: &str = "I-401";
+pub const I401_TEXT: &str = "Git が見つからないため、Git の状態を表示できません。";
+pub const NOTICE_I402: &str = "I-402";
+pub const I402_TEXT: &str = "このファイルに変更箇所はありません。";
+pub const NOTICE_I403: &str = "I-403";
+pub const I403_TEXT: &str = "設定（git.status）で Git の状態表示が無効になっています。";
+pub const NOTICE_I404: &str = "I-404";
+pub const I404_TEXT: &str = "開いているフォルダは Git リポジトリではありません。";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1298,10 +1319,15 @@ mod tests {
 
     #[test]
     fn menu_labels_are_consistent() {
-        for i in 0..5 {
+        assert_eq!(MENU_BAR_LABELS.len(), 6);
+        assert_eq!(MENU_TITLES.len(), 6);
+        assert_eq!(MENU_ACCESS.len(), 6);
+        for i in 0..MENU_BAR_LABELS.len() {
             let want = format!("{}({})", MENU_TITLES[i], MENU_ACCESS[i]);
             assert_eq!(MENU_BAR_LABELS[i], want);
         }
+        assert_eq!(MENU_BAR_LABELS[5], "Git(G)");
+        assert_eq!(TERM_WINDOW_MENU_LABELS, ["ターミナル(T)"]);
     }
 
     // ---- 単位 #8（data-model §5） ----
@@ -1913,5 +1939,26 @@ mod tests {
         let tags = [TERM_CLOSE_TAG, TERM_ERROR_TAG, SETTINGS_TAG];
         assert!(!tags.contains(&EXIT_UNSAVED_TAG));
         assert!(!tags.contains(&EXIT_RUNNING_TAG));
+    }
+
+    #[test]
+    fn git_notices_match_design() {
+        assert_eq!(NOTICE_I401, "I-401");
+        assert_eq!(
+            I401_TEXT,
+            "Git が見つからないため、Git の状態を表示できません。"
+        );
+        assert_eq!(NOTICE_I402, "I-402");
+        assert_eq!(I402_TEXT, "このファイルに変更箇所はありません。");
+        assert_eq!(NOTICE_I403, "I-403");
+        assert_eq!(
+            I403_TEXT,
+            "設定（git.status）で Git の状態表示が無効になっています。"
+        );
+        assert_eq!(NOTICE_I404, "I-404");
+        assert_eq!(
+            I404_TEXT,
+            "開いているフォルダは Git リポジトリではありません。"
+        );
     }
 }

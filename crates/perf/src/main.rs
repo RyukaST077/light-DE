@@ -3,7 +3,7 @@
 //! ```text
 //! ulide-perf startup [--runs 20] [--rammap <path> | --cold] [--exe <path>]
 //! ulide-perf idle    [--tabs <n> [--dirty <k>] | --s2 | --s2d] [--exe <path>]
-//! ulide-perf e2e     [--only shell|edit|file|tab|clip|ime|syntax|find|tree|ops|repaint|watch|recovery|terminal|settings|exit|keys|termtabs|termwin] [--exe <path>] [--shots <dir>]
+//! ulide-perf e2e     [--only shell|edit|file|tab|clip|ime|syntax|find|tree|ops|repaint|watch|recovery|terminal|settings|exit|keys|termtabs|termwin|git] [--exe <path>] [--shots <dir>]
 //! ulide-perf latency [--samples 100] [--lines 1000] [--during-open <path> | --tab-switch | --page [--two-tabs] | --file [<path>] | --s2] [--warm none|pin|sibling|other] [--exe <path>]
 //! ulide-perf tabmem  [--exe <path>]
 //! ulide-perf synmem  [--exe <path>]
@@ -20,6 +20,7 @@
 //! ulide-perf paintprof --scenario find|page|tab|type [--samples 100] [--gap <ms>] [--warm none|pin|sibling|other] [--no-dup] [--exe <path>]
 //! ulide-perf termbench [--bytes 10000000] [--runs 20]
 //! ulide-perf settingsperf [--exe <path>] [--baseline <path>] [--only sp1,sp2,...]
+//! ulide-perf gitperf   [--exe <path>] [--baseline <path>] [--only gp1,gp2,...] [--quick]
 //! ulide-perf exitperf  [--exe <path>] [--baseline <path>] [--only ex1,ex2]
 //! ulide-perf termperf  [--warm none|other] [--only tm1,tm2,...]
 //! ulide-perf append  baseline --source <MR-id>[,<MR-id>...] --machine <id> --reason <text> | correction --target <id> --reason <text> | raw <file>  [--records <remote>] [--no-push]
@@ -44,6 +45,7 @@ mod e2e_edit;
 mod e2e_exit;
 mod e2e_file;
 mod e2e_find;
+mod e2e_git;
 mod e2e_ime;
 mod e2e_keys;
 mod e2e_ops;
@@ -60,6 +62,7 @@ mod e2e_watch;
 mod exitperf;
 mod findperf;
 mod fixtures;
+mod gitperf;
 mod harness;
 mod ime;
 mod input;
@@ -102,7 +105,7 @@ use windows::Win32::UI::HiDpi::{
 const USAGE: &str = "usage:
   ulide-perf startup [--runs N] [--rammap <path> | --cold] [--exe <path>]
   ulide-perf idle    [--tabs N [--dirty K] | --s2 | --s2d] [--exe <path>]
-  ulide-perf e2e     [--only shell|edit|file|tab|clip|ime|syntax|find|tree|ops|repaint|watch|recovery|terminal|settings|exit|keys|termtabs|termwin] [--exe <path>] [--shots <dir>]
+  ulide-perf e2e     [--only shell|edit|file|tab|clip|ime|syntax|find|tree|ops|repaint|watch|recovery|terminal|settings|exit|keys|termtabs|termwin|git] [--exe <path>] [--shots <dir>]
   ulide-perf latency [--samples N] [--lines N] [--during-open <path> | --tab-switch | --page [--two-tabs] | --file [<path>] | --s2] [--warm none|pin|sibling|other] [--exe <path>]
   ulide-perf tabmem  [--exe <path>]
   ulide-perf synmem  [--exe <path>]
@@ -119,6 +122,7 @@ const USAGE: &str = "usage:
   ulide-perf paintprof --scenario find|page|tab|type [--samples N] [--gap <ms>] [--warm none|pin|sibling|other] [--no-dup] [--exe <path>]
   ulide-perf termbench [--bytes N] [--runs N]
   ulide-perf settingsperf [--exe <path>] [--baseline <path>] [--only sp1,...,sp6]
+  ulide-perf gitperf   [--exe <path>] [--baseline <path>] [--only gp1,...,gp6] [--quick]
   ulide-perf exitperf  [--exe <path>] [--baseline <path>] [--only ex1,ex2]
   ulide-perf termperf  [--warm none|other] [--only tm1,...,tm8,tm10,...,tm19] [--exe <path>]
   ulide-perf append baseline --source <MR-id>[,<MR-id>...] --machine <id> --reason <text> [--records <remote>] [--no-push]
@@ -173,6 +177,7 @@ enum Only {
     /// 複数ターミナルのタブ（E323〜E340：単位 #19）
     Termtabs,
     Termwin,
+    Git,
 }
 
 #[derive(Debug, PartialEq)]
@@ -287,6 +292,8 @@ enum Cmd {
     /// 設定・テーマ・フォントの測定 SP1〜SP6（単位 #14：contracts/perf-cli.md §3）
     Settingsperf(settingsperf::Args),
     Exitperf(exitperf::Args),
+    /// Git 状態表示の測定 GP1〜GP6（単位 #21：contracts/perf-cli.md §3）
+    Gitperf(gitperf::Args),
     /// 長時間試験 L1（単位 #15：contracts/perf-cli.md §3）
     Soak {
         minutes: u64,
@@ -313,6 +320,9 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
     }
     if sub == "exitperf" {
         return Ok(exitperf::parse_args(&args[1..])?.map_or(Cmd::Help, Cmd::Exitperf));
+    }
+    if sub == "gitperf" {
+        return Ok(gitperf::parse_args(&args[1..])?.map_or(Cmd::Help, Cmd::Gitperf));
     }
     if sub == "settingsperf" {
         return Ok(settingsperf::parse_args(&args[1..])?.map_or(Cmd::Help, Cmd::Settingsperf));
@@ -424,9 +434,10 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
                     "keys" => Only::Keys,
                     "termtabs" => Only::Termtabs,
                     "termwin" => Only::Termwin,
+                    "git" => Only::Git,
                     other => {
                         return Err(format!(
-                            "--only: shell, edit, file, tab, clip, ime, syntax, find, repaint, tree, ops, watch, recovery, terminal, settings, exit, keys, termtabs or termwin expected: {other}"
+                            "--only: shell, edit, file, tab, clip, ime, syntax, find, repaint, tree, ops, watch, recovery, terminal, settings, exit, keys, termtabs, termwin or git expected: {other}"
                         ));
                     }
                 }
@@ -958,6 +969,12 @@ fn e2e(exe: PathBuf, shots: Option<PathBuf>, only: Only) -> i32 {
             Err(e) => return cannot_measure("e2e", &format!("phase {}: {e}", steps.len())),
         }
     }
+    if both || only == Only::Git {
+        match e2e_git::run(&exe, shots.as_deref()) {
+            Ok(s) => steps.extend(s),
+            Err(e) => return cannot_measure("e2e", &format!("phase {}: {e}", steps.len())),
+        }
+    }
     let all = steps.iter().all(|s| s.pass);
     let items: Vec<String> = steps
         .iter()
@@ -1430,6 +1447,10 @@ fn main() {
         Cmd::Settingsperf(a) => {
             let exe = a.exe.clone().unwrap_or_else(default_exe);
             settingsperf::run(&exe, &a)
+        }
+        Cmd::Gitperf(a) => {
+            let exe = a.exe.clone().unwrap_or_else(default_exe);
+            gitperf::run(&exe, &a)
         }
         Cmd::Exitperf(a) => {
             let exe = a.exe.clone().unwrap_or_else(default_exe);
@@ -1993,7 +2014,7 @@ mod tests {
         assert!(parse_args(&a(&["idle", "--only", "ops"])).is_err());
         let err = parse_args(&a(&["e2e", "--only", "x"])).unwrap_err();
         assert!(
-            err.contains("settings, exit, keys, termtabs or termwin"),
+            err.contains("settings, exit, keys, termtabs, termwin or git"),
             "{err}"
         );
         assert!(USAGE.contains("syntax|find|tree|ops"));
@@ -2010,7 +2031,9 @@ mod tests {
             })
         );
         assert!(
-            USAGE.contains("|repaint|watch|recovery|terminal|settings|exit|keys|termtabs|termwin]")
+            USAGE.contains(
+                "|repaint|watch|recovery|terminal|settings|exit|keys|termtabs|termwin|git]"
+            )
         );
         assert!(matches!(
             parse_args(&a(&["paintprof", "--scenario", "page"])),
@@ -2031,7 +2054,9 @@ mod tests {
         );
         assert!(parse_args(&a(&["e2e", "--only", "Watch"])).is_err());
         assert!(
-            USAGE.contains("|repaint|watch|recovery|terminal|settings|exit|keys|termtabs|termwin]")
+            USAGE.contains(
+                "|repaint|watch|recovery|terminal|settings|exit|keys|termtabs|termwin|git]"
+            )
         );
         assert_eq!(
             parse_args(&a(&["watchperf"])),
@@ -2361,7 +2386,9 @@ mod tests {
         assert!(parse_args(&a(&["e2e", "--only", "Termwin"])).is_err());
         assert!(parse_args(&a(&["e2e", "--only"])).is_err());
         assert!(
-            USAGE.contains("repaint|watch|recovery|terminal|settings|exit|keys|termtabs|termwin]")
+            USAGE.contains(
+                "repaint|watch|recovery|terminal|settings|exit|keys|termtabs|termwin|git]"
+            )
         );
         assert_eq!(
             parse_args(&a(&["e2e", "--only", "terminal"])),

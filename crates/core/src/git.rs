@@ -1,0 +1,1731 @@
+//! Git 状態表示（単位 #21、GT-01 基礎）の純ロジック層。
+//!
+//! OS・GUI に依存せず、`git rev-parse` / `git status --porcelain=v2 -z` /
+//! `git diff --unified=0` の出力解析、ファイル・フォルダへの状態集約、
+//! ガター差分のハンク移動・編集追従、`.git` 監視パス判定、ステータスバー整形を行う。
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::path::{Component, Path, PathBuf};
+
+use crate::search::fold;
+use crate::workspace::escape_display;
+
+/// リポジトリで進行中の操作状態（`git_dir` 内の状態ファイルから判定）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RepoOperation {
+    #[default]
+    None,
+    Merge,
+    Rebase,
+    CherryPick,
+    Revert,
+}
+
+impl RepoOperation {
+    /// ステータスバーに表示する日本語ラベル。
+    pub fn label(self) -> &'static str {
+        match self {
+            RepoOperation::None => "",
+            RepoOperation::Merge => "マージ中",
+            RepoOperation::Rebase => "リベース中",
+            RepoOperation::CherryPick => "チェリーピック中",
+            RepoOperation::Revert => "リバート中",
+        }
+    }
+
+    /// テスト用プローブ（`GitProbe`）へ出力する識別名。
+    pub fn probe_name(self) -> &'static str {
+        match self {
+            RepoOperation::None => "none",
+            RepoOperation::Merge => "merge",
+            RepoOperation::Rebase => "rebase",
+            RepoOperation::CherryPick => "cherry_pick",
+            RepoOperation::Revert => "revert",
+        }
+    }
+}
+
+/// ブランチ・上流・進行中操作の要約。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BranchInfo {
+    pub name: String,
+    pub detached: bool,
+    pub initial: bool,
+    pub ahead: u32,
+    pub behind: u32,
+    pub operation: RepoOperation,
+}
+
+/// ファイル単位の代表状態（値が高いほど優先度が高い：`C > M > A > R > U > Ignored`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FileStatus {
+    Ignored,
+    Untracked,
+    Renamed,
+    Added,
+    Modified,
+    Conflict,
+}
+
+impl FileStatus {
+    /// ファイルツリー右端に表示する 1 文字バッジ（無視は非表示）。
+    pub fn badge(self) -> Option<&'static str> {
+        match self {
+            FileStatus::Conflict => Some("C"),
+            FileStatus::Modified => Some("M"),
+            FileStatus::Added => Some("A"),
+            FileStatus::Renamed => Some("R"),
+            FileStatus::Untracked => Some("U"),
+            FileStatus::Ignored => None,
+        }
+    }
+}
+
+/// フォルダ単位の集約・伝播状態（値が高いほど優先度が高い：`Conflict > Changed > Untracked > Ignored`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DirStatus {
+    Ignored,
+    Untracked,
+    Changed,
+    Conflict,
+}
+
+impl DirStatus {
+    /// ファイルツリーのフォルダ行右端に表示するバッジ（無視は非表示）。
+    pub fn badge(self) -> Option<&'static str> {
+        match self {
+            DirStatus::Conflict => Some("C"),
+            DirStatus::Changed => Some("●"),
+            DirStatus::Untracked => Some("U"),
+            DirStatus::Ignored => None,
+        }
+    }
+}
+
+/// ワークスペース基準に正規化されたリポジトリ状態のスナップショット。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RepoStatus {
+    pub repo_root: PathBuf,
+    pub git_dir: PathBuf,
+    /// `/` 区切り、`""` または末尾 `/`（大文字小文字は元のまま保持）。
+    pub ws_prefix: String,
+    pub branch: BranchInfo,
+    pub dirty_count: usize,
+    /// 正規化済み（`/` 区切り・`search::fold` 済み）ワークスペース相対パス → ファイル状態。
+    pub files: HashMap<String, FileStatus>,
+    /// 正規化済みフォルダ相対パス（`""` はワークスペースルート）→ フォルダ状態。
+    pub dirs: HashMap<String, DirStatus>,
+    /// 正規化済み未追跡ディレクトリ接頭辞（ルート全体なら `""`、それ以外は末尾 `/`）。
+    pub untracked_dirs: Vec<String>,
+    /// 正規化済み無視ディレクトリ接頭辞（ルート全体なら `""`、それ以外は末尾 `/`）。
+    pub ignored_dirs: Vec<String>,
+    pub truncated: bool,
+}
+
+impl RepoStatus {
+    /// 比較用キーへ正規化する（`\` → `/`、先頭・末尾の `/` 除去、`search::fold` で畳み込み）。
+    pub fn normalize_rel(rel: &str) -> String {
+        let trimmed = rel.trim_matches(['/', '\\']);
+        let mut out = String::with_capacity(trimmed.len());
+        for c in trimmed.chars() {
+            out.push(if c == '\\' { '/' } else { fold(c) });
+        }
+        out
+    }
+
+    /// ワークスペース相対パスのファイル状態を返す（`files` → `untracked_dirs` → `ignored_dirs`）。
+    pub fn file_status(&self, ws_rel: &str) -> Option<FileStatus> {
+        let norm = Self::normalize_rel(ws_rel);
+        if norm.is_empty() {
+            return None;
+        }
+        if let Some(&st) = self.files.get(&norm) {
+            return Some(st);
+        }
+        if self.untracked_dirs.iter().any(|p| norm.starts_with(p)) {
+            return Some(FileStatus::Untracked);
+        }
+        if self.ignored_dirs.iter().any(|p| norm.starts_with(p)) {
+            return Some(FileStatus::Ignored);
+        }
+        None
+    }
+
+    /// ワークスペース相対パスのフォルダ状態を返す（`dirs` → `untracked_dirs` → `ignored_dirs`）。
+    pub fn dir_status(&self, ws_rel: &str) -> Option<DirStatus> {
+        let norm = Self::normalize_rel(ws_rel);
+        if let Some(&st) = self.dirs.get(&norm) {
+            return Some(st);
+        }
+        if self
+            .untracked_dirs
+            .iter()
+            .any(|p| dir_matches_prefix(&norm, p))
+        {
+            return Some(DirStatus::Untracked);
+        }
+        if self
+            .ignored_dirs
+            .iter()
+            .any(|p| dir_matches_prefix(&norm, p))
+        {
+            return Some(DirStatus::Ignored);
+        }
+        None
+    }
+
+    /// ガター差分取得（`git diff HEAD`）が必要かどうか。
+    pub fn needs_diff(&self, ws_rel: &str) -> bool {
+        !self.branch.initial
+            && matches!(
+                self.file_status(ws_rel),
+                Some(
+                    FileStatus::Modified
+                        | FileStatus::Added
+                        | FileStatus::Renamed
+                        | FileStatus::Conflict
+                )
+            )
+    }
+
+    /// 競合または進行中操作があるかどうか（ステータスバー強調表示用）。
+    pub fn has_conflict(&self) -> bool {
+        self.branch.operation != RepoOperation::None
+            || self.dirs.get("").copied() == Some(DirStatus::Conflict)
+            || self.files.values().any(|&s| s == FileStatus::Conflict)
+    }
+
+    /// ツリー上で装飾される項目数（無視を除くファイル数 + 未追跡ディレクトリ数、プローブ用）。
+    pub fn tree_marked_count(&self) -> usize {
+        self.files
+            .values()
+            .filter(|&&s| s != FileStatus::Ignored)
+            .count()
+            + self.untracked_dirs.len()
+    }
+
+    /// ワークスペース相対パスへ `ws_prefix` を前置し、元の大小文字を保ったリポジトリ相対パスを返す。
+    pub fn repo_rel_for_ws_rel(&self, ws_rel: &str) -> String {
+        let rel = ws_rel.trim_start_matches(['/', '\\']);
+        let mut out = String::with_capacity(self.ws_prefix.len() + rel.len() + 1);
+        if !self.ws_prefix.is_empty() {
+            out.extend(
+                self.ws_prefix
+                    .trim_start_matches(['/', '\\'])
+                    .chars()
+                    .map(slashed),
+            );
+            if !out.is_empty() && !out.ends_with('/') {
+                out.push('/');
+            }
+        }
+        out.extend(rel.chars().map(slashed));
+        out
+    }
+}
+
+fn slashed(c: char) -> char {
+    if c == '\\' { '/' } else { c }
+}
+
+/// ガター行差分の種別。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HunkKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+/// ガター行差分の 1 ハンク（0 始まり行番号）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiffHunk {
+    pub kind: HunkKind,
+    /// 0 始まり開始行。`Deleted` は削除境界（0＝先頭行の上端、`k > 0`＝`(k - 1)` 行目の下端）。
+    pub start: usize,
+    /// 行数（`Added` / `Modified` は ≥ 1、`Deleted` は 0）。
+    pub count: usize,
+}
+
+impl DiffHunk {
+    /// このハンクへ移動する際の 0 始まりカーソル行。
+    pub fn jump_line(&self) -> usize {
+        match self.kind {
+            HunkKind::Deleted => self.start.saturating_sub(1),
+            HunkKind::Added | HunkKind::Modified => self.start,
+        }
+    }
+}
+
+/// `git rev-parse --show-toplevel --git-dir --show-prefix` の標準出力を解析する。
+///
+/// 戻り値は `(repo_root, git_dir, ws_prefix)`。`git_dir` が相対パスなら `cwd` 基準で解決し、
+/// `ws_prefix` は `/` 区切りで空または末尾 `/` に正規化する（元の大小文字は保持）。
+pub fn parse_rev_parse(bytes: &[u8], cwd: &Path) -> Option<(PathBuf, PathBuf, String)> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut lines = text.lines();
+    let toplevel = lines.next()?;
+    let git_dir_str = lines.next()?;
+    if toplevel.is_empty() || git_dir_str.is_empty() {
+        return None;
+    }
+    let prefix_raw = lines.next().unwrap_or("");
+    let repo_root = normalize_path(Path::new(toplevel));
+    let git_dir_raw = Path::new(git_dir_str);
+    let git_dir = if git_dir_raw.is_absolute() {
+        normalize_path(git_dir_raw)
+    } else {
+        normalize_path(&cwd.join(git_dir_raw))
+    };
+    let ws_prefix = normalize_ws_prefix(prefix_raw);
+    Some((repo_root, git_dir, ws_prefix))
+}
+
+/// `git status --porcelain=v2 --branch --ignored=matching -unormal -z` の標準出力を解析する。
+pub fn parse_status(
+    bytes: &[u8],
+    repo_root: PathBuf,
+    git_dir: PathBuf,
+    ws_prefix: &str,
+    operation: RepoOperation,
+    truncated: bool,
+) -> RepoStatus {
+    let ws_prefix_clean = normalize_ws_prefix(ws_prefix);
+    let ws_prefix_folded = if ws_prefix_clean.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", RepoStatus::normalize_rel(&ws_prefix_clean))
+    };
+
+    let mut branch = BranchInfo {
+        operation,
+        ..BranchInfo::default()
+    };
+    let mut short_oid = String::new();
+    let mut dirty_count = 0usize;
+    let mut seen_dirty: HashSet<String> = HashSet::new();
+    let mut files: HashMap<String, FileStatus> = HashMap::new();
+    let mut dirs: HashMap<String, DirStatus> = HashMap::new();
+    let mut untracked_dirs: Vec<String> = Vec::new();
+    let mut ignored_dirs: Vec<String> = Vec::new();
+
+    // 出力上限で途中切断された末尾の非 NUL 終端断片は不完全パスを防ぐため捨てる。
+    let effective = if truncated && !bytes.ends_with(&[0]) {
+        match bytes.iter().rposition(|&b| b == 0) {
+            Some(pos) => &bytes[..=pos],
+            None => &[],
+        }
+    } else {
+        bytes
+    };
+
+    let mut iter = effective.split(|&b| b == 0);
+    while let Some(rec) = iter.next() {
+        if rec.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(rec);
+        if let Some(rest) = line.strip_prefix("# ") {
+            parse_branch_header(rest, &mut branch, &mut short_oid);
+            continue;
+        }
+        let tag = line.as_bytes()[0];
+        if matches!(tag, b'1' | b'2' | b'u') && line.as_bytes().get(1) == Some(&b' ') {
+            if tag == b'2' {
+                // type 2（rename/copy）は直後に NUL 終端の <origPath> が続くため必ず消費する。
+                let _orig = iter.next();
+            }
+            let fields = match tag {
+                b'1' => 8,
+                b'2' => 9,
+                _ => 10,
+            };
+            let Some((xy, raw_path)) = split_porcelain_fields(&line, fields) else {
+                continue;
+            };
+            let xy_b = xy.as_bytes();
+            if tag != b'u' && xy_b.len() < 2 {
+                continue;
+            }
+            let Some(ws_key) = count_dirty(
+                raw_path,
+                &mut seen_dirty,
+                &mut dirty_count,
+                &ws_prefix_folded,
+            ) else {
+                continue;
+            };
+            let (x, y) = (xy_b.first().copied(), xy_b.get(1).copied());
+            let modified = matches!(y, Some(b'M' | b'T'));
+            // 削除（ファイルの装飾なし・祖先のみ変更扱い）か、ファイルの状態か。
+            let (file, dir) = match tag {
+                b'u' => (Some(FileStatus::Conflict), DirStatus::Conflict),
+                b'2' if y == Some(b'D') => (None, DirStatus::Changed),
+                b'2' => (
+                    Some(if modified {
+                        FileStatus::Modified
+                    } else {
+                        FileStatus::Renamed
+                    }),
+                    DirStatus::Changed,
+                ),
+                _ if (x == Some(b'D') && y == Some(b'.')) || y == Some(b'D') => {
+                    (None, DirStatus::Changed)
+                }
+                _ => (
+                    Some(if modified || matches!(x, Some(b'M' | b'T')) {
+                        FileStatus::Modified
+                    } else if x == Some(b'A') {
+                        FileStatus::Added
+                    } else if matches!(x, Some(b'R' | b'C')) {
+                        FileStatus::Renamed
+                    } else {
+                        FileStatus::Modified
+                    }),
+                    DirStatus::Changed,
+                ),
+            };
+            if let Some(status) = file {
+                merge_file(&mut files, &ws_key, status);
+            }
+            propagate_ancestors(&mut dirs, &ws_key, dir);
+        } else if let Some((raw_path, untracked)) = line
+            .strip_prefix("? ")
+            .map(|r| (r, true))
+            .or_else(|| line.strip_prefix("! ").map(|r| (r, false)))
+        {
+            // `?` は未追跡（変更として数え、祖先も変更扱い）、`!` は無視（数えず祖先も変えない）。
+            let is_dir = raw_path.ends_with('/');
+            let norm_repo = RepoStatus::normalize_rel(raw_path);
+            if norm_repo.is_empty() {
+                continue;
+            }
+            if untracked && seen_dirty.insert(norm_repo.clone()) {
+                dirty_count += 1;
+            }
+            let key = if is_dir {
+                strip_ws_prefix_dir(&norm_repo, &ws_prefix_folded)
+            } else {
+                strip_ws_prefix_file(&norm_repo, &ws_prefix_folded)
+            };
+            let Some(key) = key else {
+                continue;
+            };
+            if is_dir {
+                let (status, list) = if untracked {
+                    (DirStatus::Untracked, &mut untracked_dirs)
+                } else {
+                    (DirStatus::Ignored, &mut ignored_dirs)
+                };
+                merge_dir(&mut dirs, key, status);
+                let mut prefix = String::with_capacity(key.len() + 1);
+                if !key.is_empty() {
+                    prefix.push_str(key);
+                    prefix.push('/');
+                }
+                list.push(prefix);
+            } else {
+                let status = if untracked {
+                    FileStatus::Untracked
+                } else {
+                    FileStatus::Ignored
+                };
+                merge_file(&mut files, key, status);
+            }
+            if untracked {
+                propagate_ancestors(&mut dirs, key, DirStatus::Changed);
+            }
+        }
+    }
+
+    if branch.detached && branch.name.is_empty() {
+        branch.name = if short_oid.is_empty() {
+            "HEAD".to_string()
+        } else {
+            short_oid
+        };
+    }
+
+    sort_dedup(&mut untracked_dirs);
+    sort_dedup(&mut ignored_dirs);
+
+    RepoStatus {
+        repo_root,
+        git_dir,
+        ws_prefix: ws_prefix_clean,
+        branch,
+        dirty_count,
+        files,
+        dirs,
+        untracked_dirs,
+        ignored_dirs,
+        truncated,
+    }
+}
+
+/// `git diff --unified=0` の標準出力からハンクヘッダー行（`@@ -... +... @@`）だけを抽出する。
+pub fn parse_diff_hunks(bytes: &[u8]) -> Vec<DiffHunk> {
+    let mut hunks = Vec::new();
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Some(rest) = line.strip_prefix(b"@@ -") else {
+            continue;
+        };
+        if let Some(hunk) = parse_hunk_header(rest) {
+            hunks.push(hunk);
+        }
+    }
+    // 安定な二分挿入（汎用ソートの単相化によるコード肥大を避ける。git 出力はほぼ整列済み）。
+    let key = |h: &DiffHunk| (h.start, hunk_kind_order(h.kind));
+    let mut sorted: Vec<DiffHunk> = Vec::with_capacity(hunks.len());
+    for h in hunks {
+        let i = sorted.partition_point(|x| key(x) <= key(&h));
+        sorted.insert(i, h);
+    }
+    sorted
+}
+
+/// 昇順に整列し重複を除く（二分挿入。汎用ソートの単相化を避けるための小さな実装）。
+fn sort_dedup(v: &mut Vec<String>) {
+    let mut out: Vec<String> = Vec::with_capacity(v.len());
+    for s in v.drain(..) {
+        if let Err(i) = out.binary_search(&s) {
+            out.insert(i, s);
+        }
+    }
+    *v = out;
+}
+
+/// 現在行（0 始まり）から次または前の変更ハンクの移動先行（0 始まり）を返す（末尾・先頭で循環）。
+pub fn jump_target(hunks: &[DiffHunk], cur_line: usize, next: bool) -> Option<usize> {
+    if hunks.is_empty() {
+        return None;
+    }
+    if next {
+        hunks
+            .iter()
+            .map(DiffHunk::jump_line)
+            .find(|&line| line > cur_line)
+            .or_else(|| Some(hunks[0].jump_line()))
+    } else {
+        hunks
+            .iter()
+            .rev()
+            .map(DiffHunk::jump_line)
+            .find(|&line| line < cur_line)
+            .or_else(|| hunks.last().map(DiffHunk::jump_line))
+    }
+}
+
+/// 未保存の行増減編集に追従してハンク行番号をインプレース更新する（アロケーションなし）。
+pub fn shift_hunks(hunks: &mut Vec<DiffHunk>, edit_line: usize, delta: isize) {
+    if delta == 0 {
+        return;
+    }
+    if delta > 0 {
+        let d = delta as usize;
+        for h in hunks.iter_mut() {
+            match h.kind {
+                HunkKind::Added | HunkKind::Modified => {
+                    if edit_line < h.start {
+                        h.start = h.start.saturating_add(d);
+                    } else if edit_line < h.start.saturating_add(h.count) {
+                        h.count = h.count.saturating_add(d);
+                    }
+                }
+                HunkKind::Deleted => {
+                    if edit_line < h.start {
+                        h.start = h.start.saturating_add(d);
+                    }
+                }
+            }
+        }
+    } else {
+        let d = delta.unsigned_abs();
+        let del_start = edit_line;
+        let del_end = edit_line.saturating_add(d);
+        hunks.retain_mut(|h| match h.kind {
+            HunkKind::Added | HunkKind::Modified => {
+                let h_end = h.start.saturating_add(h.count);
+                if h.start >= del_end {
+                    h.start = h.start.saturating_sub(d);
+                    true
+                } else if h_end <= del_start {
+                    true
+                } else {
+                    let before = del_start.saturating_sub(h.start);
+                    let after = h_end.saturating_sub(del_end);
+                    let remaining = before.saturating_add(after);
+                    if remaining > 0 {
+                        h.start = h.start.min(del_start);
+                        h.count = remaining;
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+            HunkKind::Deleted => {
+                if h.start >= del_end {
+                    h.start = h.start.saturating_sub(d);
+                } else if h.start > del_start {
+                    h.start = del_start;
+                }
+                true
+            }
+        });
+    }
+}
+
+/// `.git` ディレクトリ相対パスが状態再取得トリガー対象か判定する（`\` は `/` に正規化、ASCII 大文字小文字非区別）。
+pub fn is_git_dir_trigger_path(rel_in_git_dir: &str) -> bool {
+    let trimmed = rel_in_git_dir.trim_start_matches(['/', '\\']);
+    [
+        "head",
+        "index",
+        "merge_head",
+        "rebase_head",
+        "cherry_pick_head",
+        "revert_head",
+        "packed-refs",
+    ]
+    .iter()
+    .any(|&l| trimmed.len() == l.len() && folded_starts_with(trimmed, l))
+        || folded_starts_with(trimmed, "refs/")
+        || folded_starts_with(trimmed, "rebase-merge/")
+        || folded_starts_with(trimmed, "rebase-apply/")
+}
+
+/// `\` を `/`、ASCII 大文字を小文字へ畳んだ `s` が `lit`（小文字・`/` 区切り）で始まるか（文字列を作らない）。
+#[inline(never)]
+fn folded_starts_with(s: &str, lit: &str) -> bool {
+    s.len() >= lit.len()
+        && s.bytes().zip(lit.bytes()).all(|(b, l)| {
+            (if b == b'\\' {
+                b'/'
+            } else {
+                b.to_ascii_lowercase()
+            }) == l
+        })
+}
+
+/// `is_git_dir_trigger_path` の別名（契約書 `contracts/git-core.md` の名称互換）。
+pub fn is_git_trigger_path(rel_in_git_dir: &str) -> bool {
+    is_git_dir_trigger_path(rel_in_git_dir)
+}
+
+/// ワークスペース相対パスが先頭 `.git/` 配下の主要状態パスかどうかを判定する。
+pub fn is_dot_git_trigger(ws_rel: &str) -> bool {
+    let trimmed = ws_rel.trim_start_matches(['/', '\\']);
+    let Some(sep) = trimmed.find(['/', '\\']) else {
+        return false;
+    };
+    let (first, rest) = trimmed.split_at(sep);
+    if !first.eq_ignore_ascii_case(".git") {
+        return false;
+    }
+    is_git_dir_trigger_path(&rest[1..])
+}
+
+/// ステータスバー左端に表示する Git 要約文字列を整形する（制御文字・BiDi 制御文字は無害化）。
+pub fn format_status_bar(branch: &BranchInfo, dirty_count: usize) -> String {
+    fn sep(out: &mut String) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+    }
+    let mut out = escape_display(&branch.name).into_owned();
+    if branch.detached {
+        sep(&mut out);
+        out.push_str("(detached)");
+    }
+    if branch.operation != RepoOperation::None {
+        sep(&mut out);
+        let _ = write!(out, "({})", branch.operation.label());
+    }
+    if dirty_count > 0 {
+        sep(&mut out);
+        let _ = write!(out, "*{dirty_count}");
+    }
+    if branch.ahead > 0 {
+        sep(&mut out);
+        let _ = write!(out, "↑{}", branch.ahead);
+    }
+    if branch.behind > 0 {
+        sep(&mut out);
+        let _ = write!(out, "↓{}", branch.behind);
+    }
+    out
+}
+
+fn dir_matches_prefix(norm_dir: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    let base = prefix.strip_suffix('/').unwrap_or(prefix);
+    norm_dir == base || norm_dir.starts_with(prefix)
+}
+
+fn normalize_ws_prefix(raw: &str) -> String {
+    let trimmed = raw.trim_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len() + 1);
+    out.extend(trimmed.chars().map(slashed));
+    out.push('/');
+    out
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::Prefix(_) | Component::RootDir) => {}
+                None | Some(Component::ParentDir | Component::CurDir) => {
+                    out.push(comp.as_os_str());
+                }
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn parse_branch_header(rest: &str, branch: &mut BranchInfo, short_oid: &mut String) {
+    let rest = rest.trim_end_matches(['\r', '\n']);
+    if let Some(oid) = rest.strip_prefix("branch.oid ") {
+        if oid == "(initial)" {
+            branch.initial = true;
+        } else {
+            short_oid.clear();
+            short_oid.extend(oid.chars().take(7));
+        }
+    } else if let Some(head) = rest.strip_prefix("branch.head ") {
+        if head == "(detached)" {
+            branch.detached = true;
+        } else {
+            branch.detached = false;
+            branch.name = head.to_string();
+        }
+    } else if let Some(ab) = rest.strip_prefix("branch.ab ") {
+        let mut tokens = ab.split_ascii_whitespace();
+        if let Some(a) = tokens
+            .next()
+            .and_then(|s| s.strip_prefix('+'))
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            branch.ahead = a;
+        }
+        if let Some(b) = tokens
+            .next()
+            .and_then(|s| s.strip_prefix('-'))
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            branch.behind = b;
+        }
+    }
+}
+
+fn split_porcelain_fields(line: &str, fields_before_path: usize) -> Option<(&str, &str)> {
+    debug_assert!(fields_before_path >= 2);
+    let mut parts = line.splitn(fields_before_path + 1, ' ');
+    let _tag = parts.next()?;
+    let xy = parts.next()?;
+    let path = parts.nth(fields_before_path - 2)?;
+    if path.is_empty() {
+        return None;
+    }
+    Some((xy, path))
+}
+
+/// 変更ファイル 1 件を数え（正規化パスの重複は 1 件）、ワークスペース相対キーを返す。空・範囲外は `None`。
+#[inline(never)]
+fn count_dirty(
+    raw_path: &str,
+    seen: &mut HashSet<String>,
+    dirty_count: &mut usize,
+    ws_prefix_folded: &str,
+) -> Option<String> {
+    let mut norm = RepoStatus::normalize_rel(raw_path);
+    if norm.is_empty() {
+        return None;
+    }
+    if !seen.contains(&norm) {
+        seen.insert(norm.clone());
+        *dirty_count += 1;
+    }
+    let keep = strip_ws_prefix_file(&norm, ws_prefix_folded)?.len();
+    norm.drain(..norm.len() - keep);
+    Some(norm)
+}
+
+fn strip_ws_prefix_file<'a>(norm_repo: &'a str, ws_prefix_folded: &str) -> Option<&'a str> {
+    if ws_prefix_folded.is_empty() {
+        return Some(norm_repo);
+    }
+    let rel = norm_repo.strip_prefix(ws_prefix_folded)?;
+    if rel.is_empty() { None } else { Some(rel) }
+}
+
+fn strip_ws_prefix_dir<'a>(norm_repo: &'a str, ws_prefix_folded: &str) -> Option<&'a str> {
+    if ws_prefix_folded.is_empty() {
+        return Some(norm_repo);
+    }
+    if let Some(rel) = norm_repo.strip_prefix(ws_prefix_folded) {
+        return Some(rel);
+    }
+    // 親ディレクトリ（またはワークスペース自身）が未追跡／無視ならワークスペース全体（""）へ適用する。
+    let ws_base = ws_prefix_folded
+        .strip_suffix('/')
+        .unwrap_or(ws_prefix_folded);
+    if ws_base == norm_repo
+        || (ws_base.starts_with(norm_repo)
+            && ws_base.as_bytes().get(norm_repo.len()) == Some(&b'/'))
+    {
+        return Some("");
+    }
+    None
+}
+
+#[inline(never)]
+fn merge_file(files: &mut HashMap<String, FileStatus>, key: &str, status: FileStatus) {
+    if let Some(cur) = files.get_mut(key) {
+        if status > *cur {
+            *cur = status;
+        }
+    } else {
+        files.insert(key.to_string(), status);
+    }
+}
+
+#[inline(never)]
+fn merge_dir(dirs: &mut HashMap<String, DirStatus>, key: &str, status: DirStatus) {
+    if let Some(cur) = dirs.get_mut(key) {
+        if status > *cur {
+            *cur = status;
+        }
+    } else {
+        dirs.insert(key.to_string(), status);
+    }
+}
+
+#[inline(never)]
+fn propagate_ancestors(dirs: &mut HashMap<String, DirStatus>, rel_key: &str, status: DirStatus) {
+    if rel_key.is_empty() {
+        return;
+    }
+    let mut cur = rel_key;
+    while let Some((parent, _)) = cur.rsplit_once('/') {
+        merge_dir(dirs, parent, status);
+        cur = parent;
+    }
+    merge_dir(dirs, "", status);
+}
+
+fn parse_uint(bytes: &[u8]) -> Option<(usize, &[u8])> {
+    let mut idx = 0usize;
+    let mut val = 0usize;
+    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+        let d = (bytes[idx] - b'0') as usize;
+        val = val.checked_mul(10)?.checked_add(d)?;
+        idx += 1;
+    }
+    if idx == 0 {
+        return None;
+    }
+    Some((val, &bytes[idx..]))
+}
+
+fn parse_range(bytes: &[u8]) -> Option<(usize, usize, &[u8])> {
+    let (start, rest) = parse_uint(bytes)?;
+    if let Some(after_comma) = rest.strip_prefix(b",") {
+        let (count, rest2) = parse_uint(after_comma)?;
+        Some((start, count, rest2))
+    } else {
+        Some((start, 1, rest))
+    }
+}
+
+fn parse_hunk_header(after_prefix: &[u8]) -> Option<DiffHunk> {
+    let (_old_s, old_c, rest) = parse_range(after_prefix)?;
+    let rest = rest.strip_prefix(b" +")?;
+    let (new_s, new_c, rest) = parse_range(rest)?;
+    if !rest.starts_with(b" @@") {
+        return None;
+    }
+    match (old_c, new_c) {
+        (0, n) if n > 0 => Some(DiffHunk {
+            kind: HunkKind::Added,
+            start: new_s.saturating_sub(1),
+            count: n,
+        }),
+        (o, 0) if o > 0 => Some(DiffHunk {
+            kind: HunkKind::Deleted,
+            start: new_s,
+            count: 0,
+        }),
+        (o, n) if o > 0 && n > 0 => Some(DiffHunk {
+            kind: HunkKind::Modified,
+            start: new_s.saturating_sub(1),
+            count: n,
+        }),
+        _ => None,
+    }
+}
+
+fn hunk_kind_order(kind: HunkKind) -> u8 {
+    match kind {
+        HunkKind::Deleted => 0,
+        HunkKind::Added => 1,
+        HunkKind::Modified => 2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status_of(raw: &[u8]) -> RepoStatus {
+        parse_status(
+            raw,
+            PathBuf::from(r"C:\repo"),
+            PathBuf::from(r"C:\repo\.git"),
+            "",
+            RepoOperation::None,
+            false,
+        )
+    }
+
+    fn status_sub(raw: &[u8], prefix: &str) -> RepoStatus {
+        parse_status(
+            raw,
+            PathBuf::from(r"C:\repo"),
+            PathBuf::from(r"C:\repo\.git"),
+            prefix,
+            RepoOperation::None,
+            false,
+        )
+    }
+
+    #[test]
+    fn gs01_to_gs04_branch_headers() {
+        struct BranchCase {
+            label: &'static str,
+            raw: &'static [u8],
+            name: &'static str,
+            detached: bool,
+            initial: bool,
+            ahead: u32,
+            behind: u32,
+        }
+        let cases = [
+            BranchCase {
+                label: "GS01 normal branch",
+                raw: b"# branch.oid 0123456789abcdef0123456789abcdef01234567\0# branch.head main\0",
+                name: "main",
+                detached: false,
+                initial: false,
+                ahead: 0,
+                behind: 0,
+            },
+            BranchCase {
+                label: "GS02 initial commit",
+                raw: b"# branch.oid (initial)\0# branch.head main\0",
+                name: "main",
+                detached: false,
+                initial: true,
+                ahead: 0,
+                behind: 0,
+            },
+            BranchCase {
+                label: "GS03 detached head",
+                raw: b"# branch.oid 1234567890abcdef1234567890abcdef12345678\0# branch.head (detached)\0",
+                name: "1234567",
+                detached: true,
+                initial: false,
+                ahead: 0,
+                behind: 0,
+            },
+            BranchCase {
+                label: "GS03 detached head reverse order",
+                raw: b"# branch.head (detached)\0# branch.oid fedcba9876543210\0",
+                name: "fedcba9",
+                detached: true,
+                initial: false,
+                ahead: 0,
+                behind: 0,
+            },
+            BranchCase {
+                label: "GS03 detached head missing oid fallback",
+                raw: b"# branch.head (detached)\0",
+                name: "HEAD",
+                detached: true,
+                initial: false,
+                ahead: 0,
+                behind: 0,
+            },
+            BranchCase {
+                label: "GS04 ahead and behind",
+                raw: b"# branch.oid 0123456789abcdef\0# branch.head feat/git\0# branch.upstream origin/feat/git\0# branch.ab +3 -2\0",
+                name: "feat/git",
+                detached: false,
+                initial: false,
+                ahead: 3,
+                behind: 2,
+            },
+        ];
+        for c in cases {
+            let st = status_of(c.raw);
+            assert_eq!(st.branch.name, c.name, "{}", c.label);
+            assert_eq!(st.branch.detached, c.detached, "{}", c.label);
+            assert_eq!(st.branch.initial, c.initial, "{}", c.label);
+            assert_eq!(st.branch.ahead, c.ahead, "{}", c.label);
+            assert_eq!(st.branch.behind, c.behind, "{}", c.label);
+            assert!(!st.has_conflict(), "{}", c.label);
+        }
+
+        // 進行中操作ありならファイル競合が無くても has_conflict() == true
+        let merging = parse_status(
+            b"# branch.head main\0",
+            PathBuf::from(r"C:\repo"),
+            PathBuf::from(r"C:\repo\.git"),
+            "",
+            RepoOperation::Merge,
+            false,
+        );
+        assert_eq!(merging.branch.operation, RepoOperation::Merge);
+        assert!(merging.has_conflict());
+    }
+
+    #[test]
+    fn gs05_and_gs06_ordinary_entries_and_ancestors() {
+        let raw = concat!(
+            "# branch.oid 1111111111111111111111111111111111111111\0",
+            "# branch.head main\0",
+            "1 .M N... 100644 100644 100644 aaa bbb src/main.rs\0",
+            "1 A. N... 000000 100644 100644 000 bbb src/new.rs\0",
+            "1 AM N... 000000 100644 100644 000 bbb src/new_mod.rs\0",
+            "1 T. N... 100644 120000 120000 aaa bbb src/link.rs\0",
+            "1 R. N... 100644 100644 100644 aaa bbb src/ren.rs\0",
+        );
+        let st = status_of(raw.as_bytes());
+        assert_eq!(st.dirty_count, 5);
+        assert_eq!(st.file_status("src/main.rs"), Some(FileStatus::Modified));
+        assert_eq!(st.file_status("src/new.rs"), Some(FileStatus::Added));
+        assert_eq!(st.file_status("src/new_mod.rs"), Some(FileStatus::Modified));
+        assert_eq!(st.file_status("src/link.rs"), Some(FileStatus::Modified));
+        assert_eq!(st.file_status("src/ren.rs"), Some(FileStatus::Renamed));
+        assert_eq!(st.dir_status("src"), Some(DirStatus::Changed));
+        assert_eq!(st.dir_status(""), Some(DirStatus::Changed));
+        assert_eq!(st.file_status("src/clean.rs"), None);
+    }
+
+    #[test]
+    fn gs07_rename_consumes_orig_path() {
+        let raw = concat!(
+            "2 R. N... 100644 100644 100644 aaa bbb R100 new.rs\0old.rs\0",
+            "2 RM N... 100644 100644 100644 aaa bbb R95 sub/mod_ren.rs\0sub/old2.rs\0",
+            "2 RD N... 100644 100644 000000 aaa bbb R100 del/gone_ren.rs\0del/old3.rs\0",
+            "? after.txt\0",
+        );
+        let st = status_of(raw.as_bytes());
+        assert_eq!(st.dirty_count, 4);
+        assert_eq!(st.file_status("new.rs"), Some(FileStatus::Renamed));
+        assert_eq!(st.file_status("old.rs"), None);
+        assert_eq!(st.file_status("sub/mod_ren.rs"), Some(FileStatus::Modified));
+        assert_eq!(st.file_status("sub/old2.rs"), None);
+        assert_eq!(st.file_status("del/gone_ren.rs"), None);
+        assert_eq!(st.dir_status("del"), Some(DirStatus::Changed));
+        assert_eq!(st.file_status("after.txt"), Some(FileStatus::Untracked));
+    }
+
+    #[test]
+    fn gs08_conflict_overrides_changed_on_ancestors() {
+        let raw = concat!(
+            "1 .M N... 100644 100644 100644 aaa bbb src/a/ok.rs\0",
+            "u UU N... 100644 100644 100644 100644 aaa bbb ccc src/a/conflict.rs\0",
+            "1 .M N... 100644 100644 100644 aaa bbb src/b/other.rs\0",
+        );
+        let st = status_of(raw.as_bytes());
+        assert_eq!(st.dirty_count, 3);
+        assert_eq!(
+            st.file_status("src/a/conflict.rs"),
+            Some(FileStatus::Conflict)
+        );
+        assert_eq!(st.dir_status("src/a"), Some(DirStatus::Conflict));
+        assert_eq!(st.dir_status("src"), Some(DirStatus::Conflict));
+        assert_eq!(st.dir_status(""), Some(DirStatus::Conflict));
+        assert_eq!(st.dir_status("src/b"), Some(DirStatus::Changed));
+        assert!(st.has_conflict());
+    }
+
+    #[test]
+    fn gs09_deleted_entries_propagate_but_not_in_files() {
+        let raw = concat!(
+            "1 D. N... 100644 000000 000000 aaa 000 a/gone_staged.rs\0",
+            "1 .D N... 100644 100644 000000 aaa aaa b/gone_wt.rs\0",
+            "1 AD N... 000000 100644 000000 000 bbb c/add_del.rs\0",
+            "1 DM N... 100644 000000 100644 aaa 000 d/recreated.rs\0",
+        );
+        let st = status_of(raw.as_bytes());
+        assert_eq!(st.dirty_count, 4);
+        assert_eq!(st.file_status("a/gone_staged.rs"), None);
+        assert_eq!(st.file_status("b/gone_wt.rs"), None);
+        assert_eq!(st.file_status("c/add_del.rs"), None);
+        assert_eq!(st.file_status("d/recreated.rs"), Some(FileStatus::Modified));
+        assert_eq!(st.dir_status("a"), Some(DirStatus::Changed));
+        assert_eq!(st.dir_status("b"), Some(DirStatus::Changed));
+        assert_eq!(st.dir_status("c"), Some(DirStatus::Changed));
+        assert_eq!(st.dir_status("d"), Some(DirStatus::Changed));
+        assert_eq!(st.dir_status(""), Some(DirStatus::Changed));
+    }
+
+    #[test]
+    fn gs10_to_gs12_untracked_and_ignored() {
+        let raw = concat!(
+            "? untracked.txt\0",
+            "? newdir/\0",
+            "? nested/subnew/\0",
+            "! target/\0",
+            "! .env\0",
+        );
+        let st = status_of(raw.as_bytes());
+        // GS10 + GS11: ignored は dirty_count に含めない
+        assert_eq!(st.dirty_count, 3);
+        assert_eq!(st.file_status("untracked.txt"), Some(FileStatus::Untracked));
+        // GS11: 未追跡ディレクトリと子継承・厳密祖先への Changed 伝播
+        assert_eq!(st.dir_status("newdir"), Some(DirStatus::Untracked));
+        assert_eq!(st.file_status("newdir/a.rs"), Some(FileStatus::Untracked));
+        assert_eq!(st.dir_status("newdir/deep"), Some(DirStatus::Untracked));
+        assert_eq!(st.file_status("newdir2/a.rs"), None);
+        assert_eq!(st.dir_status("nested/subnew"), Some(DirStatus::Untracked));
+        assert_eq!(st.dir_status("nested"), Some(DirStatus::Changed));
+        assert_eq!(st.dir_status(""), Some(DirStatus::Changed));
+        // GS12: 無視ディレクトリと子継承（dirty_count・祖先伝播なし）
+        assert_eq!(st.dir_status("target"), Some(DirStatus::Ignored));
+        assert_eq!(
+            st.file_status("target/debug/app.exe"),
+            Some(FileStatus::Ignored)
+        );
+        assert_eq!(st.dir_status("target/debug"), Some(DirStatus::Ignored));
+        assert_eq!(st.file_status(".env"), Some(FileStatus::Ignored));
+        // tree_marked_count: untracked.txt (1) + newdir/ (1) + nested/subnew/ (1) = 3（ignored 除外）
+        assert_eq!(st.tree_marked_count(), 3);
+
+        // 無視項目だけのときはルートも Changed にならない
+        let only_ignored = status_of(b"! target/\0! sub/out.log\0");
+        assert_eq!(only_ignored.dirty_count, 0);
+        assert_eq!(only_ignored.dir_status(""), None);
+        assert_eq!(only_ignored.dir_status("sub"), None);
+        assert_eq!(only_ignored.tree_marked_count(), 0);
+    }
+
+    #[test]
+    fn gs13_priority_and_case_folding() {
+        let raw = concat!(
+            "? Src/Dup.rs\0",
+            "1 R. N... 100644 100644 100644 aaa bbb src/dup.rs\0",
+            "1 A. N... 000000 100644 100644 000 bbb SRC/DUP.RS\0",
+            "1 .M N... 100644 100644 100644 aaa bbb Src/dup.Rs\0",
+            "! src/dup.rs\0",
+        );
+        let st = status_of(raw.as_bytes());
+        assert_eq!(st.dirty_count, 1);
+        assert_eq!(st.file_status(r"SRC\DUP.RS"), Some(FileStatus::Modified));
+        assert_eq!(st.file_status("src/dup.rs"), Some(FileStatus::Modified));
+
+        // 競合は Modified より優先
+        let raw2 = concat!(
+            "1 .M N... 100644 100644 100644 aaa bbb src/Foo.rs\0",
+            "u UU N... 100644 100644 100644 100644 aaa bbb ccc src/foo.rs\0",
+            "1 .M N... 100644 100644 100644 aaa bbb SRC/FOO.RS\0",
+        );
+        let st2 = status_of(raw2.as_bytes());
+        assert_eq!(st2.dirty_count, 1);
+        assert_eq!(st2.file_status("src/foo.rs"), Some(FileStatus::Conflict));
+    }
+
+    #[test]
+    fn gs14_subfolder_workspace_prefix() {
+        let raw = concat!(
+            "# branch.oid 1111111111111111\0",
+            "# branch.head main\0",
+            "1 .M N... 100644 100644 100644 aaa bbb Crates/App/src/Main.rs\0",
+            "1 .M N... 100644 100644 100644 aaa bbb crates/core/src/lib.rs\0",
+            "? crates/app/tmp/\0",
+            "! crates/app/target/\0",
+            "! other/target/\0",
+        );
+        let st = status_sub(raw.as_bytes(), "Crates/App/");
+        assert_eq!(st.ws_prefix, "Crates/App/");
+        // ワークスペース外の変更もリポジトリ全体件数に含める
+        assert_eq!(st.dirty_count, 3);
+        assert_eq!(st.file_status("src/main.rs"), Some(FileStatus::Modified));
+        assert_eq!(st.file_status("crates/core/src/lib.rs"), None);
+        assert_eq!(st.dir_status("src"), Some(DirStatus::Changed));
+        assert_eq!(st.dir_status("tmp"), Some(DirStatus::Untracked));
+        assert_eq!(st.file_status("tmp/x.txt"), Some(FileStatus::Untracked));
+        assert_eq!(st.dir_status("target"), Some(DirStatus::Ignored));
+        assert_eq!(st.file_status("target/a.exe"), Some(FileStatus::Ignored));
+        // 元の大小文字を保ってリポジトリ相対パスへ戻す
+        assert_eq!(
+            st.repo_rel_for_ws_rel(r"src\Main.rs"),
+            "Crates/App/src/Main.rs"
+        );
+
+        // 親ディレクトリが無視されているサブフォルダを開いた場合
+        let st_ign = status_sub(b"! target/\0", "target/debug/");
+        assert_eq!(st_ign.dir_status(""), Some(DirStatus::Ignored));
+        assert_eq!(st_ign.file_status("app.exe"), Some(FileStatus::Ignored));
+        assert_eq!(st_ign.dir_status("deps"), Some(DirStatus::Ignored));
+    }
+
+    #[test]
+    fn gs15_unicode_spaces_and_symbols_in_paths() {
+        let raw = concat!(
+            "1 .M N... 100644 100644 100644 aaa bbb ドキュメント/設計 (案) #1.md\0",
+            "?  leading space/file [a+b].txt\0",
+        );
+        let st = status_of(raw.as_bytes());
+        assert_eq!(st.dirty_count, 2);
+        assert_eq!(
+            st.file_status("ドキュメント/設計 (案) #1.md"),
+            Some(FileStatus::Modified)
+        );
+        assert_eq!(
+            st.file_status(" leading space/file [a+b].txt"),
+            Some(FileStatus::Untracked)
+        );
+        assert_eq!(st.dir_status("ドキュメント"), Some(DirStatus::Changed));
+    }
+
+    #[test]
+    fn gs16_malformed_truncated_and_non_utf8_do_not_panic() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"# branch.head main\0");
+        raw.extend_from_slice(b"# branch.ab +bad -nope\0");
+        raw.extend_from_slice(b"1 .M short\0");
+        raw.extend_from_slice(b"1 X N... 100644 100644 100644 aaa bbb bad_xy.rs\0");
+        raw.extend_from_slice(b"2 R. short\0");
+        raw.extend_from_slice(b"u UU short\0");
+        raw.extend_from_slice(b"? \xFF\xFE/bad_utf8.txt\0");
+        raw.extend_from_slice(b"1 .M N... 100644 100644 100644 aaa bbb ok.rs\0");
+        raw.extend_from_slice(b"? partial_cut");
+
+        // truncated = true のときは未終端の末尾断片を捨てる
+        let st = parse_status(
+            &raw,
+            PathBuf::from(r"C:\repo"),
+            PathBuf::from(r"C:\repo\.git"),
+            "",
+            RepoOperation::None,
+            true,
+        );
+        assert!(st.truncated);
+        assert_eq!(st.branch.name, "main");
+        assert_eq!(st.branch.ahead, 0);
+        assert_eq!(st.branch.behind, 0);
+        assert_eq!(st.file_status("ok.rs"), Some(FileStatus::Modified));
+        assert_eq!(st.file_status("partial_cut"), None);
+    }
+
+    #[test]
+    fn gd01_to_gd08_parse_diff_hunks() {
+        let cases: &[(&str, &[u8], &[DiffHunk])] = &[
+            ("GD01 empty", b"", &[]),
+            (
+                "GD02 added multi",
+                b"@@ -5,0 +6,3 @@\n+a\n+b\n+c\n",
+                &[DiffHunk {
+                    kind: HunkKind::Added,
+                    start: 5,
+                    count: 3,
+                }],
+            ),
+            (
+                "GD03 added single omitted count",
+                b"@@ -5,0 +6 @@ fn f()\r\n+a\r\n",
+                &[DiffHunk {
+                    kind: HunkKind::Added,
+                    start: 5,
+                    count: 1,
+                }],
+            ),
+            (
+                "GD04 deleted after line 9",
+                b"@@ -10,2 +10,0 @@\n-x\n-y\n",
+                &[DiffHunk {
+                    kind: HunkKind::Deleted,
+                    start: 10,
+                    count: 0,
+                }],
+            ),
+            (
+                "GD05 deleted at top of file",
+                b"@@ -1,3 +0,0 @@\n-a\n-b\n-c\n",
+                &[DiffHunk {
+                    kind: HunkKind::Deleted,
+                    start: 0,
+                    count: 0,
+                }],
+            ),
+            (
+                "GD06 modified multi",
+                b"@@ -3,2 +3,4 @@\n-a\n-b\n+1\n+2\n+3\n+4\n",
+                &[DiffHunk {
+                    kind: HunkKind::Modified,
+                    start: 2,
+                    count: 4,
+                }],
+            ),
+            (
+                "GD07 modified single omitted both",
+                b"@@ -3 +3 @@\n-a\n+b\n",
+                &[DiffHunk {
+                    kind: HunkKind::Modified,
+                    start: 2,
+                    count: 1,
+                }],
+            ),
+            (
+                "GD08 ignore binary, body lines, malformed, non-utf8",
+                b"diff --git a/f b/f\nBinary files a/f and b/f differ\n+@@ -1,0 +1,2 @@\n-@@ -2 +2 @@\n@@ -bad +1 @@\n@@ -99999999999999999999999999 +1 @@\n@@ -1,0 +1,0 @@\n\xFF\xFE\n@@ -2 +2 @@ ctx\n+ok\n",
+                &[DiffHunk {
+                    kind: HunkKind::Modified,
+                    start: 1,
+                    count: 1,
+                }],
+            ),
+        ];
+        for &(label, raw, expected) in cases {
+            assert_eq!(parse_diff_hunks(raw), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn gd09_jump_target_and_wrap() {
+        assert_eq!(jump_target(&[], 0, true), None);
+        assert_eq!(jump_target(&[], 0, false), None);
+
+        let hunks = [
+            DiffHunk {
+                kind: HunkKind::Deleted,
+                start: 0,
+                count: 0,
+            }, // jump_line = 0
+            DiffHunk {
+                kind: HunkKind::Added,
+                start: 5,
+                count: 2,
+            }, // jump_line = 5
+            DiffHunk {
+                kind: HunkKind::Deleted,
+                start: 10,
+                count: 0,
+            }, // jump_line = 9
+            DiffHunk {
+                kind: HunkKind::Modified,
+                start: 20,
+                count: 3,
+            }, // jump_line = 20
+        ];
+        let cases: &[(usize, bool, Option<usize>)] = &[
+            (0, true, Some(5)),
+            (4, true, Some(5)),
+            (5, true, Some(9)),
+            (9, true, Some(20)),
+            (20, true, Some(0)), // 末尾から先頭へ循環
+            (99, true, Some(0)), // 末尾超過から先頭へ循環
+            (99, false, Some(20)),
+            (20, false, Some(9)),
+            (9, false, Some(5)),
+            (6, false, Some(5)),
+            (5, false, Some(0)),
+            (0, false, Some(20)), // 先頭から末尾へ循環
+        ];
+        for &(cur, next, expected) in cases {
+            assert_eq!(
+                jump_target(&hunks, cur, next),
+                expected,
+                "cur={cur}, next={next}"
+            );
+        }
+    }
+
+    #[test]
+    fn gd10_shift_hunks() {
+        let base = vec![
+            DiffHunk {
+                kind: HunkKind::Deleted,
+                start: 0,
+                count: 0,
+            },
+            DiffHunk {
+                kind: HunkKind::Added,
+                start: 5,
+                count: 3,
+            },
+            DiffHunk {
+                kind: HunkKind::Deleted,
+                start: 10,
+                count: 0,
+            },
+            DiffHunk {
+                kind: HunkKind::Modified,
+                start: 12,
+                count: 4,
+            },
+        ];
+
+        // delta == 0 は無変更
+        let mut h = base.clone();
+        shift_hunks(&mut h, 3, 0);
+        assert_eq!(h, base);
+
+        // 先頭付近の挿入: 以降のハンクが +2
+        let mut h = base.clone();
+        shift_hunks(&mut h, 2, 2);
+        assert_eq!(
+            h,
+            vec![
+                DiffHunk {
+                    kind: HunkKind::Deleted,
+                    start: 0,
+                    count: 0
+                },
+                DiffHunk {
+                    kind: HunkKind::Added,
+                    start: 7,
+                    count: 3
+                },
+                DiffHunk {
+                    kind: HunkKind::Deleted,
+                    start: 12,
+                    count: 0
+                },
+                DiffHunk {
+                    kind: HunkKind::Modified,
+                    start: 14,
+                    count: 4
+                },
+            ]
+        );
+
+        // ハンク範囲内の挿入: Added(5, 3) の行 6 に 2 行挿入 -> Added(5, 5)、以降 +2
+        let mut h = base.clone();
+        shift_hunks(&mut h, 6, 2);
+        assert_eq!(
+            h,
+            vec![
+                DiffHunk {
+                    kind: HunkKind::Deleted,
+                    start: 0,
+                    count: 0
+                },
+                DiffHunk {
+                    kind: HunkKind::Added,
+                    start: 5,
+                    count: 5
+                },
+                DiffHunk {
+                    kind: HunkKind::Deleted,
+                    start: 12,
+                    count: 0
+                },
+                DiffHunk {
+                    kind: HunkKind::Modified,
+                    start: 14,
+                    count: 4
+                },
+            ]
+        );
+
+        // ハンク範囲内の部分削除: Modified(12, 4) の行 13..15 (2行) 削除 -> Modified(12, 2)
+        let mut h = base.clone();
+        shift_hunks(&mut h, 13, -2);
+        assert_eq!(
+            h[3],
+            DiffHunk {
+                kind: HunkKind::Modified,
+                start: 12,
+                count: 2
+            }
+        );
+
+        // ハンク先頭に重なる削除: Added(5, 3) に対し 3..7 (4行) 削除 -> start=3, count=1 (行7のみ残る)
+        let mut h = vec![DiffHunk {
+            kind: HunkKind::Added,
+            start: 5,
+            count: 3,
+        }];
+        shift_hunks(&mut h, 3, -4);
+        assert_eq!(
+            h,
+            vec![DiffHunk {
+                kind: HunkKind::Added,
+                start: 3,
+                count: 1
+            }]
+        );
+
+        // ハンク全体を覆う削除は除去、Deleted 境界はアンダーフローせず del_start へ寄る
+        let mut h = base.clone();
+        shift_hunks(&mut h, 0, -11);
+        assert_eq!(
+            h,
+            vec![
+                DiffHunk {
+                    kind: HunkKind::Deleted,
+                    start: 0,
+                    count: 0
+                },
+                DiffHunk {
+                    kind: HunkKind::Deleted,
+                    start: 0,
+                    count: 0
+                },
+                DiffHunk {
+                    kind: HunkKind::Modified,
+                    start: 1,
+                    count: 4
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn gt01_to_gt05_git_trigger_paths() {
+        let dir_cases: &[(&str, bool)] = &[
+            // GT01
+            ("HEAD", true),
+            ("head", true),
+            ("index", true),
+            ("INDEX", true),
+            ("MERGE_HEAD", true),
+            ("REBASE_HEAD", true),
+            ("CHERRY_PICK_HEAD", true),
+            ("REVERT_HEAD", true),
+            ("packed-refs", true),
+            ("/HEAD", true),
+            (r"\index", true),
+            // GT02
+            ("refs/heads/main", true),
+            (r"refs\remotes\origin\main", true),
+            ("REFS/TAGS/v1.0", true),
+            // GT03
+            ("rebase-merge/msgnum", true),
+            (r"rebase-apply\next", true),
+            // GT04
+            ("objects/ab/cdef0123", false),
+            ("logs/HEAD", false),
+            ("COMMIT_EDITMSG", false),
+            ("index.lock", false),
+            ("HEAD.lock", false),
+            ("config", false),
+            ("FETCH_HEAD", false),
+            ("", false),
+        ];
+        for &(path, expected) in dir_cases {
+            assert_eq!(is_git_dir_trigger_path(path), expected, "dir path: {path}");
+            assert_eq!(is_git_trigger_path(path), expected, "alias: {path}");
+        }
+
+        // GT05
+        let ws_cases: &[(&str, bool)] = &[
+            (".git/HEAD", true),
+            (r".GIT\refs\heads\main", true),
+            (r"\.git\index", true),
+            (".git/rebase-merge/msgnum", true),
+            (".git/objects/ab/cd", false),
+            (".git/index.lock", false),
+            (".gitignore", false),
+            (".git", false),
+            (".git/", false),
+            ("sub/.git/HEAD", false),
+        ];
+        for &(path, expected) in ws_cases {
+            assert_eq!(is_dot_git_trigger(path), expected, "ws path: {path}");
+        }
+    }
+
+    #[test]
+    fn gt06_format_status_bar_and_badges() {
+        let cases: &[(BranchInfo, usize, &str)] = &[
+            (
+                BranchInfo {
+                    name: "main".into(),
+                    ..Default::default()
+                },
+                0,
+                "main",
+            ),
+            (
+                BranchInfo {
+                    name: "main".into(),
+                    ..Default::default()
+                },
+                3,
+                "main *3",
+            ),
+            (
+                BranchInfo {
+                    name: "main".into(),
+                    ahead: 2,
+                    behind: 1,
+                    ..Default::default()
+                },
+                3,
+                "main *3 ↑2 ↓1",
+            ),
+            (
+                BranchInfo {
+                    name: "a1b2c3d".into(),
+                    detached: true,
+                    ..Default::default()
+                },
+                0,
+                "a1b2c3d (detached)",
+            ),
+            (
+                BranchInfo {
+                    name: "main".into(),
+                    operation: RepoOperation::Merge,
+                    ..Default::default()
+                },
+                2,
+                "main (マージ中) *2",
+            ),
+            (
+                BranchInfo {
+                    name: "main".into(),
+                    operation: RepoOperation::Rebase,
+                    ..Default::default()
+                },
+                0,
+                "main (リベース中)",
+            ),
+            (
+                BranchInfo {
+                    name: "main".into(),
+                    operation: RepoOperation::CherryPick,
+                    ..Default::default()
+                },
+                0,
+                "main (チェリーピック中)",
+            ),
+            (
+                BranchInfo {
+                    name: "main".into(),
+                    operation: RepoOperation::Revert,
+                    ..Default::default()
+                },
+                0,
+                "main (リバート中)",
+            ),
+            (
+                BranchInfo {
+                    name: "feat\x1b[31m\u{202E}bad".into(),
+                    ..Default::default()
+                },
+                0,
+                "feat\\u{001B}[31m\\u{202E}bad",
+            ),
+        ];
+        for (branch, dirty, expected) in cases {
+            assert_eq!(format_status_bar(branch, *dirty), *expected);
+        }
+
+        assert_eq!(RepoOperation::None.probe_name(), "none");
+        assert_eq!(RepoOperation::Merge.probe_name(), "merge");
+        assert_eq!(RepoOperation::Rebase.probe_name(), "rebase");
+        assert_eq!(RepoOperation::CherryPick.probe_name(), "cherry_pick");
+        assert_eq!(RepoOperation::Revert.probe_name(), "revert");
+
+        assert_eq!(FileStatus::Conflict.badge(), Some("C"));
+        assert_eq!(FileStatus::Modified.badge(), Some("M"));
+        assert_eq!(FileStatus::Added.badge(), Some("A"));
+        assert_eq!(FileStatus::Renamed.badge(), Some("R"));
+        assert_eq!(FileStatus::Untracked.badge(), Some("U"));
+        assert_eq!(FileStatus::Ignored.badge(), None);
+
+        assert_eq!(DirStatus::Conflict.badge(), Some("C"));
+        assert_eq!(DirStatus::Changed.badge(), Some("●"));
+        assert_eq!(DirStatus::Untracked.badge(), Some("U"));
+        assert_eq!(DirStatus::Ignored.badge(), None);
+    }
+
+    #[test]
+    fn parse_rev_parse_cases() {
+        // ルート直下（相対 .git、空 prefix）
+        let out = parse_rev_parse(b"C:/work/repo\n.git\n\n", Path::new(r"C:\work\repo")).unwrap();
+        assert_eq!(out.0, PathBuf::from(r"C:\work\repo"));
+        assert_eq!(out.1, PathBuf::from(r"C:\work\repo\.git"));
+        assert_eq!(out.2, "");
+
+        // サブフォルダ（CRLF・相対 ../../.git・prefix 正規化）
+        let out = parse_rev_parse(
+            b"C:/work/repo\r\n../../.git\r\ncrates\\app\r\n",
+            Path::new(r"C:\work\repo\crates\app"),
+        )
+        .unwrap();
+        assert_eq!(out.0, PathBuf::from(r"C:\work\repo"));
+        assert_eq!(out.1, PathBuf::from(r"C:\work\repo\.git"));
+        assert_eq!(out.2, "crates/app/");
+
+        // Worktree（絶対 git_dir・2 行出力）
+        let out = parse_rev_parse(
+            b"C:/work/wt\nC:/work/repo/.git/worktrees/wt\n",
+            Path::new(r"C:\work\wt"),
+        )
+        .unwrap();
+        assert_eq!(out.0, PathBuf::from(r"C:\work\wt"));
+        assert_eq!(out.1, PathBuf::from(r"C:\work\repo\.git\worktrees\wt"));
+        assert_eq!(out.2, "");
+
+        // 空・不足出力は None
+        assert_eq!(parse_rev_parse(b"", Path::new(r"C:\work")), None);
+        assert_eq!(
+            parse_rev_parse(b"C:/work/repo\n", Path::new(r"C:\work")),
+            None
+        );
+        assert_eq!(parse_rev_parse(b"\n.git\n", Path::new(r"C:\work")), None);
+    }
+
+    #[test]
+    fn needs_diff_rules() {
+        let raw = concat!(
+            "# branch.oid 1111111111111111\0",
+            "# branch.head main\0",
+            "1 .M N... 100644 100644 100644 aaa bbb src/mod.rs\0",
+            "1 A. N... 000000 100644 100644 000 bbb src/add.rs\0",
+            "2 R. N... 100644 100644 100644 aaa bbb R100 src/ren.rs\0src/old.rs\0",
+            "u UU N... 100644 100644 100644 100644 aaa bbb ccc src/conf.rs\0",
+            "? src/untracked.rs\0",
+            "! src/ignored.rs\0",
+        );
+        let st = status_of(raw.as_bytes());
+        assert!(st.needs_diff("src/mod.rs"));
+        assert!(st.needs_diff(r"SRC\MOD.RS"));
+        assert!(st.needs_diff("src/add.rs"));
+        assert!(st.needs_diff("src/ren.rs"));
+        assert!(st.needs_diff("src/conf.rs"));
+        assert!(!st.needs_diff("src/untracked.rs"));
+        assert!(!st.needs_diff("src/ignored.rs"));
+        assert!(!st.needs_diff("src/clean.rs"));
+
+        // 初期コミット前は Added 等でも false
+        let init_raw = concat!(
+            "# branch.oid (initial)\0",
+            "# branch.head main\0",
+            "1 A. N... 000000 100644 100644 000 bbb src/add.rs\0",
+        );
+        let st_init = status_of(init_raw.as_bytes());
+        assert!(!st_init.needs_diff("src/add.rs"));
+    }
+}

@@ -2297,3 +2297,252 @@ fn long_line_highlights_stay_inside_the_text_area() {
     assert!(!f.is_empty() && f.len() <= 40, "{}", f.len());
     assert!(f.iter().all(|b| b.x >= 140.0 && b.x + b.w <= 690.0));
 }
+
+// ---- Git ガター差分（単位 #21、T016、contracts/ui-app.md §3.3） ----
+
+fn hunk(kind: HunkKind, start: usize, count: usize) -> DiffHunk {
+    DiffHunk { kind, start, count }
+}
+
+fn paint_git(
+    v: &mut EditorView,
+    ed: &EditorState,
+    hunks: &[DiffHunk],
+    theme: &Theme,
+    dirty: RectDip,
+    focused: bool,
+) -> RecordingRenderer {
+    let mut r = RecordingRenderer::new();
+    v.paint_with_git(
+        &mut r,
+        &FakeShaper,
+        ed,
+        &mut Highlighter::Plain,
+        None,
+        hunks,
+        theme,
+        dirty,
+        focused,
+    );
+    r
+}
+
+#[test]
+fn git_gutter_width_is_unchanged_and_empty_hunks_match_paint() {
+    let hunks = [
+        hunk(HunkKind::Deleted, 0, 0),
+        hunk(HunkKind::Added, 1, 3),
+        hunk(HunkKind::Modified, 5, 2),
+        hunk(HunkKind::Deleted, 8, 0),
+    ];
+    for (n, expected_w) in [(10usize, 40.0f32), (1000, 48.0)] {
+        let (mut v, ed, _w) = setup(&lines(n));
+        let before_w = v.gutter_width();
+        assert_eq!(before_w, expected_w);
+        let plain = paint_all(&mut v, &ed, true);
+        let empty = paint_git(&mut v, &ed, &[], &LIGHT, full(), true);
+        assert_eq!(plain.ops, empty.ops, "空ハンクは通常 paint と完全一致");
+        let _with = paint_git(&mut v, &ed, &hunks, &LIGHT, full(), true);
+        assert_eq!(v.gutter_width(), before_w, "ガター幅は不変（{n} 行）");
+    }
+}
+
+#[test]
+fn git_gutter_draws_added_modified_and_deleted_in_light_and_dark() {
+    let (mut v, ed, _w) = setup(&lines(10));
+    let hunks = [
+        hunk(HunkKind::Deleted, 0, 0),
+        hunk(HunkKind::Added, 1, 2),
+        hunk(HunkKind::Modified, 4, 1),
+        hunk(HunkKind::Deleted, 6, 0),
+    ];
+    // rect = (100, 50, 600, 410), gutter_w = 40, line_h = 20
+    // bar x = 100 + 40 - 4 = 136, w = 3, h = 20
+    // del x = 100 + 40 - 6 = 134, w = 5, h = 3
+    for theme in [&LIGHT, &DARK] {
+        let r = paint_git(&mut v, &ed, &hunks, theme, full(), true);
+        assert_eq!(
+            fills(&r, theme.git_added),
+            vec![rect(136.0, 70.0, 3.0, 20.0), rect(136.0, 90.0, 3.0, 20.0)]
+        );
+        assert_eq!(
+            fills(&r, theme.git_gutter_modified),
+            vec![rect(136.0, 130.0, 3.0, 20.0)]
+        );
+        assert_eq!(
+            fills(&r, theme.git_deleted),
+            vec![
+                rect(134.0, 50.0, 5.0, 3.0),         // start == 0: 0 行目の上端
+                rect(134.0, 150.0 + 17.0, 5.0, 3.0), // start == 6: 5 行目の下端
+            ]
+        );
+    }
+}
+
+#[test]
+fn git_gutter_deleted_markers_draw_after_bars_on_same_line() {
+    let (mut v, ed, _w) = setup(&lines(10));
+    let hunks = [
+        hunk(HunkKind::Deleted, 0, 0),
+        hunk(HunkKind::Added, 0, 1),
+        hunk(HunkKind::Deleted, 1, 0),
+        hunk(HunkKind::Modified, 2, 2),
+        hunk(HunkKind::Deleted, 4, 0),
+    ];
+    let r = paint_git(&mut v, &ed, &hunks, &LIGHT, full(), true);
+    let added_idx = index_of(
+        &r,
+        |o| matches!(o, DrawOp::FillRect { r, c } if *c == LIGHT.git_added && *r == rect(136.0, 50.0, 3.0, 20.0)),
+    );
+    let del_top_idx = index_of(
+        &r,
+        |o| matches!(o, DrawOp::FillRect { r, c } if *c == LIGHT.git_deleted && *r == rect(134.0, 50.0, 5.0, 3.0)),
+    );
+    let del_bot0_idx = index_of(
+        &r,
+        |o| matches!(o, DrawOp::FillRect { r, c } if *c == LIGHT.git_deleted && *r == rect(134.0, 67.0, 5.0, 3.0)),
+    );
+    assert!(added_idx < del_top_idx, "削除上端印は追加帯より後");
+    assert!(added_idx < del_bot0_idx, "削除下端印は追加帯より後");
+
+    let mod3_idx = index_of(
+        &r,
+        |o| matches!(o, DrawOp::FillRect { r, c } if *c == LIGHT.git_gutter_modified && *r == rect(136.0, 110.0, 3.0, 20.0)),
+    );
+    let del_bot3_idx = index_of(
+        &r,
+        |o| matches!(o, DrawOp::FillRect { r, c } if *c == LIGHT.git_deleted && *r == rect(134.0, 127.0, 5.0, 3.0)),
+    );
+    assert!(mod3_idx < del_bot3_idx, "削除下端印は変更帯より後");
+}
+
+#[test]
+fn git_gutter_offscreen_and_outside_dirty_emit_zero_extra_ops() {
+    let (mut v, ed, w) = setup(&lines(200));
+    v.scroll_to(&ed, &w, 50, 0.0);
+    // 表示範囲は 50..70。範囲外ハンクだけを渡す（Deleted start==50 は 49 行目、start==71 は 70 行目）
+    let offscreen = [
+        hunk(HunkKind::Deleted, 0, 0),
+        hunk(HunkKind::Added, 10, 15),
+        hunk(HunkKind::Deleted, 50, 0),
+        hunk(HunkKind::Modified, 70, 10),
+        hunk(HunkKind::Deleted, 71, 0),
+        hunk(HunkKind::Added, 150, 20),
+    ];
+    let baseline = paint_all(&mut v, &ed, true);
+    let with_offscreen = paint_git(&mut v, &ed, &offscreen, &LIGHT, full(), true);
+    assert_eq!(baseline.ops, with_offscreen.ops, "画面外ハンクは描画命令 0");
+
+    // 表示範囲内のハンクも dirty 外の行なら描画されない
+    let visible_elsewhere = [
+        hunk(HunkKind::Added, 50, 2),
+        hunk(HunkKind::Modified, 60, 2),
+        hunk(HunkKind::Deleted, 65, 0),
+    ];
+    let dirty_row5 = row_rect(5); // 行 55 のみ
+    let baseline_dirty = paint_in(&mut v, &ed, dirty_row5, true);
+    let with_dirty = paint_git(&mut v, &ed, &visible_elsewhere, &LIGHT, dirty_row5, true);
+    assert_eq!(
+        baseline_dirty.ops, with_dirty.ops,
+        "dirty 外の行は描画命令 0"
+    );
+
+    // スクロール位置 50 で大量のハンク列から表示行 50..70 の分だけ正確に描画される
+    let many: Vec<DiffHunk> = (0..100).map(|i| hunk(HunkKind::Added, i * 2, 1)).collect();
+    let r = paint_git(&mut v, &ed, &many, &LIGHT, full(), true);
+    let bars = fills(&r, LIGHT.git_added);
+    // 50, 52, ..., 68 の 10 行（row = 0, 2, ..., 18）
+    assert_eq!(bars.len(), 10);
+    assert_eq!(bars[0], rect(136.0, 50.0, 3.0, 20.0));
+    assert_eq!(bars[9], rect(136.0, 50.0 + 18.0 * 20.0, 3.0, 20.0));
+}
+
+#[test]
+fn git_gutter_remains_visible_after_horizontal_scroll_repaint() {
+    let text = format!("{}\n{}", "a".repeat(200), "b".repeat(200));
+    let (mut v, ed, w) = setup(&text);
+    v.scroll_to(&ed, &w, 0, 120.0);
+    assert!(v.x_offset() > 0.0);
+
+    let hunks = [
+        hunk(HunkKind::Added, 0, 1),
+        hunk(HunkKind::Modified, 1, 1),
+        hunk(HunkKind::Deleted, 2, 0),
+    ];
+    let r = paint_git(&mut v, &ed, &hunks, &LIGHT, full(), true);
+
+    // 行 0（現在行）：横スクロールのガター塗り直し（w == 40）→ 行番号 "1" → 追加帯
+    let repaint0 = index_of(
+        &r,
+        |o| matches!(o, DrawOp::FillRect { r, c } if *c == LIGHT.current_line && *r == rect(100.0, 50.0, 40.0, 20.0)),
+    );
+    let num0 = index_of(
+        &r,
+        |o| matches!(o, DrawOp::DrawShaped { text, origin, .. } if text == "1" && origin.y == 50.0),
+    );
+    let bar0 = index_of(
+        &r,
+        |o| matches!(o, DrawOp::FillRect { r, c } if *c == LIGHT.git_added && *r == rect(136.0, 50.0, 3.0, 20.0)),
+    );
+    assert!(repaint0 < num0 && num0 < bar0);
+
+    // 行 1：横スクロールのガター塗り直し（w == 40）→ 行番号 "2" → 変更帯 → 削除下端印
+    let repaint1 = index_of(
+        &r,
+        |o| matches!(o, DrawOp::FillRect { r, c } if *c == LIGHT.bg && *r == rect(100.0, 70.0, 40.0, 20.0)),
+    );
+    let num1 = index_of(
+        &r,
+        |o| matches!(o, DrawOp::DrawShaped { text, origin, .. } if text == "2" && origin.y == 70.0),
+    );
+    let bar1 = index_of(
+        &r,
+        |o| matches!(o, DrawOp::FillRect { r, c } if *c == LIGHT.git_gutter_modified && *r == rect(136.0, 70.0, 3.0, 20.0)),
+    );
+    let del1 = index_of(
+        &r,
+        |o| matches!(o, DrawOp::FillRect { r, c } if *c == LIGHT.git_deleted && *r == rect(134.0, 87.0, 5.0, 3.0)),
+    );
+    assert!(repaint1 < num1 && num1 < bar1 && bar1 < del1);
+}
+
+#[test]
+fn git_gutter_clamps_to_gutter_bounds_and_tracks_four_digit_gutter() {
+    let hunks = [
+        hunk(HunkKind::Deleted, 0, 0),
+        hunk(HunkKind::Added, 0, 1),
+        hunk(HunkKind::Modified, 1, 1),
+    ];
+
+    // 4 桁行番号（gutter_w = 48）：bar x = 144, del x = 142
+    let (mut v, ed, _w) = setup(&lines(1000));
+    let r = paint_git(&mut v, &ed, &hunks, &LIGHT, full(), true);
+    assert_eq!(
+        fills(&r, LIGHT.git_added),
+        vec![rect(144.0, 50.0, 3.0, 20.0)]
+    );
+    assert_eq!(
+        fills(&r, LIGHT.git_deleted),
+        vec![rect(142.0, 50.0, 5.0, 3.0)]
+    );
+
+    // 狭い rect（w = 38 < gutter_w = 40）：rect.right() = 138 でクリップ
+    let (mut v, ed, _w) = setup(&lines(5));
+    v.set_rect(rect(100.0, 50.0, 38.0, 100.0));
+    let r = paint_git(&mut v, &ed, &hunks, &LIGHT, full(), true);
+    assert_eq!(
+        fills(&r, LIGHT.git_added),
+        vec![rect(136.0, 50.0, 2.0, 20.0)]
+    );
+    assert_eq!(
+        fills(&r, LIGHT.git_deleted),
+        vec![rect(134.0, 50.0, 4.0, 3.0)]
+    );
+
+    // さらに狭い rect（w = 20）：rect.right() = 120 なのではみ出さず 0 件
+    v.set_rect(rect(100.0, 50.0, 20.0, 100.0));
+    let r = paint_git(&mut v, &ed, &hunks, &LIGHT, full(), true);
+    assert!(fills(&r, LIGHT.git_added).is_empty());
+    assert!(fills(&r, LIGHT.git_gutter_modified).is_empty());
+    assert!(fills(&r, LIGHT.git_deleted).is_empty());
+}

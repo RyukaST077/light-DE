@@ -1152,6 +1152,7 @@ fn on_probe(inner: &Inner, hwnd: HWND, wp: WPARAM, lp: LPARAM) -> bool {
                             h.probe_errlog(),
                             h.probe_terminal(),
                             h.probe_settings(),
+                            h.probe_git(),
                         ),
                     )
                 })
@@ -1167,7 +1168,7 @@ fn on_probe(inner: &Inner, hwnd: HWND, wp: WPARAM, lp: LPARAM) -> bool {
         popup,
         watch,
         conflict_bar,
-        (recovery, errlog, terminal, settings),
+        (recovery, errlog, terminal, settings, git),
     )) = probe
     else {
         return false;
@@ -1196,6 +1197,7 @@ fn on_probe(inner: &Inner, hwnd: HWND, wp: WPARAM, lp: LPARAM) -> bool {
             errlog,
             terminal: terminal.as_ref(),
             settings: settings.as_ref(),
+            git: git.as_ref(),
             marks: inner.perf_marks.values(),
         },
     );

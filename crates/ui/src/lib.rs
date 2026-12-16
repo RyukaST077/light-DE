@@ -26,7 +26,8 @@ pub use overlays::{
 };
 pub use shell::{
     Area, InputResult, Layout, MenuBarState, MouseResult, NOTICE_MS, NOTICE_TIMER, Notice,
-    PanelState, PopupOwner, Shell, Splitter, SplitterDrag, StatusDoc, TabBarProbe, TabItem,
+    PanelState, PopupOwner, Shell, Splitter, SplitterDrag, StatusDoc, StatusGit, TabBarProbe,
+    TabItem,
 };
 pub use terminal_view::{SelSpan, TERMINAL_FRAME_TIMER, TermSnapshot, TerminalView};
 pub use theme::{DARK, LIGHT, Theme, ThemeSetting, resolve_theme};

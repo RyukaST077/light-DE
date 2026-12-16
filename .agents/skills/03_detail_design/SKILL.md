@@ -1,9 +1,9 @@
 ---
 name: 03_detail_design
 description: 機能一覧（05_Feature_List.md）を起点に、データ設計・画面設計・外部IF設計・モジュール設計の詳細設計書を、フェーズ制・確認ゲート方式で作成するスキル。不明点はAIの推奨案で仮置き（ASSUMPTION）して作業を止めずに進め、各ゲートで推奨案を一括承認してもらう（個別の質問は推奨案を出せない事項に限る）。上位設計とのトレーサビリティ（FNC/SCR/RPT/IF/BAT）を維持し、実装可能な粒度で出力する。ユーザが「詳細設計を作って」「データ設計/画面設計/IF設計/モジュール設計を作成して」「テーブル定義を書いて」「03_detail_design を実行して」と言ったら起動する。
-disable-model-invocation: true
+disable-model-invocation: false
 user-invocable: true
-allowed-tools: Bash(node ${CLAUDE_SKILL_DIR}/scripts/check_traceability.cjs *)
+allowed-tools: Bash(node .agents/skills/03_detail_design/scripts/check_traceability.cjs *)
 ---
 
 # 03_detail_design
@@ -58,7 +58,7 @@ allowed-tools: Bash(node ${CLAUDE_SKILL_DIR}/scripts/check_traceability.cjs *)
 最初の回答に必ず含める：
 
 - **(a) 理解したことの要約**（対象機能、データ構造の概要、主要な画面・IF）
-- **(b) 推奨案で仮置きした事項の一覧と、推奨案を出せない事項の質問**（最大3件。AskUserQuestion で推奨案を先頭の選択肢にしてまとめて聞く）
+- **(b) 推奨案で仮置きした事項の一覧と、推奨案を出せない事項の質問**（最大3件。`ask_question` / `AskUserQuestion` で推奨案を先頭の選択肢にしてまとめて聞く）
 - **(c) 作成計画**（どの順序で、どのドキュメントから着手するか）
 
 あわせて **確認ゲート0** を行う：対象機能の範囲（全量 or 一部）／移行データの有無／外部連携先の仕様確定状況を上流文書から推奨案として立て、一括承認を得る。
@@ -78,7 +78,7 @@ allowed-tools: Bash(node ${CLAUDE_SKILL_DIR}/scripts/check_traceability.cjs *)
 
 1. 共通仕様ファイルを作成（設計方針・命名規約・一覧表・共通ルール）
 2. 機能一覧のIDに対応する個別ファイルを順次作成（テンプレートの形式に従う）
-3. フェーズ末尾で **確認ゲート**：ゲート基準をAIがセルフチェックし、結果と仮置き一覧を提示したうえで AskUserQuestion の1問で確認する。選択肢は「推奨案をすべて承認して次へ」と「修正あり（その他欄に記載）」の2つ。仮置きを1件ずつ選ばせる確認はしない。修正があった項目だけ直して次フェーズへ進む
+3. フェーズ末尾で **確認ゲート**：ゲート基準をAIがセルフチェックし、結果と仮置き一覧を提示したうえで `ask_question`（または `AskUserQuestion`）の1問で確認する。選択肢は「推奨案をすべて承認して次へ」と「修正あり（その他欄に記載）」の2つ。仮置きを1件ずつ選ばせる確認はしない。修正があった項目だけ直して次フェーズへ進む
 
 ファイル命名・ディレクトリ構成・参照記法は `references/output-structure.md` に従う。
 
@@ -87,7 +87,7 @@ allowed-tools: Bash(node ${CLAUDE_SKILL_DIR}/scripts/check_traceability.cjs *)
 1. **トレーサビリティ確認**：`scripts/check_traceability.cjs` を実行し、機能一覧の全IDが詳細設計でカバーされているか機械チェックする
 
    ```bash
-   node ${CLAUDE_SKILL_DIR}/scripts/check_traceability.cjs [docsルート]   # デフォルト: ./docs
+   node .agents/skills/03_detail_design/scripts/check_traceability.cjs [docsルート]   # デフォルト: ./docs
    ```
 
    > Linux / macOS / Windows 共通の1コマンド。Bash ツール / PowerShell ツールのどちらからでも動き、

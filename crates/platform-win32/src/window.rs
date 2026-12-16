@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use ulide_platform::PlatformError;
 use ulide_platform::ui::*;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -60,6 +60,27 @@ pub(crate) const WM_APP_NOTIFY: u32 = 0x8000 + 0x01;
 /// ダーク／ライトの背景色（ハンドラーが全体を塗るまでの下地）。
 const BG_DARK: u32 = 0x1E1E1E;
 const BG_LIGHT: u32 = 0xFFFFFF;
+
+/// 実行ファイルに埋め込んだアプリケーションアイコンのグループリソース ID（`crates/app/build.rs` と一致）。
+const APP_ICON_ID: u16 = 1;
+
+/// 埋め込みアイコンを指定サイズで読み込む（`LR_SHARED` のため破棄不要）。
+/// アイコンを持たないテストバイナリ等では `HICON::default()`（なし）を返す。
+unsafe fn load_app_icon(hinst: HINSTANCE, cx: i32, cy: i32) -> HICON {
+    unsafe {
+        LoadImageW(
+            Some(hinst),
+            PCWSTR(APP_ICON_ID as usize as *const u16),
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_SHARED,
+        )
+        .ok()
+        .map(|h| HICON(h.0))
+        .unwrap_or_default()
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 純粋な補助
@@ -1069,6 +1090,38 @@ fn on_dpi_changed(inner: &Inner, hwnd: HWND, dpi: u32, lp: LPARAM) {
     }
     // (4)
     with_handler(inner, |h, w| h.dpi_changed(w, dpi));
+    // モニター倍率に合わせてタイトルバー・タスクバーのアイコンも更新する
+    unsafe {
+        if let Ok(hinst) = GetModuleHandleW(None) {
+            let hinst: HINSTANCE = hinst.into();
+            let big = load_app_icon(
+                hinst,
+                GetSystemMetricsForDpi(SM_CXICON, dpi),
+                GetSystemMetricsForDpi(SM_CYICON, dpi),
+            );
+            if !big.is_invalid() {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_BIG as usize)),
+                    Some(LPARAM(big.0 as isize)),
+                );
+            }
+            let small = load_app_icon(
+                hinst,
+                GetSystemMetricsForDpi(SM_CXSMICON, dpi),
+                GetSystemMetricsForDpi(SM_CYSMICON, dpi),
+            );
+            if !small.is_invalid() {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_SMALL as usize)),
+                    Some(LPARAM(small.0 as isize)),
+                );
+            }
+        }
+    }
     // (5)
     Window::invalidate(inner, None);
 }
@@ -1236,22 +1289,8 @@ impl Win32Window {
         term_window: bool,
     ) -> Result<(), PlatformError> {
         unsafe {
-            let hinst = GetModuleHandleW(None).map_err(internal)?;
-            let class = w!("ULIDE.Main");
-            let wc = WNDCLASSEXW {
-                cbSize: size_of::<WNDCLASSEXW>() as u32,
-                style: CS_DBLCLKS,
-                lpfnWndProc: Some(wndproc),
-                hInstance: hinst.into(),
-                hCursor: LoadCursorW(None, IDC_ARROW).map_err(internal)?,
-                lpszClassName: class,
-                ..Default::default()
-            };
-            if RegisterClassExW(&wc) == 0 {
-                return Err(internal(windows_core::Error::from_win32()));
-            }
-
-            // カーソルのあるモニターの作業領域（無ければ主モニター）
+            // カーソルのあるモニターの作業領域（無ければ主モニター）と DPI を先に取得し、
+            // ウィンドウアイコンにも表示倍率に合ったサイズを割り当てる
             let mut cur = POINT::default();
             let _ = GetCursorPos(&mut cur);
             let mon = MonitorFromPoint(cur, MONITOR_DEFAULTTOPRIMARY);
@@ -1262,6 +1301,33 @@ impl Win32Window {
             let _ = GetMonitorInfoW(mon, &mut mi);
             let (mut dx, mut dy) = (96u32, 96u32);
             let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+
+            let hinst = GetModuleHandleW(None).map_err(internal)?;
+            let h_icon = load_app_icon(
+                hinst.into(),
+                GetSystemMetricsForDpi(SM_CXICON, dx),
+                GetSystemMetricsForDpi(SM_CYICON, dx),
+            );
+            let h_icon_sm = load_app_icon(
+                hinst.into(),
+                GetSystemMetricsForDpi(SM_CXSMICON, dx),
+                GetSystemMetricsForDpi(SM_CYSMICON, dx),
+            );
+            let class = w!("ULIDE.Main");
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                style: CS_DBLCLKS,
+                lpfnWndProc: Some(wndproc),
+                hInstance: hinst.into(),
+                hIcon: h_icon,
+                hIconSm: h_icon_sm,
+                hCursor: LoadCursorW(None, IDC_ARROW).map_err(internal)?,
+                lpszClassName: class,
+                ..Default::default()
+            };
+            if RegisterClassExW(&wc) == 0 {
+                return Err(internal(windows_core::Error::from_win32()));
+            }
             let work = (
                 mi.rcWork.left,
                 mi.rcWork.top,

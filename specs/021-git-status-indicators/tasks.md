@@ -111,12 +111,12 @@
 
 **Purpose**: Release ビルドの実アプリを `SendInput`・実 Git リポジトリ・プローブ・プロセス計測で検証し、全受け入れシナリオと性能予算の達成を証明する（Playwright 不使用）
 
-- [ ] T025 [US1] `crates/perf/src/e2e_git.rs` に US1 の E2E 検証（E359 起動時未実行、E360 非 Git フォルダ、E361 通常リポジトリ、E368 Detached HEAD・Ahead/Behind、E371 初期コミット前、E372 設定無効化）を実装する
-- [ ] T026 [US2] `crates/perf/src/e2e_git.rs` に US2 の E2E 検証（E362 変更・追加・未追跡・無視・親フォルダ伝播、E369 マージ中と競合 `C`、E373 ワークスペース切替・テーマ切替・専用ウィンドウ非波及）を実装する
-- [ ] T027 [US3] `crates/perf/src/e2e_git.rs` に US3 の E2E 検証（E363 追加・変更・削除ガター差分とクリーン／未追跡除外、E364 `Alt+F5`/`Shift+Alt+F5` 移動・循環、E365 変更なし時の `I-402`）を実装する
-- [ ] T028 [US4] `crates/perf/src/e2e_git.rs` に US4 の E2E 検証（E366 未保存編集追従と保存時自動更新、E367 外部 `git` 操作自動追従、E370 サブフォルダワークスペース、E374 終了後残存プロセス 0）を実装し、`crates/perf/src/main.rs` に `--only git` を登録する
+- [X] T025 [US1] `crates/perf/src/e2e_git.rs` に US1 の E2E 検証（E359 起動時未実行、E360 非 Git フォルダ、E361 通常リポジトリ、E368 Detached HEAD・Ahead/Behind、E371 初期コミット前、E372 設定無効化）を実装する
+- [X] T026 [US2] `crates/perf/src/e2e_git.rs` に US2 の E2E 検証（E362 変更・追加・未追跡・無視・親フォルダ伝播、E369 マージ中と競合 `C`、E373 ワークスペース切替・テーマ切替・専用ウィンドウ非波及）を実装する
+- [X] T027 [US3] `crates/perf/src/e2e_git.rs` に US3 の E2E 検証（E363 追加・変更・削除ガター差分とクリーン／未追跡除外、E364 `Alt+F5`/`Shift+Alt+F5` 移動・循環、E365 変更なし時の `I-402`）を実装する
+- [X] T028 [US4] `crates/perf/src/e2e_git.rs` に US4 の E2E 検証（E366 未保存編集追従と保存時自動更新、E367 外部 `git` 操作自動追従、E370 サブフォルダワークスペース、E374 終了後残存プロセス 0）を実装し、`crates/perf/src/main.rs` に `--only git` を登録する
 - [X] T029 [P] `crates/perf/src/gitperf.rs`（GP1〜GP6：S2 相当 Git リポジトリのアイドル PWS 増・アイドル CPU・入力遅延 p95・更新遅延・exe サイズ増）を実装し、`crates/perf/src/main.rs` へ登録する
-- [ ] T030 Release ビルド（`cargo build --release -p ulide-app`）を作成し、`ulide-perf e2e --only git`、全群 `ulide-perf e2e`、`ulide-perf gitperf`、`ulide-perf run --kind auto --quick`、最終 `cargo xtask ci` を実行して全合格を確認し、結果を `specs/021-git-status-indicators/e2e-report.md` と `specs/backlog.md` に記録する
+- [X] T030 Release ビルド（`cargo build --release -p ulide-app`）を作成し、`ulide-perf e2e --only git`、全群 `ulide-perf e2e`、`ulide-perf gitperf`、`ulide-perf run --kind auto --quick`、最終 `cargo xtask ci` を実行して全合格を確認し、結果を `specs/021-git-status-indicators/e2e-report.md` と `specs/backlog.md` に記録する
 
 ---
 

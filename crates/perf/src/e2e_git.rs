@@ -281,10 +281,31 @@ fn quiet_git(ed: &Ed, what: &str, ms: u64, bad: impl Fn(&GitInfo) -> bool) -> Re
     }
 }
 
-/// Alt+G → `key`（メニュー［Git(G)］の項目）
+/// Alt+G を他のアプリがグローバルホットキーとして登録していないか（登録済みだと OS がキーを横取りして IDE に届かない）。
+/// 登録を試みて、すぐ解除する（`e2e_watch::alt_r_is_free` と同じ方式）
+fn alt_g_is_free() -> bool {
+    // SAFETY: ウィンドウなし（None）のホットキーを 1 つ登録して直ちに解除するだけ
+    unsafe {
+        let ok = RegisterHotKey(None, 0x2E2F, MOD_ALT | MOD_NOREPEAT, u32::from(VK_G.0)).is_ok();
+        if ok {
+            let _ = UnregisterHotKey(None, 0x2E2F);
+        }
+        ok
+    }
+}
+
+/// Alt+G（他アプリが横取りしている環境では Alt → G）→ `key`（メニュー［Git(G)］の項目）
 fn git_menu(ed: &Ed, key: VIRTUAL_KEY) -> Result<(), String> {
     ed.fg()?;
-    input::chord(Mods::ALT, VK_G);
+    let via = if alt_g_is_free() {
+        input::chord(Mods::ALT, VK_G);
+        "Alt+G"
+    } else {
+        input::tap(VK_MENU);
+        sleep(Duration::from_millis(80));
+        input::tap(VK_G);
+        "Alt, G (Alt+G is held by another app)"
+    };
     if !ed.wait_popup(true, 2000) {
         if let Ok((shot, _)) = ed.capture() {
             ed.save_shot("git-menu-fail", &shot);
@@ -295,7 +316,7 @@ fn git_menu(ed: &Ed, key: VIRTUAL_KEY) -> Result<(), String> {
             .iter()
             .map(|w| format!("{}:{}", w.class, w.visible))
             .collect();
-        return Err(format!("the Git menu did not open (Alt+G); windows {w:?}"));
+        return Err(format!("the Git menu did not open ({via}); windows {w:?}"));
     }
     input::tap(key);
     Ok(())

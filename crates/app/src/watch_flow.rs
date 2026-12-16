@@ -276,7 +276,7 @@ fn build_filter(
     match (root_filter, git_dir_id) {
         (Some((root_id, rules)), Some(git_id)) => Arc::new(move |id, rel| {
             if id == root_id {
-                !excluded(rel, &rules) || (git_active && is_dot_git_trigger(&rel.to_string_lossy()))
+                !excluded(rel, &rules)
             } else if id == git_id {
                 is_git_dir_trigger_path(&rel.to_string_lossy())
             } else {

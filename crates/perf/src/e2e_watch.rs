@@ -26,8 +26,8 @@ use crate::e2e::Step;
 use crate::e2e_ctx::{Ed, R, WAIT_MS};
 use crate::e2e_ops::{
     close_qo, collapse_row, create_item, disk_kids, expand_row, focus_editor, focus_tree,
-    kid_names, launch_ws, open_qo, recycle_item, rename_item, select_row, shoot, tab_px,
-    thread_counts, tree_order, wait_idle,
+    kid_names, open_qo, recycle_item, rename_item, select_row, shoot, tab_px, thread_counts,
+    tree_order, wait_idle,
 };
 use crate::e2e_ops::{diff_px, ink_px};
 use crate::e2e_tree::{THEME_ENV, WORKSPACE_ENV};
@@ -763,7 +763,7 @@ fn e189(ed: &Ed, cx: &mut Cx) -> R {
 
 fn group_b(exe: &Path, shots: Option<&Path>) -> Result<Vec<Step>, String> {
     let fx = WatchFixture::create()?;
-    let mut ed = launch_ws(exe, shots, &fx.workspace, None)?;
+    let mut ed = launch_ws_with(exe, shots, &fx.workspace, &[])?;
     let mut cx = Cx {
         ws: fx.workspace.clone(),
         outside: fx.outside.clone(),
@@ -1593,7 +1593,17 @@ fn launch_ws_with<'a>(
     extra: &[(&str, &str)],
 ) -> Result<Ed<'a>, String> {
     let ws_s = ws.to_string_lossy().into_owned();
-    let mut env: Vec<(&str, &str)> = vec![(THEME_ENV, "light"), (WORKSPACE_ENV, &ws_s)];
+    // 試験用ワークスペース（target\ulide-perf\data\watch-*）は本リポジトリ配下にあるため、
+    // 親リポジトリの .git を誤検出しないよう GIT_CEILING_DIRECTORIES で区切る（単位 #21 対応）
+    let ceiling = ws
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut env: Vec<(&str, &str)> = vec![
+        (THEME_ENV, "light"),
+        (WORKSPACE_ENV, &ws_s),
+        ("GIT_CEILING_DIRECTORIES", &ceiling),
+    ];
     env.extend_from_slice(extra);
     let mut ed = Ed::launch_bare(exe, shots, &env)?;
     ed.theme = &LIGHT;
@@ -1677,9 +1687,15 @@ fn e208_body(ed: &Ed, cx: &Cx, w201: &mut Edge) -> R {
 fn group_d(exe: &Path, shots: Option<&Path>) -> Result<Vec<Step>, String> {
     let fx = WatchFixture::create()?;
     let ws = fx.workspace.to_string_lossy().into_owned();
+    let ceiling = fx
+        .workspace
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let env = [
         (THEME_ENV, "light"),
         (WORKSPACE_ENV, ws.as_str()),
+        ("GIT_CEILING_DIRECTORIES", ceiling.as_str()),
         (WATCH_FAIL_ENV, "1"),
     ];
     let mut ed = Ed::launch_bare(exe, shots, &env)?;

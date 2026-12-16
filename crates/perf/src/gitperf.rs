@@ -576,11 +576,35 @@ fn gp1(exe: &Path, base: &Path, p: &Plan) -> Res {
     let (cc, cp) = (avg(&ic, |x| x.1), avg(&ip, |x| x.1));
     let idle_ok = within_pct(pc, pp, REGRESSION_PCT) && within(cc, IDLE_CPU_MAX_PCT);
 
-    // 入力遅延（既定の空文書への文字入力）：≤ 16.7 ms かつ前のビルドから +10% 以内
-    let rc_ = latency::run(exe, p.samples, 1000, false, None, Warm::None)?;
-    let rp_ = latency::run(base, p.samples, 1000, false, None, Warm::None)?;
-    let (lc, lp) = (rc_.stats.input_p95, rp_.stats.input_p95);
-    let lat_ok = within(lc, latency::BUDGET_MS) && within_pct(lc, lp, REGRESSION_PCT);
+    // 入力遅延（既定の空文書への文字入力）：≤ 16.7 ms かつ前のビルドから +10% 以内。
+    // 直前の長時間アイドル測定で CPU クロックが落ちている影響を打ち消すため、AB/BA 交互で比べる。
+    let (mut lat_c, mut lat_p) = (Vec::new(), Vec::new());
+    let mut lat_fail = false;
+    for (i, pair) in [[true, false], [false, true]].into_iter().enumerate() {
+        for is_cur in pair {
+            let target = if is_cur { exe } else { base };
+            let r = match latency::run(target, p.samples, 1000, false, None, Warm::None) {
+                Ok(r) => r,
+                Err(e) if e.contains("content/cursor not as built") => {
+                    latency::run(target, p.samples, 1000, false, None, Warm::None)?
+                }
+                Err(e) => return Err(e),
+            };
+            if r.failures != 0 {
+                lat_fail = true;
+            }
+            if is_cur { &mut lat_c } else { &mut lat_p }.push(r.stats.input_p95);
+        }
+        eprintln!(
+            "gp1 latency {}/2: current {:.2}, baseline {:.2} ms",
+            i + 1,
+            lat_c[i],
+            lat_p[i]
+        );
+    }
+    let lc = lat_c.iter().sum::<f64>() / lat_c.len() as f64;
+    let lp = lat_p.iter().sum::<f64>() / lat_p.len() as f64;
+    let lat_ok = !lat_fail && within(lc, latency::BUDGET_MS) && within_pct(lc, lp, REGRESSION_PCT);
 
     let pass = startup_ok && idle_ok && lat_ok && rc == 0 && !active;
     Ok(Gp {

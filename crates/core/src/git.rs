@@ -105,6 +105,74 @@ impl DirStatus {
     }
 }
 
+/// 仮想差分タブの比較種別（単位 #23）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DiffScope {
+    #[default]
+    Head,
+    Staged,
+    Unstaged,
+}
+
+impl DiffScope {
+    /// 仮想差分タブの表示名・ツールチップ末尾に付ける接尾辞。
+    pub fn tab_suffix(self) -> &'static str {
+        match self {
+            DiffScope::Head => "（差分）",
+            DiffScope::Staged => "（ステージ差分）",
+            DiffScope::Unstaged => "（作業差分）",
+        }
+    }
+}
+
+/// ソース管理パネルの変更一覧セクション（単位 #23）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ChangeSection {
+    Conflict,
+    Staged,
+    Unstaged,
+}
+
+/// ソース管理パネルの各変更項目の種別（単位 #23）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    Modified,
+    Added,
+    Deleted,
+    Renamed,
+    Untracked,
+    Conflict,
+}
+
+impl ChangeKind {
+    /// ソース管理パネル行の 1 文字バッジ。
+    pub fn badge(self) -> &'static str {
+        match self {
+            ChangeKind::Modified => "M",
+            ChangeKind::Added => "A",
+            ChangeKind::Deleted => "D",
+            ChangeKind::Renamed => "R",
+            ChangeKind::Untracked => "U",
+            ChangeKind::Conflict => "C",
+        }
+    }
+}
+
+/// ソース管理パネルに表示する 1 件の変更項目（単位 #23）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangeEntry {
+    pub section: ChangeSection,
+    pub kind: ChangeKind,
+    /// リポジトリルートからの相対パス（`/` 区切り、元の大文字小文字を保持、`GitOp` へ渡す値）。
+    pub repo_rel: String,
+    /// ワークスペースルートからの相対パス（`/` 区切り、元の大小文字を保持、表示用）。
+    pub ws_rel: String,
+    /// 未追跡ディレクトリ（`? dir/`）の場合 `true`。
+    pub is_dir: bool,
+    /// HEAD に存在する追跡済みファイルで変更破棄（`checkout HEAD --`）可能か。
+    pub tracked_in_head: bool,
+}
+
 /// ワークスペース基準に正規化されたリポジトリ状態のスナップショット。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RepoStatus {
@@ -122,6 +190,8 @@ pub struct RepoStatus {
     pub untracked_dirs: Vec<String>,
     /// 正規化済み無視ディレクトリ接頭辞（ルート全体なら `""`、それ以外は末尾 `/`）。
     pub ignored_dirs: Vec<String>,
+    /// ソース管理パネル用のワークスペース範囲内変更一覧（`section` 昇順 → `ws_rel` 畳み込み昇順）。
+    pub changes: Vec<ChangeEntry>,
     pub truncated: bool,
 }
 
@@ -225,6 +295,82 @@ impl RepoStatus {
         out.extend(rel.chars().map(slashed));
         out
     }
+
+    /// ステージ済み変更エントリ数。
+    pub fn staged_count(&self) -> usize {
+        self.changes
+            .iter()
+            .filter(|c| c.section == ChangeSection::Staged)
+            .count()
+    }
+
+    /// 未ステージ変更エントリ数。
+    pub fn unstaged_count(&self) -> usize {
+        self.changes
+            .iter()
+            .filter(|c| c.section == ChangeSection::Unstaged)
+            .count()
+    }
+
+    /// 競合エントリ数。
+    pub fn conflict_count(&self) -> usize {
+        self.changes
+            .iter()
+            .filter(|c| c.section == ChangeSection::Conflict)
+            .count()
+    }
+
+    /// ステージ済み変更が 1 件以上あるか。
+    pub fn has_staged(&self) -> bool {
+        self.changes
+            .iter()
+            .any(|c| c.section == ChangeSection::Staged)
+    }
+
+    /// 競合エントリが 1 件以上あるか。
+    pub fn has_conflicts_entries(&self) -> bool {
+        self.changes
+            .iter()
+            .any(|c| c.section == ChangeSection::Conflict)
+    }
+
+    /// 指定のワークスペース相対パスにステージ済み変更があるか。
+    pub fn is_staged_ws_rel(&self, ws_rel: &str) -> bool {
+        let norm = Self::normalize_rel(ws_rel);
+        !norm.is_empty()
+            && self.changes.iter().any(|c| {
+                c.section == ChangeSection::Staged && Self::normalize_rel(&c.ws_rel) == norm
+            })
+    }
+
+    /// 指定のワークスペース相対パスに未ステージ変更があるか。
+    pub fn is_unstaged_ws_rel(&self, ws_rel: &str) -> bool {
+        let norm = Self::normalize_rel(ws_rel);
+        !norm.is_empty()
+            && self.changes.iter().any(|c| {
+                c.section == ChangeSection::Unstaged && Self::normalize_rel(&c.ws_rel) == norm
+            })
+    }
+
+    /// 指定のワークスペース相対パスが `checkout HEAD --` で変更破棄可能か（競合なし・HEAD 追跡済み）。
+    pub fn can_discard_ws_rel(&self, ws_rel: &str) -> bool {
+        let norm = Self::normalize_rel(ws_rel);
+        if norm.is_empty() {
+            return false;
+        }
+        let mut tracked = false;
+        for c in &self.changes {
+            if Self::normalize_rel(&c.ws_rel) == norm {
+                if c.section == ChangeSection::Conflict {
+                    return false;
+                }
+                if c.tracked_in_head {
+                    tracked = true;
+                }
+            }
+        }
+        tracked
+    }
 }
 
 fn slashed(c: char) -> char {
@@ -310,6 +456,7 @@ pub fn parse_status(
     let mut dirs: HashMap<String, DirStatus> = HashMap::new();
     let mut untracked_dirs: Vec<String> = Vec::new();
     let mut ignored_dirs: Vec<String> = Vec::new();
+    let mut changes: Vec<ChangeEntry> = Vec::new();
 
     // 出力上限で途中切断された末尾の非 NUL 終端断片は不完全パスを防ぐため捨てる。
     let effective = if truncated && !bytes.ends_with(&[0]) {
@@ -391,6 +538,77 @@ pub fn parse_status(
                 merge_file(&mut files, &ws_key, status);
             }
             propagate_ancestors(&mut dirs, &ws_key, dir);
+            let repo_rel = clean_rel_keep_case(raw_path);
+            if let Some(ws_rel_str) = strip_ws_prefix_keep_case(&repo_rel, &ws_prefix_folded)
+                && !ws_rel_str.is_empty()
+            {
+                let ws_rel = ws_rel_str.to_string();
+                if tag == b'u' {
+                    changes.push(ChangeEntry {
+                        section: ChangeSection::Conflict,
+                        kind: ChangeKind::Conflict,
+                        repo_rel,
+                        ws_rel,
+                        is_dir: false,
+                        tracked_in_head: false,
+                    });
+                } else {
+                    let tracked = !branch.initial && tag == b'1' && x != Some(b'A');
+                    let staged_kind = match x {
+                        Some(b'.') | None => None,
+                        Some(b'A') => Some(ChangeKind::Added),
+                        Some(b'D') => Some(ChangeKind::Deleted),
+                        Some(b'R' | b'C') => Some(ChangeKind::Renamed),
+                        Some(_) => Some(ChangeKind::Modified),
+                    };
+                    let unstaged_kind = match y {
+                        Some(b'.') | None => None,
+                        Some(b'D') => Some(ChangeKind::Deleted),
+                        Some(_) => Some(ChangeKind::Modified),
+                    };
+                    match (staged_kind, unstaged_kind) {
+                        (Some(sk), Some(uk)) => {
+                            changes.push(ChangeEntry {
+                                section: ChangeSection::Staged,
+                                kind: sk,
+                                repo_rel: repo_rel.clone(),
+                                ws_rel: ws_rel.clone(),
+                                is_dir: false,
+                                tracked_in_head: tracked,
+                            });
+                            changes.push(ChangeEntry {
+                                section: ChangeSection::Unstaged,
+                                kind: uk,
+                                repo_rel,
+                                ws_rel,
+                                is_dir: false,
+                                tracked_in_head: tracked,
+                            });
+                        }
+                        (Some(sk), None) => {
+                            changes.push(ChangeEntry {
+                                section: ChangeSection::Staged,
+                                kind: sk,
+                                repo_rel,
+                                ws_rel,
+                                is_dir: false,
+                                tracked_in_head: tracked,
+                            });
+                        }
+                        (None, Some(uk)) => {
+                            changes.push(ChangeEntry {
+                                section: ChangeSection::Unstaged,
+                                kind: uk,
+                                repo_rel,
+                                ws_rel,
+                                is_dir: false,
+                                tracked_in_head: tracked,
+                            });
+                        }
+                        (None, None) => {}
+                    }
+                }
+            }
         } else if let Some((raw_path, untracked)) = line
             .strip_prefix("? ")
             .map(|r| (r, true))
@@ -436,7 +654,27 @@ pub fn parse_status(
             }
             if untracked {
                 propagate_ancestors(&mut dirs, key, DirStatus::Changed);
+                let repo_rel = clean_rel_keep_case(raw_path);
+                if let Some(ws_rel_str) = strip_ws_prefix_keep_case(&repo_rel, &ws_prefix_folded)
+                    && !ws_rel_str.is_empty()
+                {
+                    let ws_rel = ws_rel_str.to_string();
+                    changes.push(ChangeEntry {
+                        section: ChangeSection::Unstaged,
+                        kind: ChangeKind::Untracked,
+                        repo_rel,
+                        ws_rel,
+                        is_dir,
+                        tracked_in_head: false,
+                    });
+                }
             }
+        }
+    }
+
+    if branch.initial {
+        for c in &mut changes {
+            c.tracked_in_head = false;
         }
     }
 
@@ -450,6 +688,7 @@ pub fn parse_status(
 
     sort_dedup(&mut untracked_dirs);
     sort_dedup(&mut ignored_dirs);
+    sort_changes(&mut changes);
 
     RepoStatus {
         repo_root,
@@ -461,6 +700,7 @@ pub fn parse_status(
         dirs,
         untracked_dirs,
         ignored_dirs,
+        changes,
         truncated,
     }
 }
@@ -496,6 +736,54 @@ fn sort_dedup(v: &mut Vec<String>) {
         }
     }
     *v = out;
+}
+
+/// 変更一覧を `(section, normalize_rel(&ws_rel))` 昇順へ安定整列する（空ならアロケーション無し）。
+fn sort_changes(changes: &mut Vec<ChangeEntry>) {
+    if changes.len() <= 1 {
+        return;
+    }
+    let mut keys: Vec<(ChangeSection, String)> = Vec::with_capacity(changes.len());
+    let mut out: Vec<ChangeEntry> = Vec::with_capacity(changes.len());
+    for entry in changes.drain(..) {
+        let key = (entry.section, RepoStatus::normalize_rel(&entry.ws_rel));
+        let idx = keys.partition_point(|k| k <= &key);
+        keys.insert(idx, key);
+        out.insert(idx, entry);
+    }
+    *changes = out;
+}
+
+/// `\` を `/` に正規化し先頭・末尾の `/` を除いた元の大小文字のパスを返す。
+fn clean_rel_keep_case(raw: &str) -> String {
+    let trimmed = raw.trim_matches(['/', '\\']);
+    let mut out = String::with_capacity(trimmed.len());
+    for c in trimmed.chars() {
+        out.push(slashed(c));
+    }
+    out
+}
+
+/// 元の大小文字を保った `repo_rel` から `ws_prefix_folded`（空または末尾 `/`・畳み込み済み）を
+/// 文字単位で大文字小文字非区別に除去し、ワークスペース相対パスを返す。
+fn strip_ws_prefix_keep_case<'a>(repo_rel: &'a str, ws_prefix_folded: &str) -> Option<&'a str> {
+    if ws_prefix_folded.is_empty() {
+        return Some(repo_rel);
+    }
+    let mut ri = repo_rel.char_indices();
+    for pc in ws_prefix_folded.chars() {
+        let (_, rc) = ri.next()?;
+        if fold(rc) != pc {
+            return None;
+        }
+    }
+    let rest_start = ri.next().map_or(repo_rel.len(), |(idx, _)| idx);
+    Some(&repo_rel[rest_start..])
+}
+
+/// 文字列全体を `search::fold` で大文字小文字畳み込みした文字列を返す。
+fn fold_str(s: &str) -> String {
+    s.chars().map(fold).collect()
 }
 
 /// 現在行（0 始まり）から次または前の変更ハンクの移動先行（0 始まり）を返す（末尾・先頭で循環）。
@@ -1344,6 +1632,105 @@ fn classify_buffer_line(buffer: &Buffer, line: usize) -> Option<ConflictMarker> 
             _ => None,
         },
     }
+}
+
+// ---- ブランチ一覧解析・検証・絞り込み・コミット検証（単位 #23）--------------
+
+/// ローカルブランチ 1 件の情報（`git for-each-ref` 由来）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchItem {
+    pub name: String,
+    pub current: bool,
+}
+
+/// `git for-each-ref --format=%(HEAD)%09%(refname:short) refs/heads` の標準出力を解析する。
+///
+/// `current == true` を先頭に、残りを大文字小文字非区別（`search::fold`）昇順・同順は元の名前辞書順で整列する。
+pub fn parse_branches(bytes: &[u8]) -> Vec<BranchItem> {
+    let mut out: Vec<BranchItem> = Vec::new();
+    let mut keys: Vec<(bool, String)> = Vec::new();
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        let line_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line_bytes.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(line_bytes);
+        let Some((head_mark, name)) = line.split_once('\t') else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let item = BranchItem {
+            name: name.to_string(),
+            current: head_mark == "*",
+        };
+        let key = (!item.current, fold_str(&item.name));
+        let mut pos =
+            keys.partition_point(|(not_cur, f)| (*not_cur, f.as_str()) < (key.0, key.1.as_str()));
+        while pos < keys.len() && keys[pos] == key && out[pos].name <= item.name {
+            pos += 1;
+        }
+        keys.insert(pos, key);
+        out.insert(pos, item);
+    }
+    out
+}
+
+/// ローカルブランチ名として妥当か検証する（`git check-ref-format --branch` 準拠＋オプションインジェクション防止）。
+pub fn validate_branch_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > 255
+        || name == "@"
+        || name.starts_with('-')
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || name.contains("..")
+        || name.contains("@{")
+        || name.contains("//")
+    {
+        return false;
+    }
+    if name.chars().any(|c| {
+        c < '\x20'
+            || c == '\x7f'
+            || c.is_whitespace()
+            || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+    }) {
+        return false;
+    }
+    name.split('/')
+        .all(|comp| !comp.is_empty() && !comp.starts_with('.') && !comp.ends_with(".lock"))
+}
+
+/// `branches` を大文字小文字非区別（`search::fold`）部分一致で絞り込み、該当添字列を返す。
+pub fn filter_branches(branches: &[BranchItem], query: &str) -> Vec<usize> {
+    if query.is_empty() {
+        return (0..branches.len()).collect();
+    }
+    let needle = fold_str(query);
+    branches
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| fold_str(&b.name).contains(&needle))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// コミットメッセージ（1 行、最大 500 文字）を検証・正規化する。
+///
+/// `\0` / `\r` / `\n` を含む・前後空白除去後に空・500 文字超の場合は `None` を返す。
+pub fn validate_commit_message(raw: &str) -> Option<String> {
+    if raw.contains(['\0', '\r', '\n']) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 500 {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 #[cfg(test)]
@@ -2926,5 +3313,436 @@ mod tests {
         for &(line, want) in cases {
             assert_eq!(line_might_be_conflict_marker(line), want, "line={line:?}");
         }
+    }
+
+    // ---- ソース管理パネル・ブランチ操作（単位 #23：SC01〜SC10 / BR01〜BR10）----
+
+    #[test]
+    fn sc01_clean_repo_has_zero_capacity_changes() {
+        let st = status_of(
+            b"# branch.oid 1111111111111111111111111111111111111111\0# branch.head main\0",
+        );
+        assert!(st.changes.is_empty());
+        assert_eq!(st.changes.capacity(), 0);
+        assert_eq!(st.staged_count(), 0);
+        assert_eq!(st.unstaged_count(), 0);
+        assert_eq!(st.conflict_count(), 0);
+        assert!(!st.has_staged());
+        assert!(!st.has_conflicts_entries());
+        assert!(!st.is_staged_ws_rel("a.rs"));
+        assert!(!st.is_unstaged_ws_rel("a.rs"));
+        assert!(!st.can_discard_ws_rel("a.rs"));
+    }
+
+    #[test]
+    fn sc02_to_sc08_porcelain_change_entries_and_helpers() {
+        // SC02: 1 M.
+        let st = status_of(
+            concat!(
+                "# branch.oid 1111\0# branch.head main\0",
+                "1 M. N... 100644 100644 100644 aaa bbb src/Staged.rs\0",
+            )
+            .as_bytes(),
+        );
+        assert_eq!(st.staged_count(), 1);
+        assert_eq!(st.unstaged_count(), 0);
+        assert!(st.has_staged());
+        assert!(st.is_staged_ws_rel("SRC\\staged.rs"));
+        assert!(!st.is_unstaged_ws_rel("src/Staged.rs"));
+        assert!(st.can_discard_ws_rel("src/Staged.rs"));
+        assert_eq!(
+            st.changes,
+            vec![ChangeEntry {
+                section: ChangeSection::Staged,
+                kind: ChangeKind::Modified,
+                repo_rel: "src/Staged.rs".into(),
+                ws_rel: "src/Staged.rs".into(),
+                is_dir: false,
+                tracked_in_head: true,
+            }]
+        );
+
+        // SC03: 1 .M
+        let st = status_of(
+            concat!(
+                "# branch.oid 1111\0# branch.head main\0",
+                "1 .M N... 100644 100644 100644 aaa bbb src/Work.rs\0",
+            )
+            .as_bytes(),
+        );
+        assert_eq!(st.staged_count(), 0);
+        assert_eq!(st.unstaged_count(), 1);
+        assert!(!st.has_staged());
+        assert!(!st.is_staged_ws_rel("src/Work.rs"));
+        assert!(st.is_unstaged_ws_rel("src/work.rs"));
+        assert!(st.can_discard_ws_rel("src/Work.rs"));
+        assert_eq!(st.changes[0].section, ChangeSection::Unstaged);
+        assert_eq!(st.changes[0].kind, ChangeKind::Modified);
+        assert!(st.changes[0].tracked_in_head);
+
+        // SC04: 1 MM
+        let st = status_of(
+            concat!(
+                "# branch.oid 1111\0# branch.head main\0",
+                "1 MM N... 100644 100644 100644 aaa bbb both.rs\0",
+            )
+            .as_bytes(),
+        );
+        assert_eq!(st.staged_count(), 1);
+        assert_eq!(st.unstaged_count(), 1);
+        assert!(st.is_staged_ws_rel("both.rs"));
+        assert!(st.is_unstaged_ws_rel("both.rs"));
+        assert!(st.can_discard_ws_rel("both.rs"));
+        assert_eq!(st.changes.len(), 2);
+        assert_eq!(st.changes[0].section, ChangeSection::Staged);
+        assert_eq!(st.changes[1].section, ChangeSection::Unstaged);
+        assert!(st.changes[0].tracked_in_head && st.changes[1].tracked_in_head);
+
+        // SC05: 1 A. / 1 AM
+        let st = status_of(
+            concat!(
+                "# branch.oid 1111\0# branch.head main\0",
+                "1 A. N... 000000 100644 100644 000 bbb added.rs\0",
+                "1 AM N... 000000 100644 100644 000 bbb added_mod.rs\0",
+            )
+            .as_bytes(),
+        );
+        assert_eq!(st.staged_count(), 2);
+        assert_eq!(st.unstaged_count(), 1);
+        assert!(!st.can_discard_ws_rel("added.rs"));
+        assert!(!st.can_discard_ws_rel("added_mod.rs"));
+        assert_eq!(
+            st.changes,
+            vec![
+                ChangeEntry {
+                    section: ChangeSection::Staged,
+                    kind: ChangeKind::Added,
+                    repo_rel: "added.rs".into(),
+                    ws_rel: "added.rs".into(),
+                    is_dir: false,
+                    tracked_in_head: false,
+                },
+                ChangeEntry {
+                    section: ChangeSection::Staged,
+                    kind: ChangeKind::Added,
+                    repo_rel: "added_mod.rs".into(),
+                    ws_rel: "added_mod.rs".into(),
+                    is_dir: false,
+                    tracked_in_head: false,
+                },
+                ChangeEntry {
+                    section: ChangeSection::Unstaged,
+                    kind: ChangeKind::Modified,
+                    repo_rel: "added_mod.rs".into(),
+                    ws_rel: "added_mod.rs".into(),
+                    is_dir: false,
+                    tracked_in_head: false,
+                },
+            ]
+        );
+
+        // SC06: 1 D. / 1 .D
+        let st = status_of(
+            concat!(
+                "# branch.oid 1111\0# branch.head main\0",
+                "1 D. N... 100644 000000 000000 aaa 000 del_staged.rs\0",
+                "1 .D N... 100644 100644 000000 aaa aaa del_work.rs\0",
+            )
+            .as_bytes(),
+        );
+        assert_eq!(st.staged_count(), 1);
+        assert_eq!(st.unstaged_count(), 1);
+        assert!(st.can_discard_ws_rel("del_staged.rs"));
+        assert!(st.can_discard_ws_rel("del_work.rs"));
+        assert_eq!(st.changes[0].kind, ChangeKind::Deleted);
+        assert_eq!(st.changes[0].section, ChangeSection::Staged);
+        assert_eq!(st.changes[1].kind, ChangeKind::Deleted);
+        assert_eq!(st.changes[1].section, ChangeSection::Unstaged);
+
+        // SC07: 2 R. / 2 RM
+        let st = status_of(
+            concat!(
+                "# branch.oid 1111\0# branch.head main\0",
+                "2 R. N... 100644 100644 100644 aaa bbb R100 ren.rs\0old1.rs\0",
+                "2 RM N... 100644 100644 100644 aaa bbb R90 ren_mod.rs\0old2.rs\0",
+            )
+            .as_bytes(),
+        );
+        assert_eq!(st.staged_count(), 2);
+        assert_eq!(st.unstaged_count(), 1);
+        assert!(!st.can_discard_ws_rel("ren.rs"));
+        assert!(!st.can_discard_ws_rel("ren_mod.rs"));
+        assert_eq!(st.changes[0].kind, ChangeKind::Renamed);
+        assert_eq!(st.changes[0].ws_rel, "ren.rs");
+        assert_eq!(st.changes[1].kind, ChangeKind::Renamed);
+        assert_eq!(st.changes[1].ws_rel, "ren_mod.rs");
+        assert_eq!(st.changes[2].kind, ChangeKind::Modified);
+        assert_eq!(st.changes[2].section, ChangeSection::Unstaged);
+
+        // SC08: u UU（Conflict セクションが Staged / Unstaged より先頭に整列される）
+        let st = status_of(
+            concat!(
+                "# branch.oid 1111\0# branch.head main\0",
+                "1 .M N... 100644 100644 100644 aaa bbb z_work.rs\0",
+                "1 M. N... 100644 100644 100644 aaa bbb m_staged.rs\0",
+                "u UU N... 100644 100644 100644 100644 aaa bbb ccc c_conflict.rs\0",
+            )
+            .as_bytes(),
+        );
+        assert_eq!(st.conflict_count(), 1);
+        assert!(st.has_conflicts_entries());
+        assert!(!st.can_discard_ws_rel("c_conflict.rs"));
+        assert_eq!(st.changes[0].section, ChangeSection::Conflict);
+        assert_eq!(st.changes[0].kind, ChangeKind::Conflict);
+        assert!(!st.changes[0].tracked_in_head);
+        assert_eq!(st.changes[1].section, ChangeSection::Staged);
+        assert_eq!(st.changes[2].section, ChangeSection::Unstaged);
+
+        // ChangeKind::badge
+        assert_eq!(ChangeKind::Modified.badge(), "M");
+        assert_eq!(ChangeKind::Added.badge(), "A");
+        assert_eq!(ChangeKind::Deleted.badge(), "D");
+        assert_eq!(ChangeKind::Renamed.badge(), "R");
+        assert_eq!(ChangeKind::Untracked.badge(), "U");
+        assert_eq!(ChangeKind::Conflict.badge(), "C");
+    }
+
+    #[test]
+    fn sc09_untracked_file_dir_and_ignored_excluded() {
+        let raw = concat!(
+            "# branch.oid 1111\0# branch.head main\0",
+            "? New.rs\0",
+            "? Dir/\0",
+            "! ignored.log\0",
+            "! target/\0",
+        );
+        let st = status_of(raw.as_bytes());
+        assert_eq!(st.unstaged_count(), 2);
+        assert_eq!(st.staged_count(), 0);
+        assert_eq!(
+            st.changes,
+            vec![
+                ChangeEntry {
+                    section: ChangeSection::Unstaged,
+                    kind: ChangeKind::Untracked,
+                    repo_rel: "Dir".into(),
+                    ws_rel: "Dir".into(),
+                    is_dir: true,
+                    tracked_in_head: false,
+                },
+                ChangeEntry {
+                    section: ChangeSection::Unstaged,
+                    kind: ChangeKind::Untracked,
+                    repo_rel: "New.rs".into(),
+                    ws_rel: "New.rs".into(),
+                    is_dir: false,
+                    tracked_in_head: false,
+                },
+            ]
+        );
+        assert!(!st.can_discard_ws_rel("New.rs"));
+        assert!(!st.can_discard_ws_rel("Dir"));
+    }
+
+    #[test]
+    fn sc10_subfolder_workspace_and_initial_commit() {
+        let raw = concat!(
+            "# branch.oid 1111\0# branch.head main\0",
+            "1 .M N... 100644 100644 100644 aaa bbb other/outside.rs\0",
+            "1 .M N... 100644 100644 100644 aaa bbb Sub/Src/App.rs\0",
+            "? Sub/NewDir/\0",
+            "? other/untracked.txt\0",
+        );
+        let st = status_sub(raw.as_bytes(), "sub/");
+        assert_eq!(st.changes.len(), 2);
+        assert_eq!(
+            st.changes,
+            vec![
+                ChangeEntry {
+                    section: ChangeSection::Unstaged,
+                    kind: ChangeKind::Untracked,
+                    repo_rel: "Sub/NewDir".into(),
+                    ws_rel: "NewDir".into(),
+                    is_dir: true,
+                    tracked_in_head: false,
+                },
+                ChangeEntry {
+                    section: ChangeSection::Unstaged,
+                    kind: ChangeKind::Modified,
+                    repo_rel: "Sub/Src/App.rs".into(),
+                    ws_rel: "Src/App.rs".into(),
+                    is_dir: false,
+                    tracked_in_head: true,
+                },
+            ]
+        );
+
+        // 初期コミット前（branch.initial == true）は全項目 tracked_in_head = false
+        let raw_init = concat!(
+            "# branch.oid (initial)\0# branch.head main\0",
+            "1 A. N... 000000 100644 100644 000 bbb sub/a.rs\0",
+            "1 .M N... 100644 100644 100644 aaa bbb sub/b.rs\0",
+        );
+        let st_init = status_sub(raw_init.as_bytes(), "sub/");
+        assert!(st_init.branch.initial);
+        assert_eq!(st_init.changes.len(), 2);
+        assert!(st_init.changes.iter().all(|c| !c.tracked_in_head));
+        assert!(!st_init.can_discard_ws_rel("a.rs"));
+        assert!(!st_init.can_discard_ws_rel("b.rs"));
+    }
+
+    #[test]
+    fn br01_to_br03_parse_branches() {
+        // BR01: current 先頭、残りは大文字小文字非区別昇順（同順は辞書順）
+        let list = parse_branches(b" \tfeat/a\n*\tmain\n \tAlpha\n \talpha\n");
+        assert_eq!(
+            list,
+            vec![
+                BranchItem {
+                    name: "main".into(),
+                    current: true,
+                },
+                BranchItem {
+                    name: "Alpha".into(),
+                    current: false,
+                },
+                BranchItem {
+                    name: "alpha".into(),
+                    current: false,
+                },
+                BranchItem {
+                    name: "feat/a".into(),
+                    current: false,
+                },
+            ]
+        );
+
+        // BR02: 空出力および Detached HEAD（* なし）
+        let empty = parse_branches(b"");
+        assert!(empty.is_empty());
+        assert_eq!(empty.capacity(), 0);
+
+        let detached = parse_branches(b" \tzebra\n \tAlpha\n \tbeta\n");
+        assert_eq!(
+            detached,
+            vec![
+                BranchItem {
+                    name: "Alpha".into(),
+                    current: false,
+                },
+                BranchItem {
+                    name: "beta".into(),
+                    current: false,
+                },
+                BranchItem {
+                    name: "zebra".into(),
+                    current: false,
+                },
+            ]
+        );
+
+        // BR03: CRLF・タブ欠損行・空行・空ブランチ名を安全に無視
+        let messy = b"\r\nmalformed_line\r\n \t\r\n*\tmain\r\n \tdev\r\n\n";
+        assert_eq!(
+            parse_branches(messy),
+            vec![
+                BranchItem {
+                    name: "main".into(),
+                    current: true,
+                },
+                BranchItem {
+                    name: "dev".into(),
+                    current: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn br04_to_br07_validate_branch_name() {
+        // BR04: 正常系
+        for ok in [
+            "main",
+            "feature/login",
+            "fix-123",
+            "v0.1.0",
+            "日本語ブランチ",
+            "a/b.lock2",
+        ] {
+            assert!(validate_branch_name(ok), "expected valid: {ok:?}");
+        }
+        assert!(validate_branch_name(&"a".repeat(255)));
+
+        // BR05: 先頭 -・単独 @・空・256 B 超
+        for ng in ["-b", "--force", "@", ""] {
+            assert!(!validate_branch_name(ng), "expected invalid: {ng:?}");
+        }
+        assert!(!validate_branch_name(&"a".repeat(256)));
+
+        // BR06: 禁止記号・制御文字・空白
+        for ng in [
+            "a b", "a\0b", "a\nb", "a\tb", "a\x1fb", "a\x7fb", "a~1", "a^1", "a:b", "a?b", "a*b",
+            "a[b", "a\\b", "a@{0}", "a..b", "a//b",
+        ] {
+            assert!(!validate_branch_name(ng), "expected invalid: {ng:?}");
+        }
+
+        // BR07: / と . と .lock 境界
+        for ng in [
+            "/a", "a/", ".a", "a.", "a/.b", "a.lock", "a/b.lock", "a.lock/b",
+        ] {
+            assert!(!validate_branch_name(ng), "expected invalid: {ng:?}");
+        }
+    }
+
+    #[test]
+    fn br08_filter_branches() {
+        let branches = vec![
+            BranchItem {
+                name: "main".into(),
+                current: true,
+            },
+            BranchItem {
+                name: "feature/login".into(),
+                current: false,
+            },
+            BranchItem {
+                name: "hotfix/FEAT-2".into(),
+                current: false,
+            },
+        ];
+        assert_eq!(filter_branches(&branches, ""), vec![0, 1, 2]);
+        assert_eq!(filter_branches(&branches, "FEAT"), vec![1, 2]);
+        assert_eq!(
+            filter_branches(&branches, "nonexistent"),
+            Vec::<usize>::new()
+        );
+    }
+
+    #[test]
+    fn br09_validate_commit_message() {
+        assert_eq!(
+            validate_commit_message("  fix bug  "),
+            Some("fix bug".to_string())
+        );
+        assert_eq!(validate_commit_message("   "), None);
+        assert_eq!(validate_commit_message(""), None);
+        assert_eq!(validate_commit_message("a\nb"), None);
+        assert_eq!(validate_commit_message("a\r\nb"), None);
+        assert_eq!(validate_commit_message("a\0b"), None);
+        assert_eq!(validate_commit_message("\nfix"), None);
+
+        let exact_500 = "あ".repeat(500);
+        assert_eq!(validate_commit_message(&exact_500), Some(exact_500));
+        let over_500 = "あ".repeat(501);
+        assert_eq!(validate_commit_message(&over_500), None);
+    }
+
+    #[test]
+    fn br10_diff_scope_tab_suffix() {
+        assert_eq!(DiffScope::default(), DiffScope::Head);
+        assert_eq!(DiffScope::Head.tab_suffix(), "（差分）");
+        assert_eq!(DiffScope::Staged.tab_suffix(), "（ステージ差分）");
+        assert_eq!(DiffScope::Unstaged.tab_suffix(), "（作業差分）");
     }
 }

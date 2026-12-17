@@ -1090,6 +1090,123 @@ pub fn i411(name: &str) -> String {
     format!("「{}」の変更を破棄しました。", escape_display(name))
 }
 
+// ---------------------------------------------------------------------------
+// 単位 #23：Git ソース管理パネル・基本操作（contracts/ui-app.md §4〜§5、E-404〜E-406・I-414〜I-422）。
+// どの関数もファイルの内容を受け取らない（原則 V）。表示名は `escape_display` で無害化する。
+
+/// コミット・ブランチ・ステージ失敗ダイアログの tag（既存の tag と重ならない値：023）。
+pub const GIT_COMMIT_ERROR_TAG: u32 = 24;
+pub const GIT_BRANCH_ERROR_TAG: u32 = 25;
+pub const GIT_STAGE_ERROR_TAG: u32 = 26;
+
+/// E-404（コミット作成の失敗：SCR-018、エラーアイコン、［OK］のみ）。
+pub fn e404_task(cause: &str) -> TaskSpec {
+    ok_error_task(
+        "コミットを作成できませんでした。".to_string(),
+        cause.to_string(),
+        Some("コード: E-404".to_string()),
+    )
+}
+
+/// E-405（ブランチ切替／作成の失敗：SCR-018、エラーアイコン、［OK］のみ）。
+pub fn e405_task(cause: &str) -> TaskSpec {
+    ok_error_task(
+        "ブランチを切り替え／作成できませんでした。".to_string(),
+        cause.to_string(),
+        Some("コード: E-405".to_string()),
+    )
+}
+
+/// E-406（ステージ／アンステージの失敗：SCR-018、エラーアイコン、［OK］のみ）。
+pub fn e406_task(cause: &str) -> TaskSpec {
+    ok_error_task(
+        "変更のステージ／アンステージに失敗しました。".to_string(),
+        cause.to_string(),
+        Some("コード: E-406".to_string()),
+    )
+}
+
+/// Git 書き込み操作の失敗原因文（`GitOpErrorKind` に対応）。
+pub const GIT_ERR_IDENTITY: &str =
+    "Git のユーザー名・メールアドレス（user.name / user.email）が設定されていません。";
+pub const GIT_ERR_CHECKOUT_CONFLICT: &str =
+    "未コミットの変更が切替先と競合しているため切り替えられませんでした。";
+pub const GIT_ERR_BRANCH_EXISTS: &str = "同名のブランチが既に存在します。";
+pub const GIT_ERR_INDEX_LOCKED: &str =
+    "別の Git 操作がリポジトリをロックしています。しばらく待ってから再実行してください。";
+pub const GIT_ERR_TIMEOUT: &str = "Git コマンドの実行がタイムアウトしました。";
+pub const GIT_ERR_GENERIC: &str =
+    "Git コマンドの実行に失敗しました。リポジトリの状態を確認してください。";
+
+/// 通知の ID：I-414〜I-422（probe の `notice`）。
+pub const NOTICE_I414: &str = "I-414";
+pub const I414_TEXT: &str = "コミットメッセージを入力してください。";
+pub const NOTICE_I415: &str = "I-415";
+pub const I415_TEXT: &str = "ステージ済みの変更がありません。先に変更をステージしてください。";
+pub const NOTICE_I416: &str = "I-416";
+pub const I416_TEXT: &str = "未解決のコンフリクトがあるためコミットできません。";
+pub const NOTICE_I417: &str = "I-417";
+pub const I417_TEXT: &str = "コミットを作成しました。";
+pub const NOTICE_I418: &str = "I-418";
+pub const NOTICE_I419: &str = "I-419";
+pub const NOTICE_I420: &str = "I-420";
+pub const I420_TEXT: &str = "このファイルはステージ／アンステージの対象外です。";
+pub const NOTICE_I421: &str = "I-421";
+pub const I421_TEXT: &str = "現在別の Git 操作を実行中です。完了までお待ちください。";
+pub const NOTICE_I422: &str = "I-422";
+pub const I422_TEXT: &str = "対象の変更はありません。";
+
+/// I-418：「ブランチ「{name}」へ切り替えました。」
+pub fn i418(name: &str) -> String {
+    format!("ブランチ「{}」へ切り替えました。", escape_display(name))
+}
+
+/// I-419：「新しいブランチ「{name}」を作成して切り替えました。」
+pub fn i419(name: &str) -> String {
+    format!(
+        "新しいブランチ「{}」を作成して切り替えました。",
+        escape_display(name)
+    )
+}
+
+/// ソース管理パネルの UI 文言。
+pub const SC_HEADING: &str = "ソース管理";
+pub const SC_COMMIT_PLACEHOLDER: &str = "コミットメッセージ (Ctrl+Enter)";
+pub const SC_COMMIT_BTN: &str = "コミット";
+pub fn sc_commit_btn_count(n: usize) -> String {
+    format!("コミット ({n})")
+}
+pub const SC_SEC_CONFLICTS: &str = "マージの変更";
+pub const SC_SEC_STAGED: &str = "ステージ済みの変更";
+pub const SC_SEC_CHANGES: &str = "変更";
+pub const SC_EMPTY_NO_WS: &str = "フォルダが開かれていません";
+pub const SC_EMPTY_NOT_REPO: &str = "Git リポジトリではありません";
+pub const SC_EMPTY_NOT_INSTALLED: &str = "Git が見つかりません";
+pub const SC_EMPTY_DISABLED: &str = "設定で Git 連携が無効です";
+pub const SC_EMPTY_CLEAN: &str = "変更はありません";
+
+/// ソース管理パネルの右クリックメニュー：(ID, ラベル, アクセスキー)。ID は 1 始まり。
+pub const SC_MENU_DIFF: (u32, &str, char) = (1, "差分を表示(D)", 'D');
+pub const SC_MENU_OPEN: (u32, &str, char) = (2, "ファイルを開く(O)", 'O');
+pub const SC_MENU_STAGE: (u32, &str, char) = (3, "ステージ(S)", 'S');
+pub const SC_MENU_UNSTAGE: (u32, &str, char) = (4, "アンステージ(U)", 'U');
+pub const SC_MENU_DISCARD: (u32, &str, char) = (5, "変更を破棄(X)...", 'X');
+
+/// ブランチ切替／作成オーバーレイの UI 文言。
+pub const BP_PLACEHOLDER: &str = "ブランチ名で絞り込み、または新規作成…";
+pub const BP_LOADING: &str = "ブランチ一覧を読み込み中…";
+pub const BP_EMPTY: &str = "ローカルブランチがありません。名前を入力して作成できます";
+pub const BP_NO_MATCH: &str = "一致するブランチはありません";
+pub const BP_INVALID_NAME: &str = "無効なブランチ名です（空白・先頭 -・..・.lock 等は使えません）";
+
+/// ブランチ新規作成行のラベル：「＋ 新しいブランチ「{name}」を作成して切替」。
+pub fn bp_create_label(name: &str) -> String {
+    format!(
+        "＋ 新しいブランチ「{}」を作成して切替",
+        escape_display(name)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2161,5 +2278,162 @@ mod tests {
             I413_TEXT,
             "このファイルは差分表示の対象外です（Git 管理下の追跡済みファイルを開いてください）。"
         );
+    }
+
+    #[test]
+    fn e404_e405_e406_error_tasks_and_tags_match_design() {
+        assert_eq!(
+            (
+                GIT_COMMIT_ERROR_TAG,
+                GIT_BRANCH_ERROR_TAG,
+                GIT_STAGE_ERROR_TAG
+            ),
+            (24, 25, 26)
+        );
+        let existing_tags = [
+            TERM_CLOSE_TAG,
+            TERM_ERROR_TAG,
+            SETTINGS_TAG,
+            EXIT_UNSAVED_TAG,
+            EXIT_RUNNING_TAG,
+            LAUNCH_ERROR_TAG,
+            GIT_DISCARD_CONFIRM_TAG,
+            GIT_DISCARD_ERROR_TAG,
+        ];
+        for tag in [
+            GIT_COMMIT_ERROR_TAG,
+            GIT_BRANCH_ERROR_TAG,
+            GIT_STAGE_ERROR_TAG,
+        ] {
+            assert!(!existing_tags.contains(&tag), "tag {tag} collided");
+        }
+
+        let cases = [
+            (
+                e404_task(GIT_ERR_IDENTITY),
+                "コミットを作成できませんでした。",
+                GIT_ERR_IDENTITY,
+                "コード: E-404",
+            ),
+            (
+                e405_task(GIT_ERR_CHECKOUT_CONFLICT),
+                "ブランチを切り替え／作成できませんでした。",
+                GIT_ERR_CHECKOUT_CONFLICT,
+                "コード: E-405",
+            ),
+            (
+                e406_task(GIT_ERR_INDEX_LOCKED),
+                "変更のステージ／アンステージに失敗しました。",
+                GIT_ERR_INDEX_LOCKED,
+                "コード: E-406",
+            ),
+        ];
+        for (t, main, content, code) in cases {
+            assert_eq!(t.icon, TaskIcon::Error);
+            assert_eq!(t.title, PRODUCT_NAME);
+            assert_eq!(t.main, main);
+            assert_eq!(t.content, content);
+            assert_eq!(t.expanded.as_deref(), Some(code));
+            assert_eq!(t.buttons, vec![(BTN_OK, "OK".to_string())]);
+            assert_eq!((t.default, t.on_cancel), (BTN_OK, Some(BTN_OK)));
+        }
+        assert_eq!(GIT_ERR_BRANCH_EXISTS, "同名のブランチが既に存在します。");
+        assert_eq!(
+            GIT_ERR_TIMEOUT,
+            "Git コマンドの実行がタイムアウトしました。"
+        );
+        assert_eq!(
+            GIT_ERR_GENERIC,
+            "Git コマンドの実行に失敗しました。リポジトリの状態を確認してください。"
+        );
+    }
+
+    #[test]
+    fn git_unit23_notices_labels_and_sanitization_match_design() {
+        assert_eq!(NOTICE_I414, "I-414");
+        assert_eq!(I414_TEXT, "コミットメッセージを入力してください。");
+        assert_eq!(NOTICE_I415, "I-415");
+        assert_eq!(
+            I415_TEXT,
+            "ステージ済みの変更がありません。先に変更をステージしてください。"
+        );
+        assert_eq!(NOTICE_I416, "I-416");
+        assert_eq!(
+            I416_TEXT,
+            "未解決のコンフリクトがあるためコミットできません。"
+        );
+        assert_eq!(NOTICE_I417, "I-417");
+        assert_eq!(I417_TEXT, "コミットを作成しました。");
+        assert_eq!(NOTICE_I418, "I-418");
+        assert_eq!(i418("main"), "ブランチ「main」へ切り替えました。");
+        assert_eq!(NOTICE_I419, "I-419");
+        assert_eq!(
+            i419("feat/sc"),
+            "新しいブランチ「feat/sc」を作成して切り替えました。"
+        );
+        assert_eq!(NOTICE_I420, "I-420");
+        assert_eq!(
+            I420_TEXT,
+            "このファイルはステージ／アンステージの対象外です。"
+        );
+        assert_eq!(NOTICE_I421, "I-421");
+        assert_eq!(
+            I421_TEXT,
+            "現在別の Git 操作を実行中です。完了までお待ちください。"
+        );
+        assert_eq!(NOTICE_I422, "I-422");
+        assert_eq!(I422_TEXT, "対象の変更はありません。");
+
+        // 制御文字・BiDi の無害化（原則 V）
+        let evil = "feat/\u{202E}bad\nname";
+        for s in [i418(evil), i419(evil), bp_create_label(evil)] {
+            assert!(!s.contains('\u{202E}'), "{s}");
+            assert!(!s.contains('\n'), "{s}");
+            assert!(s.contains(r"\u{202E}"), "{s}");
+        }
+
+        assert_eq!(SC_HEADING, "ソース管理");
+        assert_eq!(SC_COMMIT_PLACEHOLDER, "コミットメッセージ (Ctrl+Enter)");
+        assert_eq!(SC_COMMIT_BTN, "コミット");
+        assert_eq!(sc_commit_btn_count(3), "コミット (3)");
+        assert_eq!(SC_SEC_CONFLICTS, "マージの変更");
+        assert_eq!(SC_SEC_STAGED, "ステージ済みの変更");
+        assert_eq!(SC_SEC_CHANGES, "変更");
+        assert_eq!(SC_EMPTY_NO_WS, "フォルダが開かれていません");
+        assert_eq!(SC_EMPTY_NOT_REPO, "Git リポジトリではありません");
+        assert_eq!(SC_EMPTY_NOT_INSTALLED, "Git が見つかりません");
+        assert_eq!(SC_EMPTY_DISABLED, "設定で Git 連携が無効です");
+        assert_eq!(SC_EMPTY_CLEAN, "変更はありません");
+
+        assert_eq!(BP_PLACEHOLDER, "ブランチ名で絞り込み、または新規作成…");
+        assert_eq!(BP_LOADING, "ブランチ一覧を読み込み中…");
+        assert_eq!(
+            BP_EMPTY,
+            "ローカルブランチがありません。名前を入力して作成できます"
+        );
+        assert_eq!(BP_NO_MATCH, "一致するブランチはありません");
+        assert_eq!(
+            BP_INVALID_NAME,
+            "無効なブランチ名です（空白・先頭 -・..・.lock 等は使えません）"
+        );
+        assert_eq!(
+            bp_create_label("feat/x"),
+            "＋ 新しいブランチ「feat/x」を作成して切替"
+        );
+
+        let sc_menu = [
+            SC_MENU_DIFF,
+            SC_MENU_OPEN,
+            SC_MENU_STAGE,
+            SC_MENU_UNSTAGE,
+            SC_MENU_DISCARD,
+        ];
+        let mut accesses = Vec::new();
+        for (i, (id, label, access)) in sc_menu.into_iter().enumerate() {
+            assert_eq!(id as usize, i + 1);
+            assert!(label.contains(&format!("({access})")), "{label}");
+            assert!(!accesses.contains(&access), "重複: {access}");
+            accesses.push(access);
+        }
     }
 }

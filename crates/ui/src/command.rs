@@ -106,6 +106,10 @@ pub enum Command {
     ConflictKeep,
     ConflictReload,
     ViewToggleTree,
+    /// ソース管理パネルを表示・フォーカスする（Ctrl+Shift+G：023）。
+    ViewSourceControl,
+    /// ファイルツリーを表示・フォーカスする（Ctrl+Shift+E：023）。
+    ViewExplorer,
     ViewToggleTerminal,
     ViewFocusNext,
     ViewFocusPrev,
@@ -151,11 +155,23 @@ pub enum Command {
     GitAcceptBoth,
     /// アクティブファイルの変更を破棄して HEAD に戻す（022）。
     GitDiscardFile,
+    /// アクティブファイルをステージする（023）。
+    GitStageFile,
+    /// アクティブファイルをアンステージする（023）。
+    GitUnstageFile,
+    /// すべての変更をステージする（023）。
+    GitStageAll,
+    /// すべての変更をアンステージする（023）。
+    GitUnstageAll,
+    /// ソース管理パネルを開いてコミット入力欄へフォーカスする（023）。
+    GitCommit,
+    /// ローカルブランチの切替／作成オーバーレイを開く（Ctrl+Shift+B：023）。
+    GitSwitchBranch,
 }
 
 impl Command {
     /// 全列挙子（`ViewResizePanel`・`Tab*Id` は引数 0 の代表）。表駆動テスト・メニュー定義用。
-    pub const ALL: [Command; 60] = [
+    pub const ALL: [Command; 68] = [
         Command::FileNew,
         Command::FileOpen,
         Command::FileOpenFolder,
@@ -187,6 +203,8 @@ impl Command {
         Command::ConflictKeep,
         Command::ConflictReload,
         Command::ViewToggleTree,
+        Command::ViewSourceControl,
+        Command::ViewExplorer,
         Command::ViewToggleTerminal,
         Command::ViewFocusNext,
         Command::ViewFocusPrev,
@@ -216,6 +234,12 @@ impl Command {
         Command::GitAcceptIncoming,
         Command::GitAcceptBoth,
         Command::GitDiscardFile,
+        Command::GitStageFile,
+        Command::GitUnstageFile,
+        Command::GitStageAll,
+        Command::GitUnstageAll,
+        Command::GitCommit,
+        Command::GitSwitchBranch,
     ];
 
     /// 内部コマンド名（07 共通 §5。ログ・テスト表示用）。
@@ -252,6 +276,8 @@ impl Command {
             Command::ConflictKeep => "conflict.keep",
             Command::ConflictReload => "conflict.reload",
             Command::ViewToggleTree => "view.toggle_tree",
+            Command::ViewSourceControl => "view.source_control",
+            Command::ViewExplorer => "view.explorer",
             Command::ViewToggleTerminal => "view.toggle_terminal",
             Command::ViewFocusNext => "view.focus_next",
             Command::ViewFocusPrev => "view.focus_prev",
@@ -281,6 +307,12 @@ impl Command {
             Command::GitAcceptIncoming => "git.accept_incoming",
             Command::GitAcceptBoth => "git.accept_both",
             Command::GitDiscardFile => "git.discard_file",
+            Command::GitStageFile => "git.stage_file",
+            Command::GitUnstageFile => "git.unstage_file",
+            Command::GitStageAll => "git.stage_all",
+            Command::GitUnstageAll => "git.unstage_all",
+            Command::GitCommit => "git.commit",
+            Command::GitSwitchBranch => "git.switch_branch",
         }
     }
 
@@ -308,6 +340,8 @@ impl Command {
                 | Command::TabSaveId(_)
                 | Command::TabSaveAsId(_)
                 | Command::ViewToggleTree
+                | Command::ViewSourceControl
+                | Command::ViewExplorer
                 | Command::ViewToggleTerminal
                 | Command::ViewFocusNext
                 | Command::ViewFocusPrev
@@ -348,6 +382,12 @@ impl Command {
                 | Command::GitAcceptIncoming
                 | Command::GitAcceptBoth
                 | Command::GitDiscardFile
+                | Command::GitStageFile
+                | Command::GitUnstageFile
+                | Command::GitStageAll
+                | Command::GitUnstageAll
+                | Command::GitCommit
+                | Command::GitSwitchBranch
         ) || (TREE_OPS_WIRED
             && matches!(
                 self,
@@ -404,7 +444,11 @@ impl Command {
             Command::TerminalClose => cx.terminal_running || cx.terminal_count >= 1,
             Command::TerminalCopy => cx.terminal_running,
             Command::TerminalPaste => cx.terminal_running && !cx.terminal_exited,
-            Command::GitRefresh => cx.workspace_open,
+            Command::GitRefresh
+            | Command::GitStageAll
+            | Command::GitUnstageAll
+            | Command::GitCommit
+            | Command::GitSwitchBranch => cx.workspace_open,
             Command::GitNextChange
             | Command::GitPrevChange
             | Command::GitShowDiff
@@ -413,7 +457,9 @@ impl Command {
             | Command::GitAcceptCurrent
             | Command::GitAcceptIncoming
             | Command::GitAcceptBoth
-            | Command::GitDiscardFile => cx.has_tabs,
+            | Command::GitDiscardFile
+            | Command::GitStageFile
+            | Command::GitUnstageFile => cx.has_tabs,
             _ => true,
         }
     }
@@ -474,6 +520,8 @@ mod tests {
                 Command::TabReopenClosed,
                 Command::ViewScrollLine(0),
                 Command::ViewToggleTree,
+                Command::ViewSourceControl,
+                Command::ViewExplorer,
                 Command::ViewToggleTerminal,
                 Command::ViewFocusNext,
                 Command::ViewFocusPrev,
@@ -489,6 +537,8 @@ mod tests {
                 Command::GitAcceptIncoming,
                 Command::GitAcceptBoth,
                 Command::GitDiscardFile,
+                Command::GitStageFile,
+                Command::GitUnstageFile,
             ]
         );
         assert!(enabled.iter().all(Command::is_available));
@@ -664,7 +714,7 @@ mod tests {
 
     #[test]
     fn cm09_all_commands_have_unique_names() {
-        assert_eq!(Command::ALL.len(), 60);
+        assert_eq!(Command::ALL.len(), 68);
         let mut names: Vec<&str> = Command::ALL.iter().map(Command::name).collect();
         names.sort_unstable();
         names.dedup();
@@ -761,7 +811,18 @@ mod tests {
 
     #[test]
     fn git_commands_follow_workspace_and_tab_state() {
-        // 021・022（contracts/ui-app.md §1）：GitRefresh はワークスペース有無、それ以外の Git コマンドはタブ有無。
+        // 021・022・023（contracts/ui-app.md §1）：ワークスペース対象コマンドとタブ対象コマンド、および常に有効な表示切替。
+        let view_always_cmds = [
+            (Command::ViewSourceControl, "view.source_control"),
+            (Command::ViewExplorer, "view.explorer"),
+        ];
+        let git_ws_cmds = [
+            (Command::GitRefresh, "git.refresh"),
+            (Command::GitStageAll, "git.stage_all"),
+            (Command::GitUnstageAll, "git.unstage_all"),
+            (Command::GitCommit, "git.commit"),
+            (Command::GitSwitchBranch, "git.switch_branch"),
+        ];
         let git_tab_cmds = [
             (Command::GitNextChange, "git.next_change"),
             (Command::GitPrevChange, "git.prev_change"),
@@ -772,17 +833,25 @@ mod tests {
             (Command::GitAcceptIncoming, "git.accept_incoming"),
             (Command::GitAcceptBoth, "git.accept_both"),
             (Command::GitDiscardFile, "git.discard_file"),
+            (Command::GitStageFile, "git.stage_file"),
+            (Command::GitUnstageFile, "git.unstage_file"),
         ];
-        assert_eq!(Command::GitRefresh.name(), "git.refresh");
-        assert!(Command::GitRefresh.is_available());
-        assert!(Command::ALL.contains(&Command::GitRefresh));
-        for (c, name) in git_tab_cmds {
+        for (c, name) in view_always_cmds
+            .into_iter()
+            .chain(git_ws_cmds)
+            .chain(git_tab_cmds)
+        {
             assert_eq!(c.name(), name);
             assert!(c.is_available(), "{name}");
             assert!(Command::ALL.contains(&c), "{name}");
         }
         let base = CommandContext::for_this_unit(); // has_tabs = true, workspace_open = false
-        assert!(!Command::GitRefresh.is_enabled(&base));
+        for (c, name) in view_always_cmds {
+            assert!(c.is_enabled(&base), "{name}");
+        }
+        for (c, name) in git_ws_cmds {
+            assert!(!c.is_enabled(&base), "{name}");
+        }
         for (c, name) in git_tab_cmds {
             assert!(c.is_enabled(&base), "{name}");
         }
@@ -793,9 +862,24 @@ mod tests {
             workspace_open: true,
             ..base
         };
-        assert!(Command::GitRefresh.is_enabled(&ws_only));
+        for (c, name) in view_always_cmds {
+            assert!(c.is_enabled(&ws_only), "{name}");
+        }
+        for (c, name) in git_ws_cmds {
+            assert!(c.is_enabled(&ws_only), "{name}");
+        }
         for (c, name) in git_tab_cmds {
             assert!(!c.is_enabled(&ws_only), "{name}");
+        }
+
+        let empty = CommandContext {
+            has_tabs: false,
+            tab_count: 0,
+            workspace_open: false,
+            ..base
+        };
+        for (c, name) in view_always_cmds {
+            assert!(c.is_enabled(&empty), "{name}");
         }
 
         let ws_ro_tab = CommandContext {
@@ -803,7 +887,9 @@ mod tests {
             active_read_only: true,
             ..base
         };
-        assert!(Command::GitRefresh.is_enabled(&ws_ro_tab));
+        for (c, name) in git_ws_cmds {
+            assert!(c.is_enabled(&ws_ro_tab), "{name}");
+        }
         for (c, name) in git_tab_cmds {
             assert!(c.is_enabled(&ws_ro_tab), "{name}");
         }

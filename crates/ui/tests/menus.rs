@@ -58,9 +58,9 @@ fn item_counts_and_separator_positions() {
         (13, &[4, 9, 11]),
         (13, &[2, 7, 10]),
         (4, &[]),
-        (8, &[2, 5]),
+        (9, &[3, 6]),
         (6, &[3]),
-        (13, &[1, 5, 11]),
+        (21, &[3, 9, 13, 19]),
     ];
     for (i, (n, seps)) in want.iter().enumerate() {
         assert_eq!(MENUS[i].items.len(), *n, "{}", MENUS[i].title);
@@ -101,6 +101,7 @@ fn item_labels_match_design() {
         labels(3),
         [
             Some("ファイルツリー(T)"),
+            Some("ソース管理(G)"),
             Some("ターミナル(M)"),
             None,
             Some("次のタブ(N)"),
@@ -124,7 +125,15 @@ fn item_labels_match_design() {
     assert_eq!(
         labels(5),
         [
+            Some("ソース管理を表示(S)"),
+            Some("ブランチの切替／作成(B)..."),
             Some("状態の更新(R)"),
+            None,
+            Some("このファイルをステージ(A)"),
+            Some("このファイルをアンステージ(U)"),
+            Some("すべての変更をステージ(E)"),
+            Some("すべての変更をアンステージ(L)"),
+            Some("コミット(M)..."),
             None,
             Some("差分を表示(D)"),
             Some("次の変更箇所へ移動(N)"),
@@ -253,6 +262,23 @@ fn shortcuts_match_bindings() {
     assert_eq!(shortcut_text(Command::GitAcceptIncoming), None);
     assert_eq!(shortcut_text(Command::GitAcceptBoth), None);
     assert_eq!(shortcut_text(Command::GitDiscardFile), None);
+    assert_eq!(
+        shortcut_text(Command::ViewSourceControl).as_deref(),
+        Some("Ctrl+Shift+G")
+    );
+    assert_eq!(
+        shortcut_text(Command::ViewExplorer).as_deref(),
+        Some("Ctrl+Shift+E")
+    );
+    assert_eq!(
+        shortcut_text(Command::GitSwitchBranch).as_deref(),
+        Some("Ctrl+Shift+B")
+    );
+    assert_eq!(shortcut_text(Command::GitStageFile), None);
+    assert_eq!(shortcut_text(Command::GitUnstageFile), None);
+    assert_eq!(shortcut_text(Command::GitStageAll), None);
+    assert_eq!(shortcut_text(Command::GitUnstageAll), None);
+    assert_eq!(shortcut_text(Command::GitCommit), None);
     assert!(!BINDINGS.is_empty());
 }
 
@@ -300,6 +326,7 @@ fn only_twenty_items_enabled_in_this_unit() {
             Command::EditGotoLine,
             Command::EditToggleComment,
             Command::ViewToggleTree,
+            Command::ViewSourceControl,
             Command::ViewToggleTerminal,
             Command::ViewFocusNext,
             Command::ViewFocusPrev,
@@ -307,7 +334,10 @@ fn only_twenty_items_enabled_in_this_unit() {
             Command::TerminalNew,
             // 020：専用ウィンドウを開くのは常に有効
             Command::TerminalNewWindow,
-            // 021・022：［Git］のタブ対象コマンドはタブがあるとき有効（状態の更新はワークスペースありのとき）
+            // 021・022・023：［Git］の表示切替とタブ対象コマンドはタブがあるとき有効（ワークスペース対象は未開のため無効）
+            Command::ViewSourceControl,
+            Command::GitStageFile,
+            Command::GitUnstageFile,
             Command::GitShowDiff,
             Command::GitNextChange,
             Command::GitPrevChange,
@@ -449,11 +479,15 @@ fn popup_enabled_set_for_this_unit() {
             "行へ移動(G)…",
             "行コメントの切り替え(M)",
             "ファイルツリー(T)",
+            "ソース管理(G)",
             "ターミナル(M)",
             "次の領域へ(F)",
             "前の領域へ(B)",
             "新しいターミナル(N)",
             "新しいターミナルウィンドウ(W)",
+            "ソース管理を表示(S)",
+            "このファイルをステージ(A)",
+            "このファイルをアンステージ(U)",
             "差分を表示(D)",
             "次の変更箇所へ移動(N)",
             "前の変更箇所へ移動(P)",

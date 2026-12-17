@@ -5,14 +5,18 @@
 //! - [`quick_open::QuickOpen`]：ファイル名検索（Ctrl+P：SCR-002、単位 #8）。
 //!
 //! - [`goto_line::GotoLine`]：行へ移動（Ctrl+G、単位 #17）。
+//! - [`branch_picker::BranchPicker`]：ブランチ切替・作成（Ctrl+Shift+B、単位 #23）。
 //!
 //! 起動時には何も作らない（`AppState.find` は `None`：原則 III）。
 
+pub mod branch_picker;
 pub mod conflict_bar;
 pub mod find_bar;
 pub mod goto_line;
 pub mod quick_open;
 pub mod text_input;
+
+pub use branch_picker::{BranchPicker, BranchPickerAction, BranchPickerProbe};
 
 use ulide_core::search::MatchRange;
 use ulide_platform::ui::{TimerId, layout_owner};

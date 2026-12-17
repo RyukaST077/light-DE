@@ -7,6 +7,7 @@ pub mod keymap;
 pub mod messages;
 pub mod overlays;
 pub mod shell;
+pub mod source_control_view;
 pub mod terminal_view;
 pub mod theme;
 pub mod tree_view;
@@ -29,6 +30,7 @@ pub use shell::{
     PanelState, PopupOwner, Shell, Splitter, SplitterDrag, StatusDoc, StatusGit, TabBarProbe,
     TabItem,
 };
+pub use source_control_view::{ScAction, ScEmptyState, ScFocus, SourceControlView};
 pub use terminal_view::{SelSpan, TERMINAL_FRAME_TIMER, TermSnapshot, TerminalView};
 pub use theme::{DARK, LIGHT, Theme, ThemeSetting, resolve_theme};
 pub use tree_view::{EditTarget, TreeAction, TreeInput, TreeView};

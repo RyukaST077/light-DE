@@ -109,9 +109,7 @@ fn gated_runner(gate: Arc<AtomicBool>) -> FakeGitRunner {
                 )))
             }
             GitOp::DiffHead { .. } => Ok(GitOutput::ok(DIFF_TWO_HUNKS)),
-            GitOp::DiffUnifiedHead { .. } | GitOp::DiscardFile { .. } => {
-                Ok(GitOutput::ok(Vec::new()))
-            }
+            _ => Ok(GitOutput::ok(Vec::new())),
         }
     })
 }
@@ -1375,4 +1373,1061 @@ fn gx37_terminal_only_window_ignores_all_unit22_commands() {
     assert!(h.state.shell.notice_id().is_none());
     let p = h.probe_git().unwrap();
     assert!(!p.enabled && !p.active_is_diff && p.active_conflict_count == 0);
+}
+
+// ---- 単位 #23（ソース管理パネル・ステージング・コミット・ブランチ切替：T014 / T017 / T020 / T024） ----
+
+const STATUS_MM_AND_UNTRACKED: &str = concat!(
+    "# branch.oid 0123456789abcdef\0",
+    "# branch.head main\0",
+    "1 MM N... 100644 100644 100644 1111111 2222222 a.rs\0",
+    "? u.rs\0",
+);
+
+const STATUS_STAGED_ONLY: &str = concat!(
+    "# branch.oid 0123456789abcdef\0",
+    "# branch.head main\0",
+    "1 M. N... 100644 100644 100644 1111111 2222222 a.rs\0",
+);
+
+const STATUS_INITIAL_STAGED: &str = concat!(
+    "# branch.oid (initial)\0",
+    "# branch.head main\0",
+    "1 A. N... 000000 100644 100644 0000000 2222222 a.rs\0",
+);
+
+const STATUS_WITH_CONFLICT: &str = concat!(
+    "# branch.oid 0123456789abcdef\0",
+    "# branch.head main\0",
+    "u UU N... 100644 100644 100644 100644 1111111 2222222 3333333 c.rs\0",
+    "1 MM N... 100644 100644 100644 1111111 2222222 a.rs\0",
+    "? u.rs\0",
+);
+
+const UNIFIED_STAGED: &str = concat!(
+    "diff --git a/a.rs b/a.rs\n",
+    "--- a/a.rs\n",
+    "+++ b/a.rs\n",
+    "@@ -1,2 +1,2 @@\n",
+    "-head_line\n",
+    "+staged_line\n",
+);
+
+const UNIFIED_UNSTAGED: &str = concat!(
+    "diff --git a/a.rs b/a.rs\n",
+    "--- a/a.rs\n",
+    "+++ b/a.rs\n",
+    "@@ -1,2 +1,2 @@\n",
+    "-staged_line\n",
+    "+unstaged_line\n",
+);
+
+const BRANCHES_DEFAULT: &[u8] = b"*\tmain\n \tdev\n \tfeat/x\n";
+
+fn git_err_output(exit_code: u32, msg: &str) -> Result<GitOutput, GitError> {
+    Ok(GitOutput {
+        exit_code,
+        stdout: msg.as_bytes().to_vec(),
+        truncated: false,
+    })
+}
+
+/// ソース管理パネルの List フォーカス上で指定 `(section, ws_rel)` のエントリをキーボード移動で選択する。
+fn sc_select_entry(h: &mut AppHandler, w: &FakeWindow, section: ChangeSection, ws_rel: &str) {
+    // まず先頭へ移動（Home = 0x24）し、一致するまで Down（0x28）で送る。
+    assert!(h.key_down(w, key(0x24, false, false)));
+    for _ in 0..32 {
+        let matched = h
+            .state
+            .source_control
+            .as_ref()
+            .and_then(|sc| sc.selected_entry())
+            .is_some_and(|(_, e)| e.section == section && e.ws_rel == ws_rel);
+        if matched {
+            return;
+        }
+        assert!(h.key_down(w, key(0x28, false, false)));
+    }
+    panic!("entry ({section:?}, {ws_rel}) not found in SourceControlView");
+}
+
+fn drawn_texts(rend: &RecordingRenderer) -> Vec<String> {
+    rend.ops
+        .iter()
+        .filter_map(|op| match op {
+            ulide_platform::fake::DrawOp::DrawText { s, .. } => Some(s.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+// ---- T014（US1：ソース管理パネル・差分表示・ワークスペース切替・専用ウィンドウ） ----
+
+#[test]
+fn gx38_unit23_startup_lazy_state_and_panel_toggle() {
+    let r = FakeGitRunner::new();
+    repo_ok(&r);
+    let (mut h, w, fs) = handler_with(&r);
+    let _ = paint_full(&mut h, &w);
+    h.notified(&w);
+
+    // 起動時は遅延未生成・外部実行 0
+    assert!(h.state.source_control.is_none());
+    assert!(h.state.branch_picker.is_none());
+    let p0 = h.probe_git().unwrap();
+    assert!(!p0.sidebar_sc);
+    assert!(!p0.sc_focused);
+    assert!(!p0.sc_input_focused);
+    assert!(!p0.branch_picker_open);
+    assert_eq!(p0.runner_calls, 0);
+    assert_eq!(r.call_count(), 0);
+
+    // リポジトリを開いてもパネルを開くまでは遅延未生成のまま
+    fs.put("C:/ws/a.rs", A_TEXT);
+    open_test_workspace(&mut h, &w, WS);
+    wait_git_idle(&mut h, &w);
+    assert!(h.state.source_control.is_none());
+    assert!(h.state.branch_picker.is_none());
+    assert!(!h.probe_git().unwrap().sidebar_sc);
+
+    // ViewSourceControl で遅延生成してフォーカス
+    h.dispatch(Command::ViewSourceControl, &w);
+    assert!(h.state.source_control.is_some());
+    assert_eq!(h.state.shell.focus(), Area::Tree);
+    let p1 = h.probe_git().unwrap();
+    assert!(p1.sidebar_sc);
+    assert!(p1.sc_focused);
+    assert!(!p1.sc_input_focused);
+    let _ = paint_full(&mut h, &w);
+
+    // ViewExplorer でファイルツリーへ戻す
+    h.dispatch(Command::ViewExplorer, &w);
+    assert_eq!(h.state.shell.focus(), Area::Tree);
+    let p2 = h.probe_git().unwrap();
+    assert!(!p2.sidebar_sc);
+    assert!(!p2.sc_focused);
+
+    // ターミナル専用ウィンドウでは ViewSourceControl / GitSwitchBranch ほか単位 #23 コマンドをすべて無視
+    let r_term = FakeGitRunner::new();
+    repo_ok(&r_term);
+    let fs_term = Arc::new(FakeFs::new());
+    let mut ht = AppHandler::new(
+        &LIGHT,
+        fs_term.clone(),
+        Arc::new(FakePaths::new()),
+        Arc::new(FakeRecycle::new(fs_term)),
+    )
+    .with_git_runner(Arc::new(r_term.clone()))
+    .with_terminal_window(PathBuf::from(WS));
+    let wt = FakeWindow::default();
+    for cmd in [
+        Command::ViewSourceControl,
+        Command::ViewExplorer,
+        Command::GitCommit,
+        Command::GitStageFile,
+        Command::GitUnstageFile,
+        Command::GitStageAll,
+        Command::GitUnstageAll,
+        Command::GitSwitchBranch,
+    ] {
+        ht.dispatch(cmd, &wt);
+    }
+    ht.notified(&wt);
+    assert_eq!(r_term.call_count(), 0);
+    assert!(ht.state.source_control.is_none());
+    assert!(ht.state.branch_picker.is_none());
+    assert!(wt.dialogs.borrow().is_empty());
+    assert!(ht.state.shell.notice_id().is_none());
+    let pt = ht.probe_git().unwrap();
+    assert!(!pt.enabled && !pt.sidebar_sc && !pt.branch_picker_open);
+}
+
+#[test]
+fn gx39_sc_panel_non_repo_and_disabled_show_guidance_without_dialog() {
+    // 非 Git ワークスペース → 案内表示（エラーダイアログなし）
+    let r = FakeGitRunner::new(); // rev-parse は既定で終了コード 128
+    let (mut h, w, fs) = handler_with(&r);
+    fs.put("C:/ws/a.rs", A_TEXT);
+    open_test_workspace(&mut h, &w, WS);
+    wait(&mut h, &w, |_| r.call_count() >= 1);
+    for _ in 0..20 {
+        h.notified(&w);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    h.dispatch(Command::ViewSourceControl, &w);
+    assert_eq!(
+        h.state.source_control.as_ref().unwrap().empty_state(),
+        ScEmptyState::NotARepo
+    );
+    assert!(only_pick_dialog(&w));
+    assert!(h.state.shell.notice_id().is_none());
+    let rend = paint_full(&mut h, &w);
+    assert!(
+        drawn_texts(&rend)
+            .iter()
+            .any(|s| s.contains(messages::SC_EMPTY_NOT_REPO))
+    );
+
+    // git.status = false → 案内表示（Git 実行 0・エラーダイアログなし）
+    let r2 = FakeGitRunner::new();
+    repo_ok(&r2);
+    let (mut h2, w2, fs2) = handler_with(&r2);
+    h2.state.settings.git_status = false;
+    fs2.put("C:/ws/a.rs", A_TEXT);
+    open_test_workspace(&mut h2, &w2, WS);
+    h2.dispatch(Command::ViewSourceControl, &w2);
+    assert_eq!(r2.call_count(), 0);
+    assert_eq!(
+        h2.state.source_control.as_ref().unwrap().empty_state(),
+        ScEmptyState::Disabled
+    );
+    assert!(only_pick_dialog(&w2));
+    assert!(h2.state.shell.notice_id().is_none());
+    let rend2 = paint_full(&mut h2, &w2);
+    assert!(
+        drawn_texts(&rend2)
+            .iter()
+            .any(|s| s.contains(messages::SC_EMPTY_DISABLED))
+    );
+}
+
+#[test]
+fn gx40_sc_mm_file_opens_coexisting_staged_and_unstaged_diffs_and_o_opens_real_file() {
+    let r = FakeGitRunner::new();
+    r.set_rev_parse(Ok(GitOutput::ok(REPO_REV_PARSE)));
+    r.set_status(Ok(GitOutput::ok(STATUS_MM_AND_UNTRACKED)));
+    r.set_unified_staged_diff("a.rs", Ok(GitOutput::ok(UNIFIED_STAGED)));
+    r.set_unified_unstaged_diff("a.rs", Ok(GitOutput::ok(UNIFIED_UNSTAGED)));
+
+    let (mut h, w, fs) = handler_with(&r);
+    fs.put("C:/ws/a.rs", A_TEXT);
+    fs.put("C:/ws/u.rs", "untracked\n");
+    open_test_workspace(&mut h, &w, WS);
+    wait_git_idle(&mut h, &w);
+
+    let p = h.probe_git().unwrap();
+    assert_eq!(p.staged_count, 1);
+    assert_eq!(p.unstaged_count, 2);
+
+    // 1. Staged セクションの a.rs を Enter → DiffScope::Staged 差分タブ
+    h.dispatch(Command::ViewSourceControl, &w);
+    sc_select_entry(&mut h, &w, ChangeSection::Staged, "a.rs");
+    assert!(h.key_down(&w, key(0x0D, false, false)));
+    wait(&mut h, &w, |h| {
+        h.state.tabs.active().is_some_and(|t| {
+            t.diff_view
+                .as_ref()
+                .is_some_and(|d| d.scope == DiffScope::Staged)
+        })
+    });
+    let staged_id = h.state.tabs.active_id().unwrap();
+    assert_eq!(
+        h.state.tabs.get(staged_id).unwrap().display().name,
+        "a.rs（ステージ差分）"
+    );
+    assert!(active_text(&h).contains("+staged_line"));
+    assert!(r.calls().iter().any(|(_, op)| *op
+        == GitOp::DiffUnifiedStaged {
+            repo_rel: "a.rs".to_owned()
+        }));
+
+    // 2. Unstaged セクションの a.rs を Enter → DiffScope::Unstaged 差分タブ（Staged と共存）
+    h.dispatch(Command::ViewSourceControl, &w);
+    sc_select_entry(&mut h, &w, ChangeSection::Unstaged, "a.rs");
+    assert!(h.key_down(&w, key(0x0D, false, false)));
+    wait(&mut h, &w, |h| {
+        h.state.tabs.active().is_some_and(|t| {
+            t.diff_view
+                .as_ref()
+                .is_some_and(|d| d.scope == DiffScope::Unstaged)
+        })
+    });
+    let unstaged_id = h.state.tabs.active_id().unwrap();
+    assert_ne!(staged_id, unstaged_id);
+    assert_eq!(
+        h.state.tabs.get(unstaged_id).unwrap().display().name,
+        "a.rs（作業差分）"
+    );
+    assert!(active_text(&h).contains("+unstaged_line"));
+    assert!(
+        h.state.tabs.get(staged_id).is_some(),
+        "両方の差分タブが共存"
+    );
+    assert!(h.state.tabs.get(unstaged_id).is_some());
+    assert!(r.calls().iter().any(|(_, op)| *op
+        == GitOp::DiffUnifiedUnstaged {
+            repo_rel: "a.rs".to_owned()
+        }));
+
+    // 3. パネルで `O` キー → 元ファイル a.rs を通常タブで開く
+    h.dispatch(Command::ViewSourceControl, &w);
+    sc_select_entry(&mut h, &w, ChangeSection::Unstaged, "a.rs");
+    assert!(h.key_down(&w, key(0x4F, false, false)));
+    wait(&mut h, &w, |h| {
+        h.state.tabs.active().is_some_and(|t| {
+            !t.is_diff_view() && t.path.as_deref() == Some(Path::new("C:/ws/a.rs"))
+        })
+    });
+    assert_eq!(active_text(&h), A_TEXT);
+}
+
+#[test]
+fn gx41_workspace_switch_clears_commit_input_closes_branch_picker_and_resets_sc() {
+    let gate = Arc::new(AtomicBool::new(true));
+    let r = gated_runner(gate.clone());
+    let (mut h, w, fs) = handler_with(&r);
+    fs.put("C:/ws/a.rs", A_TEXT);
+    fs.put("C:/ws2/b.rs", "b\n");
+    open_test_workspace(&mut h, &w, WS);
+    wait_git_idle(&mut h, &w);
+
+    // コミット入力欄へ文字を入力し、ブランチ切替オーバーレイも開いておく
+    h.dispatch(Command::GitCommit, &w);
+    h.char_input(&w, "wip message");
+    assert_eq!(h.probe_git().unwrap().commit_chars, 11);
+
+    h.dispatch(Command::GitSwitchBranch, &w);
+    assert!(h.state.branch_picker.is_some());
+    assert!(h.probe_git().unwrap().branch_picker_open);
+
+    // 新しいワークスペースへ切り替え（取得完了前はゲートで止めて直後状態を検証）
+    gate.store(false, Ordering::Relaxed);
+    open_test_workspace(&mut h, &w, WS2);
+
+    assert!(h.state.branch_picker.is_none());
+    let p_mid = h.probe_git().unwrap();
+    assert!(!p_mid.branch_picker_open);
+    assert_eq!(p_mid.commit_chars, 0);
+    assert_eq!(h.state.source_control.as_ref().unwrap().commit_text(), "");
+    assert_eq!(p_mid.staged_count, 0);
+    assert_eq!(p_mid.unstaged_count, 0);
+
+    // 新ワークスペースの取得完了後は dev ブランチを反映
+    gate.store(true, Ordering::Relaxed);
+    wait(&mut h, &w, |h| h.probe_git().unwrap().branch == "dev");
+    assert_eq!(h.probe_git().unwrap().commit_chars, 0);
+}
+
+// ---- T017（US2：ステージング・アンステージ・一括操作・排他・エラー・パネル変更破棄） ----
+
+#[test]
+fn gx42_stage_and_unstage_single_file_via_panel_and_menu_including_initial_commit() {
+    // 1. 通常リポジトリ：パネル Space キーと [Git] メニューのステージ／アンステージ
+    let r = FakeGitRunner::new();
+    repo_ok(&r);
+    let (mut h, w, fs) = handler_with(&r);
+    fs.put("C:/ws/a.rs", A_TEXT);
+    fs.put("C:/ws/u.rs", "u\n");
+    open_test_workspace(&mut h, &w, WS);
+    wait_git_idle(&mut h, &w);
+
+    // パネル Space で未ステージ a.rs をステージ
+    h.dispatch(Command::ViewSourceControl, &w);
+    sc_select_entry(&mut h, &w, ChangeSection::Unstaged, "a.rs");
+    r.set_status(Ok(GitOutput::ok(STATUS_STAGED_ONLY)));
+    assert!(h.key_down(&w, key(0x20, false, false)));
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().stage_ops_completed == 1 && h.probe_git().unwrap().staged_count == 1
+    });
+    assert!(r.calls().iter().any(|(_, op)| *op
+        == GitOp::StageFile {
+            repo_rel: "a.rs".to_owned()
+        }));
+
+    // パネル Space でステージ済み a.rs をアンステージ（initial = false）
+    sc_select_entry(&mut h, &w, ChangeSection::Staged, "a.rs");
+    r.set_status(Ok(GitOutput::ok(STATUS_A_MODIFIED)));
+    assert!(h.key_down(&w, key(0x20, false, false)));
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().stage_ops_completed == 2 && h.probe_git().unwrap().staged_count == 0
+    });
+    assert!(r.calls().iter().any(|(_, op)| *op
+        == GitOp::UnstageFile {
+            repo_rel: "a.rs".to_owned(),
+            initial: false,
+        }));
+
+    // [Git] メニュー（GitStageFile / GitUnstageFile）でアクティブタブを操作
+    open_file(&mut h, &w, "C:/ws/a.rs");
+    r.clear_calls();
+    r.set_status(Ok(GitOutput::ok(STATUS_STAGED_ONLY)));
+    h.dispatch(Command::GitStageFile, &w);
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().stage_ops_completed == 3 && h.probe_git().unwrap().staged_count == 1
+    });
+    assert!(r.calls().iter().any(|(_, op)| *op
+        == GitOp::StageFile {
+            repo_rel: "a.rs".to_owned()
+        }));
+
+    r.clear_calls();
+    r.set_status(Ok(GitOutput::ok(STATUS_A_MODIFIED)));
+    h.dispatch(Command::GitUnstageFile, &w);
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().stage_ops_completed == 4 && h.probe_git().unwrap().staged_count == 0
+    });
+    assert!(r.calls().iter().any(|(_, op)| *op
+        == GitOp::UnstageFile {
+            repo_rel: "a.rs".to_owned(),
+            initial: false,
+        }));
+
+    // 2. 初期コミット前リポジトリ（initial: true）のアンステージ（パネル・メニュー双方）
+    let r2 = FakeGitRunner::new();
+    r2.set_rev_parse(Ok(GitOutput::ok(REPO_REV_PARSE)));
+    r2.set_status(Ok(GitOutput::ok(STATUS_INITIAL_STAGED)));
+    let (mut h2, w2, fs2) = handler_with(&r2);
+    fs2.put("C:/ws/a.rs", A_TEXT);
+    open_test_workspace(&mut h2, &w2, WS);
+    wait_git_idle(&mut h2, &w2);
+    assert!(h2.probe_git().unwrap().initial);
+    assert_eq!(h2.probe_git().unwrap().staged_count, 1);
+
+    h2.dispatch(Command::ViewSourceControl, &w2);
+    sc_select_entry(&mut h2, &w2, ChangeSection::Staged, "a.rs");
+    assert!(h2.key_down(&w2, key(0x20, false, false)));
+    wait(&mut h2, &w2, |h| {
+        h.probe_git().unwrap().stage_ops_completed == 1
+    });
+    assert!(r2.calls().iter().any(|(_, op)| *op
+        == GitOp::UnstageFile {
+            repo_rel: "a.rs".to_owned(),
+            initial: true,
+        }));
+
+    // メニューからも initial: true で呼ばれる
+    open_file(&mut h2, &w2, "C:/ws/a.rs");
+    r2.clear_calls();
+    h2.dispatch(Command::GitUnstageFile, &w2);
+    wait(&mut h2, &w2, |h| {
+        h.probe_git().unwrap().stage_ops_completed == 2
+    });
+    assert!(r2.calls().iter().any(|(_, op)| *op
+        == GitOp::UnstageFile {
+            repo_rel: "a.rs".to_owned(),
+            initial: true,
+        }));
+}
+
+#[test]
+fn gx43_stage_all_and_unstage_all_respect_subfolder_prefix_and_empty_i422() {
+    let r = FakeGitRunner::new();
+    r.set_rev_parse(Ok(GitOutput::ok(b"C:/repo\n.git\nsub/\n")));
+    r.set_status(Ok(GitOutput::ok(concat!(
+        "# branch.oid 0123456789abcdef\0",
+        "# branch.head main\0",
+        "1 .M N... 100644 100644 100644 1111111 2222222 sub/a.rs\0",
+    ))));
+    let (mut h, w, fs) = handler_with(&r);
+    fs.put("C:/repo/sub/a.rs", A_TEXT);
+    open_test_workspace(&mut h, &w, "C:/repo/sub");
+    wait_git_idle(&mut h, &w);
+    assert_eq!(h.probe_git().unwrap().staged_count, 0);
+    assert_eq!(h.probe_git().unwrap().unstaged_count, 1);
+
+    // ステージ対象なし → UnstageAll は I-422（外部実行なし）
+    r.clear_calls();
+    h.dispatch(Command::GitUnstageAll, &w);
+    assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_I422));
+    assert_eq!(r.call_count(), 0);
+
+    // StageAll は ws_prefix ("sub") スコープで発行される
+    r.set_status(Ok(GitOutput::ok(concat!(
+        "# branch.oid 0123456789abcdef\0",
+        "# branch.head main\0",
+        "1 M. N... 100644 100644 100644 1111111 2222222 sub/a.rs\0",
+    ))));
+    h.dispatch(Command::GitStageAll, &w);
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().stage_ops_completed == 1
+            && h.probe_git().unwrap().staged_count == 1
+            && h.probe_git().unwrap().unstaged_count == 0
+    });
+    assert!(r.calls().iter().any(|(_, op)| *op
+        == GitOp::StageAll {
+            scope_rel: Some("sub".to_owned())
+        }));
+
+    // 未ステージ・競合 0 件 → StageAll は I-422
+    r.clear_calls();
+    h.dispatch(Command::GitStageAll, &w);
+    assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_I422));
+    assert_eq!(r.call_count(), 0);
+
+    // UnstageAll は ws_prefix ("sub") スコープで発行される
+    h.dispatch(Command::GitUnstageAll, &w);
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().stage_ops_completed == 2
+    });
+    assert!(r.calls().iter().any(|(_, op)| *op
+        == GitOp::UnstageAll {
+            scope_rel: Some("sub".to_owned()),
+            initial: false,
+        }));
+}
+
+#[test]
+fn gx44_write_mutual_exclusion_i421_and_stage_error_e406() {
+    let gate = Arc::new(AtomicBool::new(false));
+    let gate_w = Arc::clone(&gate);
+    let r = FakeGitRunner::with_handler(move |_cwd, op, _t, cancel| match op {
+        GitOp::RevParse => Ok(GitOutput::ok(REPO_REV_PARSE)),
+        GitOp::Status => Ok(GitOutput::ok(STATUS_MM_AND_UNTRACKED)),
+        GitOp::StageAll { .. } => {
+            while !gate_w.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(GitError::Cancelled);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(GitOutput::ok(Vec::new()))
+        }
+        GitOp::UnstageAll { .. } => git_err_output(
+            128,
+            "fatal: Unable to create 'C:/ws/.git/index.lock': File exists.\n",
+        ),
+        _ => Ok(GitOutput::ok(Vec::new())),
+    });
+
+    let (mut h, w, fs) = handler_with(&r);
+    fs.put("C:/ws/a.rs", A_TEXT);
+    fs.put("C:/ws/u.rs", "u\n");
+    open_test_workspace(&mut h, &w, WS);
+    wait_git_idle(&mut h, &w);
+
+    // 1. 書き込み実行中に別の書き込み操作を要求 → I-421 で排他され二重実行されない
+    r.clear_calls();
+    h.dispatch(Command::GitStageAll, &w);
+    assert!(h.state.git.is_write_busy());
+    h.dispatch(Command::GitUnstageAll, &w);
+    assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_I421));
+    assert!(
+        r.calls()
+            .iter()
+            .all(|(_, op)| !matches!(op, GitOp::UnstageAll { .. }))
+    );
+
+    // ゲート解放で最初の操作を完了
+    gate.store(true, Ordering::Relaxed);
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().stage_ops_completed == 1 && !h.state.git.is_write_busy()
+    });
+
+    // 2. 書き込み失敗（index.lock）→ E-406 ダイアログ（GIT_STAGE_ERROR_TAG）
+    h.dispatch(Command::GitUnstageAll, &w);
+    wait(&mut h, &w, |h| {
+        h.probe_doc().unwrap().dialog == Some("E-406")
+    });
+    let req = w.dialogs.borrow().last().cloned().unwrap();
+    assert_eq!(req.tag(), messages::GIT_STAGE_ERROR_TAG);
+    if let DialogRequest::Task { spec, .. } = req {
+        assert!(spec.content.contains(messages::GIT_ERR_INDEX_LOCKED));
+    } else {
+        panic!("expected Task dialog");
+    }
+    h.dialog_done(
+        &w,
+        messages::GIT_STAGE_ERROR_TAG,
+        DialogResult::Button(messages::BTN_OK),
+    );
+    assert!(h.probe_doc().unwrap().dialog.is_none());
+}
+
+#[test]
+fn gx45_panel_discard_tracked_cancel_and_approve_and_ineligible_i410() {
+    let r = FakeGitRunner::new();
+    r.set_rev_parse(Ok(GitOutput::ok(REPO_REV_PARSE)));
+    r.set_status(Ok(GitOutput::ok(STATUS_WITH_CONFLICT)));
+    r.set_unified_staged_diff("a.rs", Ok(GitOutput::ok(UNIFIED_STAGED)));
+    r.set_unified_unstaged_diff("a.rs", Ok(GitOutput::ok(UNIFIED_UNSTAGED)));
+
+    let a_path = Path::new(WS).join("a.rs");
+    let a_path_str = a_path.to_string_lossy().into_owned();
+    let (mut h, w, fs) = handler_with(&r);
+    let fs_hook = Arc::clone(&fs);
+    let a_path_hook = a_path.clone();
+    let r_hook = r.clone();
+    r.set_discard_hook(move |_cwd, repo_rel| {
+        assert_eq!(repo_rel, "a.rs");
+        fs_hook.put(a_path_hook.clone(), "restored_from_head\n");
+        r_hook.set_status(Ok(GitOutput::ok(concat!(
+            "# branch.oid 0123456789abcdef\0",
+            "# branch.head main\0",
+            "u UU N... 100644 100644 100644 100644 1111111 2222222 3333333 c.rs\0",
+            "? u.rs\0",
+        ))));
+    });
+
+    fs.put(a_path.clone(), "modified_worktree\n");
+    fs.put("C:/ws/c.rs", CONFLICT_TWO_BLOCKS);
+    fs.put("C:/ws/u.rs", "untracked\n");
+    open_test_workspace(&mut h, &w, WS);
+    wait_git_idle(&mut h, &w);
+    open_file(&mut h, &w, &a_path_str);
+    let a_id = h.state.tabs.active_id().unwrap();
+
+    // a.rs のステージ差分・作業差分タブを両方開いておく（破棄完了時に両方閉じられる）
+    h.dispatch(Command::ViewSourceControl, &w);
+    sc_select_entry(&mut h, &w, ChangeSection::Staged, "a.rs");
+    assert!(h.key_down(&w, key(0x0D, false, false)));
+    wait(&mut h, &w, |h| {
+        h.state.tabs.active().is_some_and(Tab::is_diff_view)
+    });
+    let staged_diff_id = h.state.tabs.active_id().unwrap();
+
+    h.dispatch(Command::ViewSourceControl, &w);
+    sc_select_entry(&mut h, &w, ChangeSection::Unstaged, "a.rs");
+    assert!(h.key_down(&w, key(0x0D, false, false)));
+    wait(&mut h, &w, |h| {
+        h.state
+            .tabs
+            .active()
+            .is_some_and(|t| t.id != staged_diff_id && t.is_diff_view())
+    });
+    let unstaged_diff_id = h.state.tabs.active_id().unwrap();
+
+    // 1. 競合・ステージ済み・未追跡の破棄 → ダイアログなしで I-410
+    h.dispatch(Command::ViewSourceControl, &w);
+    w.dialogs.borrow_mut().clear();
+    for (sec, rel) in [
+        (ChangeSection::Conflict, "c.rs"),
+        (ChangeSection::Staged, "a.rs"),
+        (ChangeSection::Unstaged, "u.rs"),
+    ] {
+        sc_select_entry(&mut h, &w, sec, rel);
+        assert!(h.key_down(&w, key(0x2E, false, false)));
+        assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_I410));
+        assert!(w.dialogs.borrow().is_empty());
+    }
+
+    // 2. 未ステージの追跡ファイル a.rs を Delete → C-011（既定キャンセル）→ キャンセルで無変更
+    sc_select_entry(&mut h, &w, ChangeSection::Unstaged, "a.rs");
+    assert!(h.key_down(&w, key(0x2E, false, false)));
+    assert_eq!(h.probe_doc().unwrap().dialog, Some("C-011"));
+    let req = w.dialogs.borrow().last().cloned().unwrap();
+    assert_eq!(req.tag(), messages::GIT_DISCARD_CONFIRM_TAG);
+    if let DialogRequest::Task { spec, .. } = req {
+        assert_eq!(spec.default, messages::BTN_CANCEL);
+    } else {
+        panic!("expected Task dialog");
+    }
+    h.dialog_done(
+        &w,
+        messages::GIT_DISCARD_CONFIRM_TAG,
+        DialogResult::Button(messages::BTN_CANCEL),
+    );
+    assert!(
+        r.calls()
+            .iter()
+            .all(|(_, op)| !matches!(op, GitOp::DiscardFile { .. }))
+    );
+    assert!(h.state.tabs.get(staged_diff_id).is_some());
+    assert!(h.state.tabs.get(unstaged_diff_id).is_some());
+
+    // 3. 再度 Delete → 承認で HEAD 復元・両差分タブ自動クローズ・I-411
+    sc_select_entry(&mut h, &w, ChangeSection::Unstaged, "a.rs");
+    assert!(h.key_down(&w, key(0x2E, false, false)));
+    h.dialog_done(
+        &w,
+        messages::GIT_DISCARD_CONFIRM_TAG,
+        DialogResult::Button(messages::BTN_GIT_DISCARD),
+    );
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().discard_completed_count == 1
+    });
+    let a_tab = h.state.tabs.get(a_id).unwrap();
+    assert_eq!(
+        a_tab.editor.buffer.text_range(0..a_tab.editor.buffer.len()),
+        "restored_from_head\n"
+    );
+    assert!(h.state.tabs.get(staged_diff_id).is_none());
+    assert!(h.state.tabs.get(unstaged_diff_id).is_none());
+    assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_I411));
+}
+
+// ---- T020（US3：コミット入力・事前検証・成功・失敗保持） ----
+
+#[test]
+fn gx46_commit_command_focuses_input_and_ctrl_enter_commits_and_clears() {
+    let r = FakeGitRunner::new();
+    r.set_rev_parse(Ok(GitOutput::ok(REPO_REV_PARSE)));
+    r.set_status(Ok(GitOutput::ok(STATUS_STAGED_ONLY)));
+    let (mut h, w, fs) = handler_with(&r);
+    fs.put("C:/ws/a.rs", A_TEXT);
+    open_test_workspace(&mut h, &w, WS);
+    wait_git_idle(&mut h, &w);
+    assert_eq!(h.probe_git().unwrap().staged_count, 1);
+
+    // GitCommit でパネルを開きコミット入力欄へフォーカス
+    h.dispatch(Command::GitCommit, &w);
+    let p_open = h.probe_git().unwrap();
+    assert!(p_open.sidebar_sc);
+    assert!(p_open.sc_focused);
+    assert!(p_open.sc_input_focused);
+
+    // メッセージ入力 → Ctrl+Enter でコミット発行
+    h.char_input(&w, "feat: add panel");
+    assert_eq!(h.probe_git().unwrap().commit_chars, 15);
+    let refreshes_before = h.probe_git().unwrap().refreshes;
+    r.set_status(Ok(GitOutput::ok(
+        "# branch.oid fedcba9876543210\0# branch.head main\0",
+    )));
+    assert!(h.key_down(&w, key(0x0D, true, false)));
+
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().commits_completed == 1
+    });
+    assert!(r.calls().iter().any(|(_, op)| *op
+        == GitOp::Commit {
+            message: "feat: add panel".to_owned()
+        }));
+    assert_eq!(h.probe_git().unwrap().commit_chars, 0);
+    assert_eq!(h.state.source_control.as_ref().unwrap().commit_text(), "");
+    assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_I417));
+    assert_eq!(h.state.shell.notice_text(), Some(messages::I417_TEXT));
+
+    // コミット成功後に状態が自動再取得される
+    wait(&mut h, &w, |h| {
+        let p = h.probe_git().unwrap();
+        p.refreshes > refreshes_before && p.staged_count == 0 && p.dirty_count == 0
+    });
+}
+
+#[test]
+fn gx47_commit_prevalidation_i414_i415_i416() {
+    // 1. ステージ済みあり + 空／空白メッセージ → I-414
+    let r1 = FakeGitRunner::new();
+    r1.set_rev_parse(Ok(GitOutput::ok(REPO_REV_PARSE)));
+    r1.set_status(Ok(GitOutput::ok(STATUS_STAGED_ONLY)));
+    let (mut h1, w1, fs1) = handler_with(&r1);
+    fs1.put("C:/ws/a.rs", A_TEXT);
+    open_test_workspace(&mut h1, &w1, WS);
+    wait_git_idle(&mut h1, &w1);
+    h1.dispatch(Command::GitCommit, &w1);
+    r1.clear_calls();
+    assert!(h1.key_down(&w1, key(0x0D, true, false)));
+    assert_eq!(h1.state.shell.notice_id(), Some(messages::NOTICE_I414));
+    assert_eq!(r1.call_count(), 0);
+
+    // 2. ステージ 0 件 → I-415（入力メッセージは消さない）
+    let r2 = FakeGitRunner::new();
+    repo_ok(&r2);
+    let (mut h2, w2, fs2) = handler_with(&r2);
+    fs2.put("C:/ws/a.rs", A_TEXT);
+    open_test_workspace(&mut h2, &w2, WS);
+    wait_git_idle(&mut h2, &w2);
+    h2.dispatch(Command::GitCommit, &w2);
+    h2.char_input(&w2, "keep my message");
+    r2.clear_calls();
+    assert!(h2.key_down(&w2, key(0x0D, true, false)));
+    assert_eq!(h2.state.shell.notice_id(), Some(messages::NOTICE_I415));
+    assert_eq!(r2.call_count(), 0);
+    assert_eq!(h2.probe_git().unwrap().commit_chars, 15);
+    assert_eq!(
+        h2.state.source_control.as_ref().unwrap().commit_text(),
+        "keep my message"
+    );
+
+    // 3. 未解決コンフリクトあり → I-416（入力メッセージは消さない）
+    let r3 = FakeGitRunner::new();
+    r3.set_rev_parse(Ok(GitOutput::ok(REPO_REV_PARSE)));
+    r3.set_status(Ok(GitOutput::ok(STATUS_WITH_CONFLICT)));
+    let (mut h3, w3, fs3) = handler_with(&r3);
+    fs3.put("C:/ws/a.rs", A_TEXT);
+    fs3.put("C:/ws/c.rs", CONFLICT_TWO_BLOCKS);
+    open_test_workspace(&mut h3, &w3, WS);
+    wait_git_idle(&mut h3, &w3);
+    assert_eq!(h3.probe_git().unwrap().conflict_count, 1);
+    h3.dispatch(Command::GitCommit, &w3);
+    h3.char_input(&w3, "conflict msg");
+    r3.clear_calls();
+    assert!(h3.key_down(&w3, key(0x0D, true, false)));
+    assert_eq!(h3.state.shell.notice_id(), Some(messages::NOTICE_I416));
+    assert_eq!(r3.call_count(), 0);
+    assert_eq!(
+        h3.state.source_control.as_ref().unwrap().commit_text(),
+        "conflict msg"
+    );
+}
+
+#[test]
+fn gx48_commit_identity_missing_shows_e404_and_preserves_message() {
+    let r = FakeGitRunner::new();
+    r.set_rev_parse(Ok(GitOutput::ok(REPO_REV_PARSE)));
+    r.set_status(Ok(GitOutput::ok(STATUS_STAGED_ONLY)));
+    r.set_commit_result(git_err_output(
+        128,
+        "Author identity unknown\n*** Please tell me who you are.\n",
+    ));
+    let (mut h, w, fs) = handler_with(&r);
+    fs.put("C:/ws/a.rs", A_TEXT);
+    open_test_workspace(&mut h, &w, WS);
+    wait_git_idle(&mut h, &w);
+
+    h.dispatch(Command::GitCommit, &w);
+    h.char_input(&w, "important commit msg");
+    assert!(h.key_down(&w, key(0x0D, true, false)));
+
+    wait(&mut h, &w, |h| {
+        h.probe_doc().unwrap().dialog == Some("E-404")
+    });
+    let req = w.dialogs.borrow().last().cloned().unwrap();
+    assert_eq!(req.tag(), messages::GIT_COMMIT_ERROR_TAG);
+    if let DialogRequest::Task { spec, .. } = req {
+        assert!(spec.content.contains(messages::GIT_ERR_IDENTITY));
+    } else {
+        panic!("expected Task dialog");
+    }
+    assert_eq!(h.probe_git().unwrap().commits_completed, 0);
+    assert_eq!(h.probe_git().unwrap().commit_chars, 20);
+    assert_eq!(
+        h.state.source_control.as_ref().unwrap().commit_text(),
+        "important commit msg"
+    );
+
+    h.dialog_done(
+        &w,
+        messages::GIT_COMMIT_ERROR_TAG,
+        DialogResult::Button(messages::BTN_OK),
+    );
+    assert!(h.probe_doc().unwrap().dialog.is_none());
+    assert_eq!(
+        h.state.source_control.as_ref().unwrap().commit_text(),
+        "important commit msg"
+    );
+}
+
+// ---- T024（US4：ブランチ切替・作成オーバーレイ・ステータスバークリック・エラー） ----
+
+#[test]
+fn gx49_branch_picker_opens_via_command_and_status_bar_click_and_current_branch_closes_silently() {
+    let r = FakeGitRunner::new();
+    repo_ok(&r);
+    r.set_list_branches(Ok(GitOutput::ok(BRANCHES_DEFAULT)));
+    let (mut h, w, fs) = handler_with(&r);
+    fs.put("C:/ws/a.rs", A_TEXT);
+    open_test_workspace(&mut h, &w, WS);
+    wait_git_idle(&mut h, &w);
+
+    // 1. Command::GitSwitchBranch で開き ListBranches で一覧反映
+    h.dispatch(Command::GitSwitchBranch, &w);
+    assert!(h.state.branch_picker.is_some());
+    assert!(h.probe_git().unwrap().branch_picker_open);
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().branch_picker_count == 3
+    });
+    assert!(r.calls().iter().any(|(_, op)| *op == GitOp::ListBranches));
+
+    // 2. 先頭の現在ブランチ（main）を確定 → SwitchBranch を発行せず静かに閉じる
+    r.clear_calls();
+    assert!(h.key_down(&w, key(0x0D, false, false)));
+    assert!(h.state.branch_picker.is_none());
+    assert!(!h.probe_git().unwrap().branch_picker_open);
+    assert_eq!(r.call_count(), 0);
+    assert!(h.state.shell.notice_id().is_none());
+
+    // 3. ステータスバーの status_git_rect をクリックしても BranchPicker が開く
+    let _ = paint_full(&mut h, &w);
+    let (gx, gy, gw, gh) = h.probe_git().unwrap().status_git_rect;
+    assert!(gw > 0.0 && gh > 0.0, "status_git_rect should be populated");
+    h.mouse(
+        &w,
+        mouse_at(MouseKind::Down, gx + gw / 2.0, gy + gh / 2.0, 100),
+    );
+    assert!(h.state.branch_picker.is_some());
+    assert!(h.probe_git().unwrap().branch_picker_open);
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().branch_picker_count == 3
+    });
+    assert!(h.key_down(&w, key(0x1B, false, false)));
+    assert!(h.state.branch_picker.is_none());
+}
+
+#[test]
+fn gx50_switch_branch_closes_all_diff_tabs_shows_i418_and_refreshes_status() {
+    let r = FakeGitRunner::new();
+    r.set_rev_parse(Ok(GitOutput::ok(REPO_REV_PARSE)));
+    r.set_status(Ok(GitOutput::ok(STATUS_MM_AND_UNTRACKED)));
+    r.set_unified_diff("a.rs", Ok(GitOutput::ok(UNIFIED_TWO_HUNKS)));
+    r.set_unified_staged_diff("a.rs", Ok(GitOutput::ok(UNIFIED_STAGED)));
+    r.set_list_branches(Ok(GitOutput::ok(BRANCHES_DEFAULT)));
+
+    let (mut h, w, fs) = handler_with(&r);
+    fs.put("C:/ws/a.rs", A_TEXT);
+    open_test_workspace(&mut h, &w, WS);
+    wait_git_idle(&mut h, &w);
+    open_file(&mut h, &w, "C:/ws/a.rs");
+    let real_id = h.state.tabs.active_id().unwrap();
+
+    // HEAD 差分と Staged 差分の 2 つの仮想差分タブを開いておく
+    h.dispatch(Command::GitShowDiff, &w);
+    wait(&mut h, &w, |h| {
+        h.state.tabs.active().is_some_and(Tab::is_diff_view)
+    });
+    h.dispatch(Command::ViewSourceControl, &w);
+    sc_select_entry(&mut h, &w, ChangeSection::Staged, "a.rs");
+    assert!(h.key_down(&w, key(0x0D, false, false)));
+    wait(&mut h, &w, |h| {
+        h.state.tabs.iter().filter(|t| t.is_diff_view()).count() == 2
+    });
+
+    // ブランチ切替オーバーレイを開いて dev（2 行目）へ切り替え
+    h.dispatch(Command::GitSwitchBranch, &w);
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().branch_picker_count == 3
+    });
+    let refreshes_before = h.probe_git().unwrap().refreshes;
+    r.set_status(Ok(GitOutput::ok(
+        "# branch.oid fedcba9876543210\0# branch.head dev\0",
+    )));
+    assert!(h.key_down(&w, key(0x28, false, false))); // Down -> dev
+    assert!(h.key_down(&w, key(0x0D, false, false))); // Enter -> SwitchBranch("dev")
+
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().branch_switches_completed == 1
+    });
+    assert!(r.calls().iter().any(|(_, op)| *op
+        == GitOp::SwitchBranch {
+            name: "dev".to_owned()
+        }));
+    assert!(
+        h.state.tabs.iter().all(|t| !t.is_diff_view()),
+        "ブランチ切替成功時に全仮想差分タブを自動クローズ"
+    );
+    assert!(h.state.tabs.get(real_id).is_some());
+    assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_I418));
+    assert_eq!(
+        h.state.shell.notice_text(),
+        Some(messages::i418("dev").as_str())
+    );
+    wait(&mut h, &w, |h| {
+        let p = h.probe_git().unwrap();
+        p.refreshes > refreshes_before && p.branch == "dev"
+    });
+}
+
+#[test]
+fn gx51_create_branch_and_invalid_branch_name_validation() {
+    let r = FakeGitRunner::new();
+    repo_ok(&r);
+    r.set_list_branches(Ok(GitOutput::ok(BRANCHES_DEFAULT)));
+    let (mut h, w, fs) = handler_with(&r);
+    fs.put("C:/ws/a.rs", A_TEXT);
+    open_test_workspace(&mut h, &w, WS);
+    wait_git_idle(&mut h, &w);
+
+    // 1. 無効なブランチ名 → branch_picker_invalid == true・作成不可・Enter で発行されない
+    h.dispatch(Command::GitSwitchBranch, &w);
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().branch_picker_count == 3
+    });
+    r.clear_calls();
+    h.char_input(&w, "bad..name");
+    let p_inv = h.probe_git().unwrap();
+    assert!(p_inv.branch_picker_invalid);
+    assert!(!p_inv.branch_picker_can_create);
+    assert!(h.key_down(&w, key(0x0D, false, false)));
+    assert!(h.state.branch_picker.is_some());
+    assert_eq!(r.call_count(), 0);
+    assert!(h.key_down(&w, key(0x1B, false, false)));
+    assert!(h.state.branch_picker.is_none());
+
+    // 2. 有効な新規ブランチ名 → branch_picker_can_create == true・確定で CreateBranch と I-419
+    h.dispatch(Command::GitSwitchBranch, &w);
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().branch_picker_count == 3
+    });
+    h.char_input(&w, "feat/new-ui");
+    let p_ok = h.probe_git().unwrap();
+    assert!(!p_ok.branch_picker_invalid);
+    assert!(p_ok.branch_picker_can_create);
+    r.set_status(Ok(GitOutput::ok(
+        "# branch.oid 0123456789abcdef\0# branch.head feat/new-ui\0",
+    )));
+    assert!(h.key_down(&w, key(0x0D, false, false)));
+
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().branch_switches_completed == 1
+    });
+    assert!(r.calls().iter().any(|(_, op)| *op
+        == GitOp::CreateBranch {
+            name: "feat/new-ui".to_owned()
+        }));
+    assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_I419));
+    assert_eq!(
+        h.state.shell.notice_text(),
+        Some(messages::i419("feat/new-ui").as_str())
+    );
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().branch == "feat/new-ui"
+    });
+}
+
+#[test]
+fn gx52_switch_branch_checkout_conflict_shows_e405_and_preserves_tabs() {
+    let r = FakeGitRunner::new();
+    repo_ok(&r);
+    r.set_unified_diff("a.rs", Ok(GitOutput::ok(UNIFIED_TWO_HUNKS)));
+    r.set_list_branches(Ok(GitOutput::ok(BRANCHES_DEFAULT)));
+    r.set_switch_branch_result(
+        "dev",
+        git_err_output(
+            1,
+            "error: Your local changes to the following files would be overwritten by checkout:\n\ta.rs\n",
+        ),
+    );
+    let (mut h, w, fs) = handler_with(&r);
+    fs.put("C:/ws/a.rs", A_TEXT);
+    open_test_workspace(&mut h, &w, WS);
+    wait_git_idle(&mut h, &w);
+    open_file(&mut h, &w, "C:/ws/a.rs");
+    let a_id = h.state.tabs.active_id().unwrap();
+
+    // 未保存編集と仮想差分タブを両方持った状態でブランチ切替に失敗させる
+    h.state.shell.set_focus(Area::Editor);
+    h.char_input(&w, "Z");
+    assert!(h.state.tabs.get(a_id).unwrap().is_dirty());
+    h.dispatch(Command::GitShowDiff, &w);
+    wait(&mut h, &w, |h| {
+        h.state.tabs.active().is_some_and(Tab::is_diff_view)
+    });
+    let diff_id = h.state.tabs.active_id().unwrap();
+
+    h.dispatch(Command::GitSwitchBranch, &w);
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().branch_picker_count == 3
+    });
+    assert!(h.key_down(&w, key(0x28, false, false))); // Down -> dev
+    assert!(h.key_down(&w, key(0x0D, false, false))); // Enter
+
+    wait(&mut h, &w, |h| {
+        h.probe_doc().unwrap().dialog == Some("E-405")
+    });
+    let req = w.dialogs.borrow().last().cloned().unwrap();
+    assert_eq!(req.tag(), messages::GIT_BRANCH_ERROR_TAG);
+    if let DialogRequest::Task { spec, .. } = req {
+        assert!(spec.content.contains(messages::GIT_ERR_CHECKOUT_CONFLICT));
+    } else {
+        panic!("expected Task dialog");
+    }
+
+    // 失敗時は仮想差分タブも未保存編集も一切失われない
+    assert_eq!(h.probe_git().unwrap().branch_switches_completed, 0);
+    assert!(h.state.tabs.get(diff_id).is_some());
+    let a_tab = h.state.tabs.get(a_id).unwrap();
+    assert!(a_tab.is_dirty());
+    assert!(
+        a_tab
+            .editor
+            .buffer
+            .text_range(0..a_tab.editor.buffer.len())
+            .starts_with("Zl0\n")
+    );
+
+    h.dialog_done(
+        &w,
+        messages::GIT_BRANCH_ERROR_TAG,
+        DialogResult::Button(messages::BTN_OK),
+    );
+    assert!(h.probe_doc().unwrap().dialog.is_none());
 }

@@ -88,6 +88,39 @@ pub fn tree_context_menu(anchor: PointDip, ctx: &CommandContext) -> PopupMenu {
     tree_menu_with(anchor, |c| c.is_enabled(ctx))
 }
 
+/// ソース管理パネルの右クリックメニューを作る（単位 #23：contracts/ui-app.md §5）。
+/// 項目 ID は 1〜5（差分を表示・ファイルを開く｜ステージ・アンステージ｜変更を破棄）。
+pub fn source_control_context_menu(
+    pos: PointDip,
+    can_diff: bool,
+    can_open: bool,
+    can_stage: bool,
+    can_unstage: bool,
+    can_discard: bool,
+) -> PopupMenu {
+    let entries = [
+        (messages::SC_MENU_DIFF, can_diff),
+        (messages::SC_MENU_OPEN, can_open),
+        (messages::SC_MENU_STAGE, can_stage),
+        (messages::SC_MENU_UNSTAGE, can_unstage),
+        (messages::SC_MENU_DISCARD, can_discard),
+    ];
+    let mut items = Vec::with_capacity(entries.len() + 2);
+    for (n, &((id, label, access), enabled)) in entries.iter().enumerate() {
+        if n == 2 || n == 4 {
+            items.push(PopupEntry::Separator);
+        }
+        items.push(PopupEntry::Item {
+            id,
+            label: label.to_owned(),
+            access: Some(access),
+            shortcut: None,
+            enabled,
+        });
+    }
+    PopupMenu { items, anchor: pos }
+}
+
 /// `tree_context_menu` の本体。`enabled` で項目の有効・無効を決める（コマンドの配線の有無に依らず
 /// 構造を確かめるため分けてある）。
 fn tree_menu_with(anchor: PointDip, enabled: impl Fn(Command) -> bool) -> PopupMenu {
@@ -290,6 +323,18 @@ impl Shell {
     ) -> PopupMenu {
         self.popup_owner = PopupOwner::Terminal;
         terminal_context_menu(anchor, ctx, has_selection)
+    }
+
+    /// 現在のポップアップメニューの持ち主を返す（単位 #23）。
+    pub fn popup_owner(&self) -> PopupOwner {
+        self.popup_owner
+    }
+
+    /// ソース管理パネルの右クリックメニューの持ち主を `PopupOwner::SourceControl` に設定して返す
+    /// （単位 #23：呼び出し側が `Window::popup_menu(m, shell.menu_style())` へ渡す）。
+    pub fn open_source_control_menu(&mut self, menu: PopupMenu) -> PopupMenu {
+        self.popup_owner = PopupOwner::SourceControl;
+        menu
     }
 
     /// `MenuDef` → `PopupMenu`：`id`＝コマンド項目の通し番号（1 始まり、0＝取り消し）、
@@ -519,6 +564,15 @@ impl Shell {
                 out.commands.push(cmd);
             }
             return out;
+        }
+        // ソース管理パネルの右クリックメニュー（単位 #23）：項目 ID の適用は呼び出し側が行う。
+        // ここでは持ち主を戻して消費済みとして返す（メニューバーの状態は変えない）。
+        if self.popup_owner == PopupOwner::SourceControl {
+            self.popup_owner = PopupOwner::MenuBar;
+            return InputResult {
+                handled: true,
+                ..InputResult::default()
+            };
         }
         let MenuBarState::Open { index } = self.menubar.state else {
             return InputResult::default();
@@ -778,9 +832,9 @@ mod tests {
         for (v, index, n) in [
             (0x45, 1, 13),
             (0x57, 2, 4),
-            (0x56, 3, 8),
+            (0x56, 3, 9),
             (0x54, 4, 6),
-            (0x47, 5, 13),
+            (0x47, 5, 21),
         ] {
             let mut s = shell();
             let r = down(&mut s, v, "A");
@@ -898,13 +952,13 @@ mod tests {
         down(&mut s, 0x54, "A"); // Alt+T（index 4）
         let r = s.on_menu_result(MenuOutcome::MoveRight, &CX);
         assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 5 });
-        assert_eq!(r.open_menu.expect("次のポップアップ").items.len(), 13);
+        assert_eq!(r.open_menu.expect("次のポップアップ").items.len(), 21);
         let r = s.on_menu_result(MenuOutcome::MoveRight, &CX);
         assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 0 });
         assert_eq!(r.open_menu.expect("次のポップアップ").items.len(), 13);
         let r = s.on_menu_result(MenuOutcome::MoveLeft, &CX);
         assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 5 });
-        assert_eq!(r.open_menu.expect("前のポップアップ").items.len(), 13);
+        assert_eq!(r.open_menu.expect("前のポップアップ").items.len(), 21);
         let r = s.on_menu_result(MenuOutcome::MoveLeft, &CX);
         assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 4 });
         assert_eq!(r.open_menu.expect("前のポップアップ").items.len(), 6);
@@ -931,8 +985,8 @@ mod tests {
     fn selected_focus_command_is_applied_inside_shell() {
         let mut s = shell();
         down(&mut s, 0x56, "A");
-        // 表示(V) のコマンド項目：ツリー 1、ターミナル 2、次のタブ 3、前のタブ 4、次の領域 5、前の領域 6。
-        let r = s.on_menu_result(MenuOutcome::Selected(5), &CX);
+        // 表示(V) のコマンド項目：ツリー 1、ソース管理 2、ターミナル 3、次のタブ 4、前のタブ 5、次の領域 6、前の領域 7。
+        let r = s.on_menu_result(MenuOutcome::Selected(6), &CX);
         assert!(r.commands.is_empty());
         assert_eq!(s.focus(), Area::Tree); // Editor → Tree
         assert_eq!(s.menu_bar_state(), MenuBarState::Inactive);
@@ -988,8 +1042,8 @@ mod tests {
                 PopupEntry::Separator => None,
             })
             .collect();
-        // ツリー・ターミナル有効、タブ移動 2 つ無効、領域移動 2 つ有効。
-        assert_eq!(enabled, [true, true, false, false, true, true]);
+        // ツリー・ソース管理・ターミナル有効、タブ移動 2 つ無効、領域移動 2 つ有効。
+        assert_eq!(enabled, [true, true, true, false, false, true, true]);
     }
 
     // ---- 描画 ----
@@ -1089,7 +1143,7 @@ mod tests {
 
     // ---- 単位 #9：ツリーのポップアップ（CM06〜CM08、R-10） ----
 
-    use super::{tree_menu_command, tree_menu_with};
+    use super::{source_control_context_menu, tree_menu_command, tree_menu_with};
     use crate::command::TreeSel;
 
     fn pt(x: f32, y: f32) -> PointDip {
@@ -1277,14 +1331,14 @@ mod tests {
     }
 
     #[test]
-    fn git_menu_popup_preserves_numeric_access_keys_and_dispatches_all_ten_commands() {
+    fn git_menu_popup_preserves_numeric_access_keys_and_dispatches_all_seventeen_commands() {
         let cx = CommandContext {
             workspace_open: true,
             ..CX
         };
         let mut s = shell();
         let m = s.open_menu_at(5, &cx).expect("Git ポップアップ");
-        assert_eq!(m.items.len(), 13);
+        assert_eq!(m.items.len(), 21);
         let accesses: Vec<Option<char>> = m
             .items
             .iter()
@@ -1296,7 +1350,14 @@ mod tests {
         assert_eq!(
             accesses,
             [
+                Some('S'),
+                Some('B'),
                 Some('R'),
+                Some('A'),
+                Some('U'),
+                Some('E'),
+                Some('L'),
+                Some('M'),
                 Some('D'),
                 Some('N'),
                 Some('P'),
@@ -1311,16 +1372,23 @@ mod tests {
         assert!(accesses.iter().flatten().all(|c| c.is_ascii_alphanumeric()));
 
         let want = [
-            (1, Command::GitRefresh),
-            (2, Command::GitShowDiff),
-            (3, Command::GitNextChange),
-            (4, Command::GitPrevChange),
-            (5, Command::GitNextConflict),
-            (6, Command::GitPrevConflict),
-            (7, Command::GitAcceptCurrent),
-            (8, Command::GitAcceptIncoming),
-            (9, Command::GitAcceptBoth),
-            (10, Command::GitDiscardFile),
+            (1, Command::ViewSourceControl),
+            (2, Command::GitSwitchBranch),
+            (3, Command::GitRefresh),
+            (4, Command::GitStageFile),
+            (5, Command::GitUnstageFile),
+            (6, Command::GitStageAll),
+            (7, Command::GitUnstageAll),
+            (8, Command::GitCommit),
+            (9, Command::GitShowDiff),
+            (10, Command::GitNextChange),
+            (11, Command::GitPrevChange),
+            (12, Command::GitNextConflict),
+            (13, Command::GitPrevConflict),
+            (14, Command::GitAcceptCurrent),
+            (15, Command::GitAcceptIncoming),
+            (16, Command::GitAcceptBoth),
+            (17, Command::GitDiscardFile),
         ];
         for (id, cmd) in want {
             let mut s = shell();
@@ -1330,6 +1398,91 @@ mod tests {
             assert_eq!(out.commands, vec![cmd], "id={id}");
             assert_eq!(s.menu_bar_state(), MenuBarState::Inactive);
         }
+    }
+
+    #[test]
+    fn source_control_context_menu_builds_five_items_with_flags() {
+        let m = source_control_context_menu(pt(12.0, 34.0), true, true, true, false, true);
+        assert_eq!(m.anchor, pt(12.0, 34.0));
+        assert_eq!(
+            shape(&m),
+            [
+                Some((1, true)),
+                Some((2, true)),
+                None,
+                Some((3, true)),
+                Some((4, false)),
+                None,
+                Some((5, true)),
+            ]
+        );
+        let items: Vec<(String, Option<char>, Option<String>)> = m
+            .items
+            .iter()
+            .filter_map(|e| match e {
+                PopupEntry::Item {
+                    label,
+                    access,
+                    shortcut,
+                    ..
+                } => Some((label.clone(), *access, shortcut.clone())),
+                PopupEntry::Separator => None,
+            })
+            .collect();
+        let want = [
+            ("差分を表示(D)", 'D'),
+            ("ファイルを開く(O)", 'O'),
+            ("ステージ(S)", 'S'),
+            ("アンステージ(U)", 'U'),
+            ("変更を破棄(X)...", 'X'),
+        ];
+        assert_eq!(items.len(), want.len());
+        for ((label, access, sc), (wl, wa)) in items.iter().zip(want) {
+            assert_eq!(label, wl);
+            assert_eq!(*access, Some(wa));
+            assert_eq!(*sc, None);
+        }
+        // Staged 行の例：アンステージのみ有効、ステージ・破棄は無効
+        let staged = source_control_context_menu(pt(0.0, 0.0), true, true, false, true, false);
+        let probe = popup_probe("source_control", &staged);
+        let flags: Vec<(u32, bool)> = probe.items.iter().map(|i| (i.id, i.enabled)).collect();
+        assert_eq!(
+            flags,
+            [(1, true), (2, true), (3, false), (4, true), (5, false)]
+        );
+    }
+
+    #[test]
+    fn open_source_control_menu_sets_owner_and_resets_on_result() {
+        let mut s = shell();
+        assert_eq!(s.popup_owner(), PopupOwner::MenuBar);
+        let m = s.open_source_control_menu(source_control_context_menu(
+            pt(15.0, 25.0),
+            true,
+            true,
+            true,
+            false,
+            true,
+        ));
+        assert_eq!(m.anchor, pt(15.0, 25.0));
+        assert_eq!(s.popup_owner(), PopupOwner::SourceControl);
+        let out = s.on_menu_result(MenuOutcome::Selected(1), &CX);
+        assert!(out.handled && out.commands.is_empty());
+        assert_eq!(s.popup_owner(), PopupOwner::MenuBar);
+        assert_eq!(s.menu_bar_state(), MenuBarState::Inactive);
+
+        s.open_source_control_menu(source_control_context_menu(
+            pt(0.0, 0.0),
+            false,
+            true,
+            false,
+            false,
+            false,
+        ));
+        assert_eq!(s.popup_owner(), PopupOwner::SourceControl);
+        let out = s.on_menu_result(MenuOutcome::Cancelled, &CX);
+        assert!(out.handled && out.commands.is_empty());
+        assert_eq!(s.popup_owner(), PopupOwner::MenuBar);
     }
 
     #[test]

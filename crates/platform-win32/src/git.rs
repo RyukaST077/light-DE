@@ -1,4 +1,4 @@
-//! 許可された Git 操作の Win32 実装（単位 #21・#22、contracts/git-platform.md §2、ASM-031・BRL-017）。
+//! 許可された Git 操作の Win32 実装（単位 #21・#22・#23、contracts/git-platform.md §2、ASM-031・BRL-017）。
 //!
 //! 許可された `GitOp` のみを、カレントディレクトリを参照しない `PATH` 探索で見つけた `git.exe` の絶対パスで
 //! 非表示起動する。`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` で継承ハンドルを `NUL` と stdout パイプ書き込み端だけに
@@ -38,6 +38,7 @@ use crate::job::Job;
 const READER_STACK: usize = 64 * 1024;
 const READ_CHUNK: usize = 16 * 1024;
 const CAP_REV_PARSE: usize = 64 * 1024;
+const CAP_BRANCHES: usize = 256 * 1024;
 const CAP_STATUS: usize = 8 * 1024 * 1024;
 const CAP_DIFF_HEAD: usize = 4 * 1024 * 1024;
 const WAIT_SLICE: Duration = Duration::from_millis(50);
@@ -63,38 +64,86 @@ impl GitRunner for Win32GitRunner {
         timeout: Duration,
         cancel: &AtomicBool,
     ) -> Result<GitOutput, GitError> {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(GitError::Cancelled);
-        }
-        validate_op(op)?;
-        let git_exe = resolve_git_exe().ok_or(GitError::NotInstalled)?;
-        let mut app_wide = encode_wide_no_nul(git_exe.as_os_str())?;
-        app_wide.push(0);
-        let mut cwd_wide = encode_wide_no_nul(cwd.as_os_str())?;
-        cwd_wide.push(0);
-        let mut cmdline = build_command_line(&git_exe, op)?;
-        let env_block = build_env_block(std::env::vars_os());
-        run_process(
-            &app_wide,
-            &mut cmdline,
-            &cwd_wide,
-            &env_block,
-            output_cap(op),
-            timeout,
-            cancel,
-        )
+        run_op_with_env(cwd, op, std::env::vars_os(), timeout, cancel)
     }
+}
+
+fn run_op_with_env<I>(
+    cwd: &Path,
+    op: &GitOp,
+    vars: I,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<GitOutput, GitError>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Err(GitError::Cancelled);
+    }
+    validate_op(op)?;
+    let git_exe = resolve_git_exe().ok_or(GitError::NotInstalled)?;
+    let mut app_wide = encode_wide_no_nul(git_exe.as_os_str())?;
+    app_wide.push(0);
+    let mut cwd_wide = encode_wide_no_nul(cwd.as_os_str())?;
+    cwd_wide.push(0);
+    let mut cmdline = build_command_line(&git_exe, op)?;
+    let env_block = build_env_block(vars);
+    run_process(
+        &app_wide,
+        &mut cmdline,
+        &cwd_wide,
+        &env_block,
+        output_cap(op),
+        merge_stderr(op),
+        timeout,
+        cancel,
+    )
 }
 
 fn output_cap(op: &GitOp) -> usize {
     match op {
-        GitOp::RevParse | GitOp::DiscardFile { .. } => CAP_REV_PARSE,
+        GitOp::RevParse
+        | GitOp::DiscardFile { .. }
+        | GitOp::StageFile { .. }
+        | GitOp::StageAll { .. }
+        | GitOp::UnstageFile { .. }
+        | GitOp::UnstageAll { .. }
+        | GitOp::Commit { .. }
+        | GitOp::SwitchBranch { .. }
+        | GitOp::CreateBranch { .. } => CAP_REV_PARSE,
+        GitOp::ListBranches => CAP_BRANCHES,
         GitOp::Status => CAP_STATUS,
-        GitOp::DiffHead { .. } | GitOp::DiffUnifiedHead { .. } => CAP_DIFF_HEAD,
+        GitOp::DiffHead { .. }
+        | GitOp::DiffUnifiedHead { .. }
+        | GitOp::DiffUnifiedStaged { .. }
+        | GitOp::DiffUnifiedUnstaged { .. } => CAP_DIFF_HEAD,
     }
 }
 
-/// リポジトリ相対パスの安全検証（GP08、contracts/git-platform.md §2）。
+/// 書き込み・ブランチ操作のみ stderr を既存の stdout パイプへ合流させる（GP14）。
+/// 読み取り専用の構造化出力操作は `NUL` へ捨て、パース対象を汚さない。
+fn merge_stderr(op: &GitOp) -> bool {
+    match op {
+        GitOp::RevParse
+        | GitOp::Status
+        | GitOp::DiffHead { .. }
+        | GitOp::DiffUnifiedHead { .. }
+        | GitOp::DiffUnifiedStaged { .. }
+        | GitOp::DiffUnifiedUnstaged { .. }
+        | GitOp::ListBranches => false,
+        GitOp::DiscardFile { .. }
+        | GitOp::StageFile { .. }
+        | GitOp::StageAll { .. }
+        | GitOp::UnstageFile { .. }
+        | GitOp::UnstageAll { .. }
+        | GitOp::Commit { .. }
+        | GitOp::SwitchBranch { .. }
+        | GitOp::CreateBranch { .. } => true,
+    }
+}
+
+/// リポジトリ相対パスの安全検証（GP08・GP12、contracts/git-platform.md §2）。
 /// 空文字・NUL・先頭 `/` または `\`・`:`・`..` 要素を拒否する。
 fn validate_repo_rel(repo_rel: &str) -> bool {
     if repo_rel.is_empty()
@@ -108,18 +157,63 @@ fn validate_repo_rel(repo_rel: &str) -> bool {
     !repo_rel.split(['/', '\\']).any(|comp| comp == "..")
 }
 
+/// ブランチ名の厳格検証（`git check-ref-format --branch` 準拠 + 先頭 `-` 拒否、GP11）。
+fn validate_branch_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > 255
+        || name == "@"
+        || name.starts_with('-')
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || name.contains("..")
+        || name.contains("@{")
+        || name.contains("//")
+    {
+        return false;
+    }
+    if name.chars().any(|c| {
+        c < '\x20'
+            || c == '\x7f'
+            || c.is_whitespace()
+            || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+    }) {
+        return false;
+    }
+    name.split('/')
+        .all(|comp| !comp.is_empty() && !comp.starts_with('.') && !comp.ends_with(".lock"))
+}
+
+/// コミットメッセージの厳格検証（GP10）。NUL・改行・空/空白のみ・500 文字超を拒否する。
+fn validate_commit_message(msg: &str) -> bool {
+    if msg.contains(['\0', '\r', '\n']) {
+        return false;
+    }
+    let trimmed = msg.trim();
+    !trimmed.is_empty() && trimmed.chars().count() <= 500
+}
+
 fn validate_op(op: &GitOp) -> Result<(), GitError> {
-    match op {
-        GitOp::RevParse | GitOp::Status => Ok(()),
+    let ok = match op {
+        GitOp::RevParse | GitOp::Status | GitOp::ListBranches => true,
         GitOp::DiffHead { repo_rel }
         | GitOp::DiffUnifiedHead { repo_rel }
-        | GitOp::DiscardFile { repo_rel } => {
-            if validate_repo_rel(repo_rel) {
-                Ok(())
-            } else {
-                Err(GitError::Failed(ERROR_INVALID_PARAMETER.0))
-            }
+        | GitOp::DiffUnifiedStaged { repo_rel }
+        | GitOp::DiffUnifiedUnstaged { repo_rel }
+        | GitOp::DiscardFile { repo_rel }
+        | GitOp::StageFile { repo_rel }
+        | GitOp::UnstageFile { repo_rel, .. } => validate_repo_rel(repo_rel),
+        GitOp::StageAll { scope_rel } | GitOp::UnstageAll { scope_rel, .. } => {
+            scope_rel.as_deref().is_none_or(validate_repo_rel)
         }
+        GitOp::Commit { message } => validate_commit_message(message),
+        GitOp::SwitchBranch { name } | GitOp::CreateBranch { name } => validate_branch_name(name),
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(GitError::Failed(ERROR_INVALID_PARAMETER.0))
     }
 }
 
@@ -218,43 +312,87 @@ fn push_quoted_wide(out: &mut Vec<u16>, arg: &[u16]) {
     out.push(QUOTE);
 }
 
-/// `git_exe` と固定の安全引数・`GitOp` から NUL 終端 UTF-16 コマンドラインを組み立てる（GP02）。
+#[inline(never)]
+fn push_utf16(out: &mut Vec<u16>, s: &str) {
+    out.extend(s.encode_utf16());
+}
+
+#[inline(never)]
+fn push_quoted_str(out: &mut Vec<u16>, s: &str) {
+    let wide: Vec<u16> = s.encode_utf16().collect();
+    push_quoted_wide(out, &wide);
+}
+
+/// `git_exe` と固定の安全引数・`GitOp` から NUL 終端 UTF-16 コマンドラインを組み立てる（GP02・GP09〜GP11）。
+#[inline(never)]
 fn build_command_line(git_exe: &Path, op: &GitOp) -> Result<Vec<u16>, GitError> {
     validate_op(op)?;
     let exe_wide = encode_wide_no_nul(git_exe.as_os_str())?;
     let mut cmd = Vec::with_capacity(exe_wide.len() + SAFE_PREFIX_ARGS.len() + 96);
     push_quoted_wide(&mut cmd, &exe_wide);
     cmd.push(b' ' as u16);
-    cmd.extend(SAFE_PREFIX_ARGS.encode_utf16());
+    push_utf16(&mut cmd, SAFE_PREFIX_ARGS);
     cmd.push(b' ' as u16);
-    match op {
-        GitOp::RevParse => {
-            cmd.extend("rev-parse --show-toplevel --git-dir --show-prefix".encode_utf16());
-        }
-        GitOp::Status => {
-            cmd.extend(
-                "status --porcelain=v2 --branch --ignored=matching -unormal -z".encode_utf16(),
-            );
-        }
-        GitOp::DiffHead { repo_rel } => {
-            cmd.extend(
-                "diff --no-color --no-ext-diff --no-textconv --unified=0 HEAD -- ".encode_utf16(),
-            );
-            let rel_wide: Vec<u16> = repo_rel.encode_utf16().collect();
-            push_quoted_wide(&mut cmd, &rel_wide);
-        }
-        GitOp::DiffUnifiedHead { repo_rel } => {
-            cmd.extend("diff --no-ext-diff --no-color --unified=3 HEAD -- ".encode_utf16());
-            let rel_wide: Vec<u16> = repo_rel.encode_utf16().collect();
-            push_quoted_wide(&mut cmd, &rel_wide);
-        }
-        GitOp::DiscardFile { repo_rel } => {
-            // リポジトリ内・設定由来の任意フック実行を封じ込めるため、Windows でディレクトリとして
-            // 存在し得ない予約デバイス名 `NUL` を core.hooksPath に上書き指定する（GP07）。
-            cmd.extend("-c core.hooksPath=NUL checkout HEAD -- ".encode_utf16());
-            let rel_wide: Vec<u16> = repo_rel.encode_utf16().collect();
-            push_quoted_wide(&mut cmd, &rel_wide);
-        }
+    // リポジトリ内・設定由来の任意フック実行を封じ込めるため、書き込み系は予約デバイス名 `NUL` を core.hooksPath に指定（GP07）。
+    let (prefix, arg): (&str, Option<&str>) = match op {
+        GitOp::RevParse => ("rev-parse --show-toplevel --git-dir --show-prefix", None),
+        GitOp::Status => (
+            "status --porcelain=v2 --branch --ignored=matching -unormal -z",
+            None,
+        ),
+        GitOp::DiffHead { repo_rel } => (
+            "diff --no-color --no-ext-diff --no-textconv --unified=0 HEAD -- ",
+            Some(repo_rel.as_str()),
+        ),
+        GitOp::DiffUnifiedHead { repo_rel } => (
+            "diff --no-ext-diff --no-color --unified=3 HEAD -- ",
+            Some(repo_rel.as_str()),
+        ),
+        GitOp::DiffUnifiedStaged { repo_rel } => (
+            "diff --no-ext-diff --no-color --unified=3 --cached -- ",
+            Some(repo_rel.as_str()),
+        ),
+        GitOp::DiffUnifiedUnstaged { repo_rel } => (
+            "diff --no-ext-diff --no-color --unified=3 -- ",
+            Some(repo_rel.as_str()),
+        ),
+        GitOp::DiscardFile { repo_rel } => (
+            "-c core.hooksPath=NUL checkout HEAD -- ",
+            Some(repo_rel.as_str()),
+        ),
+        GitOp::StageFile { repo_rel } => ("-c core.hooksPath=NUL add -- ", Some(repo_rel.as_str())),
+        GitOp::StageAll { scope_rel } => match scope_rel {
+            Some(s) => ("-c core.hooksPath=NUL add -A -- ", Some(s.as_str())),
+            None => ("-c core.hooksPath=NUL add -A", None),
+        },
+        GitOp::UnstageFile { repo_rel, initial } => (
+            if *initial {
+                "-c core.hooksPath=NUL rm --cached -- "
+            } else {
+                "-c core.hooksPath=NUL reset HEAD -- "
+            },
+            Some(repo_rel.as_str()),
+        ),
+        GitOp::UnstageAll { scope_rel, initial } => match (*initial, scope_rel) {
+            (true, Some(s)) => ("-c core.hooksPath=NUL rm --cached -r -- ", Some(s.as_str())),
+            (true, None) => ("-c core.hooksPath=NUL rm --cached -r -- .", None),
+            (false, Some(s)) => ("-c core.hooksPath=NUL reset HEAD -- ", Some(s.as_str())),
+            (false, None) => ("-c core.hooksPath=NUL reset HEAD", None),
+        },
+        GitOp::Commit { message } => (
+            "-c core.hooksPath=NUL -c core.editor=true -c commit.gpgsign=false commit --no-edit -m ",
+            Some(message.trim()),
+        ),
+        GitOp::ListBranches => (
+            "for-each-ref --format=%(HEAD)%09%(refname:short) refs/heads",
+            None,
+        ),
+        GitOp::SwitchBranch { name } => ("-c core.hooksPath=NUL checkout ", Some(name.as_str())),
+        GitOp::CreateBranch { name } => ("-c core.hooksPath=NUL checkout -b ", Some(name.as_str())),
+    };
+    push_utf16(&mut cmd, prefix);
+    if let Some(a) = arg {
+        push_quoted_str(&mut cmd, a);
     }
     cmd.push(0);
     Ok(cmd)
@@ -379,12 +517,14 @@ fn read_pipe(pipe_read: OwnedHandle, cap: usize) -> ReadResult {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_process(
     app_wide: &[u16],
     cmdline: &mut [u16],
     cwd_wide: &[u16],
     env_block: &[u16],
     cap: usize,
+    merge_stderr_to_stdout: bool,
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> Result<GitOutput, GitError> {
@@ -467,7 +607,11 @@ fn run_process(
         si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         si.StartupInfo.hStdInput = handle_of(&nul);
         si.StartupInfo.hStdOutput = handle_of(&pipe_write);
-        si.StartupInfo.hStdError = handle_of(&nul);
+        si.StartupInfo.hStdError = if merge_stderr_to_stdout {
+            handle_of(&pipe_write)
+        } else {
+            handle_of(&nul)
+        };
         si.lpAttributeList = attrs;
 
         let mut pi = PROCESS_INFORMATION::default();
@@ -1035,6 +1179,7 @@ mod tests {
             &cwd_wide,
             &env_check_block,
             CAP_REV_PARSE,
+            false,
             Duration::from_secs(5),
             &cancel,
         )
@@ -1058,6 +1203,7 @@ mod tests {
             &cwd_wide,
             &sleep_env_block,
             CAP_REV_PARSE,
+            false,
             Duration::from_millis(150),
             &cancel,
         )
@@ -1080,6 +1226,7 @@ mod tests {
             &cwd_wide,
             &sleep_env_block,
             CAP_REV_PARSE,
+            false,
             Duration::from_secs(10),
             &cancel_arc,
         )
@@ -1117,6 +1264,7 @@ mod tests {
             &cwd_wide,
             &env_block,
             8,
+            false,
             Duration::from_secs(5),
             &cancel,
         )
@@ -1482,5 +1630,1071 @@ mod tests {
             .unwrap();
         assert_eq!(discard.exit_code, 0);
         assert_eq!(fs::read_to_string(repo.join(dash_file)).unwrap(), "v1\n");
+    }
+
+    const EXPECTED_SAFE_PREFIX: [&str; 10] = [
+        r"C:\Program Files\Git\cmd\git.exe",
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "diff.external=",
+        "-c",
+        "core.quotePath=false",
+    ];
+
+    fn isolated_git_env(empty_global_cfg: &Path) -> Vec<(OsString, OsString)> {
+        std::env::vars_os()
+            .filter(|(k, _)| {
+                !k.eq_ignore_ascii_case("GIT_AUTHOR_NAME")
+                    && !k.eq_ignore_ascii_case("GIT_AUTHOR_EMAIL")
+                    && !k.eq_ignore_ascii_case("GIT_COMMITTER_NAME")
+                    && !k.eq_ignore_ascii_case("GIT_COMMITTER_EMAIL")
+                    && !k.eq_ignore_ascii_case("EMAIL")
+                    && !k.eq_ignore_ascii_case("GIT_CONFIG_NOSYSTEM")
+                    && !k.eq_ignore_ascii_case("GIT_CONFIG_GLOBAL")
+            })
+            .chain([
+                (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1")),
+                (
+                    OsString::from("GIT_CONFIG_GLOBAL"),
+                    empty_global_cfg.as_os_str().to_os_string(),
+                ),
+            ])
+            .collect()
+    }
+
+    fn run_git_isolated(git_exe: &Path, repo: &Path, empty_global_cfg: &Path, args: &[&str]) {
+        let out = std::process::Command::new(git_exe)
+            .current_dir(repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", empty_global_cfg)
+            .env_remove("GIT_AUTHOR_NAME")
+            .env_remove("GIT_AUTHOR_EMAIL")
+            .env_remove("GIT_COMMITTER_NAME")
+            .env_remove("GIT_COMMITTER_EMAIL")
+            .env_remove("EMAIL")
+            .args(args)
+            .output()
+            .expect("spawn git for test setup");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// GP09: ステージ／アンステージ／スコープ別差分のコマンドライン引数・出力上限・stderr 合流方針を検証する。
+    #[test]
+    fn gp09_stage_unstage_and_scoped_diff_command_lines() {
+        let exe = Path::new(EXPECTED_SAFE_PREFIX[0]);
+
+        // 出力上限と stderr 合流フラグの網羅検証
+        assert_eq!(output_cap(&GitOp::RevParse), CAP_REV_PARSE);
+        assert!(!merge_stderr(&GitOp::RevParse));
+        assert_eq!(output_cap(&GitOp::Status), CAP_STATUS);
+        assert!(!merge_stderr(&GitOp::Status));
+        assert_eq!(
+            output_cap(&GitOp::DiffUnifiedStaged {
+                repo_rel: "a.txt".into()
+            }),
+            CAP_DIFF_HEAD
+        );
+        assert!(!merge_stderr(&GitOp::DiffUnifiedStaged {
+            repo_rel: "a.txt".into()
+        }));
+        assert_eq!(
+            output_cap(&GitOp::DiffUnifiedUnstaged {
+                repo_rel: "a.txt".into()
+            }),
+            CAP_DIFF_HEAD
+        );
+        assert!(!merge_stderr(&GitOp::DiffUnifiedUnstaged {
+            repo_rel: "a.txt".into()
+        }));
+        assert!(merge_stderr(&GitOp::DiscardFile {
+            repo_rel: "a.txt".into()
+        }));
+
+        for op in [
+            GitOp::StageFile {
+                repo_rel: "a.txt".into(),
+            },
+            GitOp::StageAll { scope_rel: None },
+            GitOp::StageAll {
+                scope_rel: Some("sub".into()),
+            },
+            GitOp::UnstageFile {
+                repo_rel: "a.txt".into(),
+                initial: false,
+            },
+            GitOp::UnstageFile {
+                repo_rel: "a.txt".into(),
+                initial: true,
+            },
+            GitOp::UnstageAll {
+                scope_rel: None,
+                initial: false,
+            },
+            GitOp::UnstageAll {
+                scope_rel: Some("sub".into()),
+                initial: true,
+            },
+        ] {
+            assert_eq!(output_cap(&op), CAP_REV_PARSE, "cap for {op:?}");
+            assert!(merge_stderr(&op), "merge_stderr for {op:?}");
+        }
+
+        let tricky_paths = [
+            "src/main.rs",
+            "dir with spaces/file name.txt",
+            "日本語 フォルダ/設定.toml",
+            "-leading-dash.txt",
+            "quote\"inside.txt",
+            r#"bs\"quote.txt"#,
+            r"trailing\",
+        ];
+        for p in tricky_paths {
+            let staged = split_cmdline(
+                &build_command_line(
+                    exe,
+                    &GitOp::DiffUnifiedStaged {
+                        repo_rel: p.to_string(),
+                    },
+                )
+                .unwrap(),
+            );
+            assert_eq!(
+                staged,
+                [
+                    &EXPECTED_SAFE_PREFIX[..],
+                    &[
+                        "diff",
+                        "--no-ext-diff",
+                        "--no-color",
+                        "--unified=3",
+                        "--cached",
+                        "--",
+                        p,
+                    ],
+                ]
+                .concat()
+            );
+
+            let unstaged = split_cmdline(
+                &build_command_line(
+                    exe,
+                    &GitOp::DiffUnifiedUnstaged {
+                        repo_rel: p.to_string(),
+                    },
+                )
+                .unwrap(),
+            );
+            assert_eq!(
+                unstaged,
+                [
+                    &EXPECTED_SAFE_PREFIX[..],
+                    &[
+                        "diff",
+                        "--no-ext-diff",
+                        "--no-color",
+                        "--unified=3",
+                        "--",
+                        p
+                    ],
+                ]
+                .concat()
+            );
+
+            let stage_file = split_cmdline(
+                &build_command_line(
+                    exe,
+                    &GitOp::StageFile {
+                        repo_rel: p.to_string(),
+                    },
+                )
+                .unwrap(),
+            );
+            assert_eq!(
+                stage_file,
+                [
+                    &EXPECTED_SAFE_PREFIX[..],
+                    &["-c", "core.hooksPath=NUL", "add", "--", p],
+                ]
+                .concat()
+            );
+
+            let stage_all_scoped = split_cmdline(
+                &build_command_line(
+                    exe,
+                    &GitOp::StageAll {
+                        scope_rel: Some(p.to_string()),
+                    },
+                )
+                .unwrap(),
+            );
+            assert_eq!(
+                stage_all_scoped,
+                [
+                    &EXPECTED_SAFE_PREFIX[..],
+                    &["-c", "core.hooksPath=NUL", "add", "-A", "--", p],
+                ]
+                .concat()
+            );
+
+            let unstage_file = split_cmdline(
+                &build_command_line(
+                    exe,
+                    &GitOp::UnstageFile {
+                        repo_rel: p.to_string(),
+                        initial: false,
+                    },
+                )
+                .unwrap(),
+            );
+            assert_eq!(
+                unstage_file,
+                [
+                    &EXPECTED_SAFE_PREFIX[..],
+                    &["-c", "core.hooksPath=NUL", "reset", "HEAD", "--", p],
+                ]
+                .concat()
+            );
+
+            let unstage_file_initial = split_cmdline(
+                &build_command_line(
+                    exe,
+                    &GitOp::UnstageFile {
+                        repo_rel: p.to_string(),
+                        initial: true,
+                    },
+                )
+                .unwrap(),
+            );
+            assert_eq!(
+                unstage_file_initial,
+                [
+                    &EXPECTED_SAFE_PREFIX[..],
+                    &["-c", "core.hooksPath=NUL", "rm", "--cached", "--", p],
+                ]
+                .concat()
+            );
+
+            let unstage_all_scoped = split_cmdline(
+                &build_command_line(
+                    exe,
+                    &GitOp::UnstageAll {
+                        scope_rel: Some(p.to_string()),
+                        initial: false,
+                    },
+                )
+                .unwrap(),
+            );
+            assert_eq!(
+                unstage_all_scoped,
+                [
+                    &EXPECTED_SAFE_PREFIX[..],
+                    &["-c", "core.hooksPath=NUL", "reset", "HEAD", "--", p],
+                ]
+                .concat()
+            );
+
+            let unstage_all_scoped_initial = split_cmdline(
+                &build_command_line(
+                    exe,
+                    &GitOp::UnstageAll {
+                        scope_rel: Some(p.to_string()),
+                        initial: true,
+                    },
+                )
+                .unwrap(),
+            );
+            assert_eq!(
+                unstage_all_scoped_initial,
+                [
+                    &EXPECTED_SAFE_PREFIX[..],
+                    &["-c", "core.hooksPath=NUL", "rm", "--cached", "-r", "--", p],
+                ]
+                .concat()
+            );
+        }
+
+        // scope_rel = None の一括操作
+        assert_eq!(
+            split_cmdline(&build_command_line(exe, &GitOp::StageAll { scope_rel: None }).unwrap()),
+            [
+                &EXPECTED_SAFE_PREFIX[..],
+                &["-c", "core.hooksPath=NUL", "add", "-A"],
+            ]
+            .concat()
+        );
+        assert_eq!(
+            split_cmdline(
+                &build_command_line(
+                    exe,
+                    &GitOp::UnstageAll {
+                        scope_rel: None,
+                        initial: false,
+                    },
+                )
+                .unwrap()
+            ),
+            [
+                &EXPECTED_SAFE_PREFIX[..],
+                &["-c", "core.hooksPath=NUL", "reset", "HEAD"],
+            ]
+            .concat()
+        );
+        assert_eq!(
+            split_cmdline(
+                &build_command_line(
+                    exe,
+                    &GitOp::UnstageAll {
+                        scope_rel: None,
+                        initial: true,
+                    },
+                )
+                .unwrap()
+            ),
+            [
+                &EXPECTED_SAFE_PREFIX[..],
+                &[
+                    "-c",
+                    "core.hooksPath=NUL",
+                    "rm",
+                    "--cached",
+                    "-r",
+                    "--",
+                    "."
+                ],
+            ]
+            .concat()
+        );
+    }
+
+    /// GP10: `Commit` のコマンドライン引数・引用符往復・不正メッセージ拒否を検証する。
+    #[test]
+    fn gp10_commit_command_line_and_validation() {
+        let exe = Path::new(EXPECTED_SAFE_PREFIX[0]);
+        let commit_op = GitOp::Commit {
+            message: "ok".into(),
+        };
+        assert_eq!(output_cap(&commit_op), CAP_REV_PARSE);
+        assert!(merge_stderr(&commit_op));
+
+        let max_jp = "あ".repeat(500);
+        let valid_cases = [
+            ("initial commit", "initial commit"),
+            ("  trimmed message  ", "trimmed message"),
+            ("日本語メッセージ 修正 #23", "日本語メッセージ 修正 #23"),
+            (
+                r#"quote "inside" and \backslash\"#,
+                r#"quote "inside" and \backslash\"#,
+            ),
+            ("-leading-dash-msg", "-leading-dash-msg"),
+            (max_jp.as_str(), max_jp.as_str()),
+        ];
+        for (raw, expected) in valid_cases {
+            assert!(validate_commit_message(raw), "should accept {raw:?}");
+            let argv = split_cmdline(
+                &build_command_line(
+                    exe,
+                    &GitOp::Commit {
+                        message: raw.to_string(),
+                    },
+                )
+                .unwrap(),
+            );
+            assert_eq!(
+                argv,
+                [
+                    &EXPECTED_SAFE_PREFIX[..],
+                    &[
+                        "-c",
+                        "core.hooksPath=NUL",
+                        "-c",
+                        "core.editor=true",
+                        "-c",
+                        "commit.gpgsign=false",
+                        "commit",
+                        "--no-edit",
+                        "-m",
+                        expected,
+                    ],
+                ]
+                .concat(),
+                "round-trip failed for {raw:?}"
+            );
+        }
+
+        let too_long_ascii = "a".repeat(501);
+        let too_long_jp = "あ".repeat(501);
+        let invalid_cases = [
+            "",
+            "   \t  ",
+            "line1\nline2",
+            "line1\rline2",
+            "line1\r\nline2",
+            "has\0nul",
+            too_long_ascii.as_str(),
+            too_long_jp.as_str(),
+        ];
+        let runner = Win32GitRunner::new();
+        let cancel = AtomicBool::new(false);
+        let non_existent = Path::new(r"C:\ulide-no-such-repo-dir-gp10");
+        for bad in invalid_cases {
+            assert!(!validate_commit_message(bad), "should reject {bad:?}");
+            let op = GitOp::Commit {
+                message: bad.to_string(),
+            };
+            assert_eq!(
+                build_command_line(exe, &op).unwrap_err(),
+                GitError::Failed(ERROR_INVALID_PARAMETER.0)
+            );
+            assert_eq!(
+                runner
+                    .run(non_existent, &op, Duration::from_secs(5), &cancel)
+                    .unwrap_err(),
+                GitError::Failed(ERROR_INVALID_PARAMETER.0)
+            );
+        }
+    }
+
+    /// GP11: ブランチ一覧・切替・作成のコマンドライン引数とブランチ名厳格検証を検証する。
+    #[test]
+    fn gp11_branch_command_lines_and_name_validation() {
+        let exe = Path::new(EXPECTED_SAFE_PREFIX[0]);
+
+        assert_eq!(output_cap(&GitOp::ListBranches), CAP_BRANCHES);
+        assert!(!merge_stderr(&GitOp::ListBranches));
+        assert_eq!(
+            output_cap(&GitOp::SwitchBranch {
+                name: "main".into()
+            }),
+            CAP_REV_PARSE
+        );
+        assert!(merge_stderr(&GitOp::SwitchBranch {
+            name: "main".into()
+        }));
+        assert_eq!(
+            output_cap(&GitOp::CreateBranch {
+                name: "feat".into()
+            }),
+            CAP_REV_PARSE
+        );
+        assert!(merge_stderr(&GitOp::CreateBranch {
+            name: "feat".into()
+        }));
+
+        assert_eq!(
+            split_cmdline(&build_command_line(exe, &GitOp::ListBranches).unwrap()),
+            [
+                &EXPECTED_SAFE_PREFIX[..],
+                &[
+                    "for-each-ref",
+                    "--format=%(HEAD)%09%(refname:short)",
+                    "refs/heads",
+                ],
+            ]
+            .concat()
+        );
+
+        let max_len_name = "b".repeat(255);
+        for ok in [
+            "main",
+            "feature/unit-23",
+            "release/v0.3.0",
+            "fix_123",
+            "日本語-branch",
+            "a@b",
+            max_len_name.as_str(),
+        ] {
+            assert!(validate_branch_name(ok), "should accept {ok:?}");
+            assert_eq!(
+                split_cmdline(
+                    &build_command_line(
+                        exe,
+                        &GitOp::SwitchBranch {
+                            name: ok.to_string(),
+                        },
+                    )
+                    .unwrap()
+                ),
+                [
+                    &EXPECTED_SAFE_PREFIX[..],
+                    &["-c", "core.hooksPath=NUL", "checkout", ok],
+                ]
+                .concat()
+            );
+            assert_eq!(
+                split_cmdline(
+                    &build_command_line(
+                        exe,
+                        &GitOp::CreateBranch {
+                            name: ok.to_string(),
+                        },
+                    )
+                    .unwrap()
+                ),
+                [
+                    &EXPECTED_SAFE_PREFIX[..],
+                    &["-c", "core.hooksPath=NUL", "checkout", "-b", ok],
+                ]
+                .concat()
+            );
+        }
+
+        let too_long_name = "b".repeat(256);
+        let invalid_names = [
+            "",
+            "@",
+            "-f",
+            "--",
+            "-b",
+            "/leading",
+            "trailing/",
+            "a//b",
+            ".hidden",
+            "trailing.",
+            "a/.hidden",
+            "a..b",
+            "a@{0}",
+            "a.lock",
+            "a/b.lock",
+            "a/b.lock/c",
+            "has space",
+            "has\ttab",
+            "has\u{3000}zenkaku",
+            "has\0nul",
+            "has\x1fctrl",
+            "has\x7fdel",
+            "a~1",
+            "a^2",
+            "a:b",
+            "a?b",
+            "a*b",
+            "a[0]",
+            r"a\b",
+            too_long_name.as_str(),
+        ];
+        let runner = Win32GitRunner::new();
+        let cancel = AtomicBool::new(false);
+        let non_existent = Path::new(r"C:\ulide-no-such-repo-dir-gp11");
+        for bad in invalid_names {
+            assert!(!validate_branch_name(bad), "should reject {bad:?}");
+            for op in [
+                GitOp::SwitchBranch {
+                    name: bad.to_string(),
+                },
+                GitOp::CreateBranch {
+                    name: bad.to_string(),
+                },
+            ] {
+                assert_eq!(
+                    build_command_line(exe, &op).unwrap_err(),
+                    GitError::Failed(ERROR_INVALID_PARAMETER.0),
+                    "build_command_line should reject {op:?}"
+                );
+                assert_eq!(
+                    runner
+                        .run(non_existent, &op, Duration::from_secs(5), &cancel)
+                        .unwrap_err(),
+                    GitError::Failed(ERROR_INVALID_PARAMETER.0),
+                    "runner.run should reject before spawn for {op:?}"
+                );
+            }
+        }
+    }
+
+    /// GP12: `StageFile` / `StageAll` / `UnstageFile` / `UnstageAll` / スコープ別差分の不正パス拒否を検証する。
+    #[test]
+    fn gp12_stage_unstage_rejects_invalid_paths() {
+        let exe = Path::new(EXPECTED_SAFE_PREFIX[0]);
+        let runner = Win32GitRunner::new();
+        let cancel = AtomicBool::new(false);
+        let non_existent = Path::new(r"C:\ulide-no-such-repo-dir-gp12");
+
+        let invalid_paths = [
+            "",
+            "../escape",
+            "a/../b",
+            "..",
+            r"a\..\b",
+            "/abs",
+            r"\abs",
+            "C:foo",
+            r"C:\foo",
+            "a\0b",
+        ];
+        for bad in invalid_paths {
+            for op in [
+                GitOp::DiffUnifiedStaged {
+                    repo_rel: bad.to_string(),
+                },
+                GitOp::DiffUnifiedUnstaged {
+                    repo_rel: bad.to_string(),
+                },
+                GitOp::StageFile {
+                    repo_rel: bad.to_string(),
+                },
+                GitOp::StageAll {
+                    scope_rel: Some(bad.to_string()),
+                },
+                GitOp::UnstageFile {
+                    repo_rel: bad.to_string(),
+                    initial: false,
+                },
+                GitOp::UnstageFile {
+                    repo_rel: bad.to_string(),
+                    initial: true,
+                },
+                GitOp::UnstageAll {
+                    scope_rel: Some(bad.to_string()),
+                    initial: false,
+                },
+                GitOp::UnstageAll {
+                    scope_rel: Some(bad.to_string()),
+                    initial: true,
+                },
+            ] {
+                assert_eq!(
+                    build_command_line(exe, &op).unwrap_err(),
+                    GitError::Failed(ERROR_INVALID_PARAMETER.0),
+                    "build_command_line should reject {op:?}"
+                );
+                assert_eq!(
+                    runner
+                        .run(non_existent, &op, Duration::from_secs(5), &cancel)
+                        .unwrap_err(),
+                    GitError::Failed(ERROR_INVALID_PARAMETER.0),
+                    "runner.run should reject before spawn for {op:?}"
+                );
+            }
+        }
+    }
+
+    /// GP13: 実 `git` リポジトリで初期コミット前アンステージ・フック無効化・ステージ/作業差分・コミット・ブランチ操作を一貫検証する。
+    #[test]
+    fn gp13_real_git_stage_unstage_commit_and_branch_flow() {
+        let Some(git_exe) = resolve_git_exe() else {
+            return;
+        };
+        let tmp = TempDir::new("gp13");
+        let empty_cfg = tmp.path().join("empty.gitconfig");
+        fs::write(&empty_cfg, b"").unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("sub")).unwrap();
+
+        run_git_isolated(&git_exe, &repo, &empty_cfg, &["init"]);
+        run_git_isolated(
+            &git_exe,
+            &repo,
+            &empty_cfg,
+            &["config", "user.name", "ULIDE Test"],
+        );
+        run_git_isolated(
+            &git_exe,
+            &repo,
+            &empty_cfg,
+            &["config", "user.email", "test@example.invalid"],
+        );
+        run_git_isolated(
+            &git_exe,
+            &repo,
+            &empty_cfg,
+            &["config", "core.autocrlf", "false"],
+        );
+
+        // 既定フック + カスタム core.hooksPath の両方に失敗フックを仕掛け、全書き込み操作で無視されることを確かめる。
+        let hook_dir = repo.join(".git").join("hooks");
+        fs::create_dir_all(&hook_dir).unwrap();
+        fs::write(
+            hook_dir.join("pre-commit"),
+            "#!/bin/sh\necho RAN > pre_commit_hook_ran.txt\nexit 1\n",
+        )
+        .unwrap();
+        fs::write(
+            hook_dir.join("post-checkout"),
+            "#!/bin/sh\necho RAN > post_checkout_hook_ran.txt\nexit 1\n",
+        )
+        .unwrap();
+        let custom_hooks = repo.join("custom-hooks");
+        fs::create_dir_all(&custom_hooks).unwrap();
+        fs::write(
+            custom_hooks.join("pre-commit"),
+            "#!/bin/sh\necho RAN > custom_pre_commit_ran.txt\nexit 1\n",
+        )
+        .unwrap();
+        run_git_isolated(
+            &git_exe,
+            &repo,
+            &empty_cfg,
+            &["config", "core.hooksPath", "custom-hooks"],
+        );
+
+        let cancel = AtomicBool::new(false);
+        let timeout = Duration::from_secs(5);
+        let run = |op: &GitOp| {
+            run_op_with_env(&repo, op, isolated_git_env(&empty_cfg), timeout, &cancel)
+                .expect("run_op_with_env")
+        };
+
+        // --- 1) 初期コミット前（unborn HEAD）のステージ／アンステージ ---
+        fs::write(repo.join("first.txt"), "v1\n").unwrap();
+        fs::write(repo.join("sub").join("second.txt"), "s1\n").unwrap();
+
+        let stg = run(&GitOp::StageFile {
+            repo_rel: "first.txt".into(),
+        });
+        assert_eq!(stg.exit_code, 0);
+
+        let st = run(&GitOp::Status);
+        assert_eq!(st.exit_code, 0);
+        let st_txt = String::from_utf8_lossy(&st.stdout);
+        assert!(st_txt.contains("1 A. "), "expected staged A.: {st_txt:?}");
+
+        // 初期コミット前アンステージ（rm --cached）
+        let unstg_init = run(&GitOp::UnstageFile {
+            repo_rel: "first.txt".into(),
+            initial: true,
+        });
+        assert_eq!(unstg_init.exit_code, 0);
+        assert_eq!(fs::read_to_string(repo.join("first.txt")).unwrap(), "v1\n");
+        let st = run(&GitOp::Status);
+        let st_txt = String::from_utf8_lossy(&st.stdout);
+        assert!(
+            st_txt.contains("? first.txt"),
+            "expected untracked first.txt after initial unstage: {st_txt:?}"
+        );
+
+        // 一括ステージ → サブフォルダ限定初期アンステージ → 全初期アンステージ → 再ステージ → 初回コミット
+        assert_eq!(run(&GitOp::StageAll { scope_rel: None }).exit_code, 0);
+        assert_eq!(
+            run(&GitOp::UnstageAll {
+                scope_rel: Some("sub".into()),
+                initial: true,
+            })
+            .exit_code,
+            0
+        );
+        let st_txt = String::from_utf8_lossy(&run(&GitOp::Status).stdout).into_owned();
+        assert!(st_txt.contains("1 A. ") && st_txt.contains("first.txt"));
+        assert!(st_txt.contains("? sub/"));
+
+        assert_eq!(
+            run(&GitOp::UnstageAll {
+                scope_rel: None,
+                initial: true,
+            })
+            .exit_code,
+            0
+        );
+        assert_eq!(run(&GitOp::StageAll { scope_rel: None }).exit_code, 0);
+
+        let commit1 = run(&GitOp::Commit {
+            message: "  initial commit 日本語  ".into(),
+        });
+        assert_eq!(
+            commit1.exit_code,
+            0,
+            "commit1 failed: {}",
+            String::from_utf8_lossy(&commit1.stdout)
+        );
+        assert!(!repo.join("pre_commit_hook_ran.txt").exists());
+        assert!(!repo.join("custom_pre_commit_ran.txt").exists());
+
+        // --- 2) DiffUnifiedStaged / DiffUnifiedUnstaged と通常アンステージ ---
+        fs::write(repo.join("first.txt"), "v2-staged\n").unwrap();
+        assert_eq!(
+            run(&GitOp::StageFile {
+                repo_rel: "first.txt".into(),
+            })
+            .exit_code,
+            0
+        );
+        fs::write(repo.join("first.txt"), "v3-worktree\n").unwrap();
+
+        let d_staged = run(&GitOp::DiffUnifiedStaged {
+            repo_rel: "first.txt".into(),
+        });
+        assert_eq!(d_staged.exit_code, 0);
+        let d_staged_txt = String::from_utf8_lossy(&d_staged.stdout);
+        assert!(d_staged_txt.contains("-v1\n"), "staged: {d_staged_txt:?}");
+        assert!(
+            d_staged_txt.contains("+v2-staged\n"),
+            "staged: {d_staged_txt:?}"
+        );
+        assert!(
+            !d_staged_txt.contains("v3-worktree"),
+            "staged should not include unstaged worktree edit: {d_staged_txt:?}"
+        );
+
+        let d_unstaged = run(&GitOp::DiffUnifiedUnstaged {
+            repo_rel: "first.txt".into(),
+        });
+        assert_eq!(d_unstaged.exit_code, 0);
+        let d_unstaged_txt = String::from_utf8_lossy(&d_unstaged.stdout);
+        assert!(
+            d_unstaged_txt.contains("-v2-staged\n"),
+            "unstaged: {d_unstaged_txt:?}"
+        );
+        assert!(
+            d_unstaged_txt.contains("+v3-worktree\n"),
+            "unstaged: {d_unstaged_txt:?}"
+        );
+
+        // 通常アンステージ（reset HEAD）でステージ差分が空になること
+        assert_eq!(
+            run(&GitOp::UnstageFile {
+                repo_rel: "first.txt".into(),
+                initial: false,
+            })
+            .exit_code,
+            0
+        );
+        let d_staged_after = run(&GitOp::DiffUnifiedStaged {
+            repo_rel: "first.txt".into(),
+        });
+        assert_eq!(d_staged_after.exit_code, 0);
+        assert!(d_staged_after.stdout.is_empty());
+
+        // サブフォルダ一括ステージ・通常一括アンステージ・2 回目コミット
+        fs::write(repo.join("sub").join("second.txt"), "s2\n").unwrap();
+        assert_eq!(
+            run(&GitOp::StageAll {
+                scope_rel: Some("sub".into()),
+            })
+            .exit_code,
+            0
+        );
+        let d_sub_staged = run(&GitOp::DiffUnifiedStaged {
+            repo_rel: "sub/second.txt".into(),
+        });
+        assert!(String::from_utf8_lossy(&d_sub_staged.stdout).contains("+s2\n"));
+        assert!(
+            run(&GitOp::DiffUnifiedStaged {
+                repo_rel: "first.txt".into(),
+            })
+            .stdout
+            .is_empty()
+        );
+        assert_eq!(
+            run(&GitOp::UnstageAll {
+                scope_rel: None,
+                initial: false,
+            })
+            .exit_code,
+            0
+        );
+        assert_eq!(run(&GitOp::StageAll { scope_rel: None }).exit_code, 0);
+        assert_eq!(
+            run(&GitOp::Commit {
+                message: "second commit".into(),
+            })
+            .exit_code,
+            0
+        );
+
+        // --- 3) ListBranches / CreateBranch / SwitchBranch ---
+        let list1 = run(&GitOp::ListBranches);
+        assert_eq!(list1.exit_code, 0);
+        let list1_txt = String::from_utf8(list1.stdout).unwrap();
+        let initial_branch = list1_txt
+            .lines()
+            .find_map(|l| l.strip_prefix("*\t"))
+            .expect("current branch line starting with '*\\t'")
+            .to_string();
+        assert!(!initial_branch.is_empty());
+
+        let create = run(&GitOp::CreateBranch {
+            name: "feature/unit-23".into(),
+        });
+        assert_eq!(
+            create.exit_code,
+            0,
+            "create branch failed: {}",
+            String::from_utf8_lossy(&create.stdout)
+        );
+        assert!(!repo.join("post_checkout_hook_ran.txt").exists());
+
+        let list2 = run(&GitOp::ListBranches);
+        assert_eq!(list2.exit_code, 0);
+        let list2_txt = String::from_utf8(list2.stdout).unwrap();
+        assert!(
+            list2_txt.lines().any(|l| l == "*\tfeature/unit-23"),
+            "list2: {list2_txt:?}"
+        );
+        assert!(
+            list2_txt
+                .lines()
+                .any(|l| l == format!(" \t{initial_branch}")),
+            "list2: {list2_txt:?}"
+        );
+
+        let switch = run(&GitOp::SwitchBranch {
+            name: initial_branch.clone(),
+        });
+        assert_eq!(
+            switch.exit_code,
+            0,
+            "switch branch failed: {}",
+            String::from_utf8_lossy(&switch.stdout)
+        );
+        assert!(!repo.join("post_checkout_hook_ran.txt").exists());
+
+        let list3 = run(&GitOp::ListBranches);
+        assert_eq!(list3.exit_code, 0);
+        let list3_txt = String::from_utf8(list3.stdout).unwrap();
+        assert!(
+            list3_txt
+                .lines()
+                .any(|l| l == format!("*\t{initial_branch}")),
+            "list3: {list3_txt:?}"
+        );
+    }
+
+    /// GP14: stderr 合流により、作成者未設定での `Commit` 失敗および未コミット競合での `SwitchBranch` 失敗が
+    /// 非 0 終了コード＋診断テキスト付きで返り、未コミットファイルが破壊されないことを検証する。
+    #[test]
+    fn gp14_stderr_merge_reports_commit_identity_and_checkout_conflict() {
+        let Some(git_exe) = resolve_git_exe() else {
+            return;
+        };
+        let tmp = TempDir::new("gp14");
+        let empty_cfg = tmp.path().join("empty.gitconfig");
+        fs::write(&empty_cfg, b"").unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        run_git_isolated(&git_exe, &repo, &empty_cfg, &["init"]);
+        run_git_isolated(
+            &git_exe,
+            &repo,
+            &empty_cfg,
+            &["config", "core.autocrlf", "false"],
+        );
+        // OS のホスト名・アカウント名から自動補完されないように明示して、環境非依存に未設定失敗を再現する。
+        run_git_isolated(
+            &git_exe,
+            &repo,
+            &empty_cfg,
+            &["config", "user.useConfigOnly", "true"],
+        );
+
+        let cancel = AtomicBool::new(false);
+        let timeout = Duration::from_secs(5);
+        let run = |op: &GitOp| {
+            run_op_with_env(&repo, op, isolated_git_env(&empty_cfg), timeout, &cancel)
+                .expect("run_op_with_env")
+        };
+
+        // 1) user.name / user.email 未設定での Commit 失敗が stderr 合流で診断テキストを返すこと
+        fs::write(repo.join("a.txt"), "base\n").unwrap();
+        assert_eq!(
+            run(&GitOp::StageFile {
+                repo_rel: "a.txt".into(),
+            })
+            .exit_code,
+            0
+        );
+        let fail_commit = run(&GitOp::Commit {
+            message: "no identity".into(),
+        });
+        assert_ne!(
+            fail_commit.exit_code, 0,
+            "commit without identity must fail"
+        );
+        let commit_diag = String::from_utf8_lossy(&fail_commit.stdout);
+        let commit_diag_lc = commit_diag.to_ascii_lowercase();
+        assert!(
+            commit_diag_lc.contains("author identity")
+                || commit_diag_lc.contains("user.name")
+                || commit_diag_lc.contains("user.email")
+                || commit_diag_lc.contains("tell me who you are"),
+            "expected identity diagnostic in merged stdout, got: {commit_diag:?}"
+        );
+
+        // 2) 未コミット競合での SwitchBranch 失敗が診断テキストを返し、作業ファイルを破壊しないこと
+        run_git_isolated(
+            &git_exe,
+            &repo,
+            &empty_cfg,
+            &["config", "user.name", "ULIDE Test"],
+        );
+        run_git_isolated(
+            &git_exe,
+            &repo,
+            &empty_cfg,
+            &["config", "user.email", "test@example.invalid"],
+        );
+        assert_eq!(
+            run(&GitOp::Commit {
+                message: "initial".into(),
+            })
+            .exit_code,
+            0
+        );
+        let list_txt = String::from_utf8(run(&GitOp::ListBranches).stdout).unwrap();
+        let initial_branch = list_txt
+            .lines()
+            .find_map(|l| l.strip_prefix("*\t"))
+            .expect("initial branch")
+            .to_string();
+
+        assert_eq!(
+            run(&GitOp::CreateBranch {
+                name: "other".into(),
+            })
+            .exit_code,
+            0
+        );
+        fs::write(repo.join("a.txt"), "other-branch-content\n").unwrap();
+        assert_eq!(
+            run(&GitOp::StageFile {
+                repo_rel: "a.txt".into(),
+            })
+            .exit_code,
+            0
+        );
+        assert_eq!(
+            run(&GitOp::Commit {
+                message: "other commit".into(),
+            })
+            .exit_code,
+            0
+        );
+
+        assert_eq!(
+            run(&GitOp::SwitchBranch {
+                name: initial_branch,
+            })
+            .exit_code,
+            0
+        );
+        assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "base\n");
+
+        // 作業ツリーに未コミットの競合変更を置く
+        fs::write(repo.join("a.txt"), "local-uncommitted-edit\n").unwrap();
+        let fail_switch = run(&GitOp::SwitchBranch {
+            name: "other".into(),
+        });
+        assert_ne!(
+            fail_switch.exit_code, 0,
+            "switch with conflicting uncommitted change must fail"
+        );
+        let switch_diag = String::from_utf8_lossy(&fail_switch.stdout);
+        let switch_diag_lc = switch_diag.to_ascii_lowercase();
+        assert!(
+            switch_diag_lc.contains("would be overwritten")
+                || switch_diag_lc.contains("local changes"),
+            "expected checkout conflict diagnostic in merged stdout, got: {switch_diag:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "local-uncommitted-edit\n",
+            "uncommitted file must remain untouched on failed checkout"
+        );
     }
 }

@@ -14,7 +14,7 @@ use crate::ui::{
 use crate::watch::{FsWatch, WatchEvent, WatchFilter, WatchId, WatchSink};
 use crate::{ErrorKind, PlatformError};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -3201,6 +3201,7 @@ type FakeDiscardHook = dyn Fn(&Path, &str) + Send + Sync;
 
 struct FakeGitRunnerState {
     calls: Vec<(PathBuf, GitOp)>,
+    queued: VecDeque<Result<GitOutput, GitError>>,
     rev_parse: Result<GitOutput, GitError>,
     rev_parse_by_cwd: HashMap<PathBuf, Result<GitOutput, GitError>>,
     status: Result<GitOutput, GitError>,
@@ -3212,6 +3213,22 @@ struct FakeGitRunnerState {
     discards: HashMap<String, Result<GitOutput, GitError>>,
     default_discard: Result<GitOutput, GitError>,
     discard_hook: Option<Arc<FakeDiscardHook>>,
+    unified_staged_diffs: HashMap<String, Result<GitOutput, GitError>>,
+    default_unified_staged_diff: Result<GitOutput, GitError>,
+    unified_unstaged_diffs: HashMap<String, Result<GitOutput, GitError>>,
+    default_unified_unstaged_diff: Result<GitOutput, GitError>,
+    stage_results: HashMap<String, Result<GitOutput, GitError>>,
+    default_stage: Result<GitOutput, GitError>,
+    stage_all: Result<GitOutput, GitError>,
+    unstage_results: HashMap<String, Result<GitOutput, GitError>>,
+    default_unstage: Result<GitOutput, GitError>,
+    unstage_all: Result<GitOutput, GitError>,
+    commit_result: Result<GitOutput, GitError>,
+    list_branches: Result<GitOutput, GitError>,
+    switch_branches: HashMap<String, Result<GitOutput, GitError>>,
+    default_switch_branch: Result<GitOutput, GitError>,
+    create_branches: HashMap<String, Result<GitOutput, GitError>>,
+    default_create_branch: Result<GitOutput, GitError>,
     handler: Option<Arc<FakeGitHandler>>,
 }
 
@@ -3224,6 +3241,7 @@ impl Default for FakeGitRunnerState {
         });
         Self {
             calls: Vec::new(),
+            queued: VecDeque::new(),
             rev_parse: not_repo.clone(),
             rev_parse_by_cwd: HashMap::new(),
             status: not_repo,
@@ -3235,6 +3253,22 @@ impl Default for FakeGitRunnerState {
             discards: HashMap::new(),
             default_discard: Ok(GitOutput::ok(Vec::new())),
             discard_hook: None,
+            unified_staged_diffs: HashMap::new(),
+            default_unified_staged_diff: Ok(GitOutput::ok(Vec::new())),
+            unified_unstaged_diffs: HashMap::new(),
+            default_unified_unstaged_diff: Ok(GitOutput::ok(Vec::new())),
+            stage_results: HashMap::new(),
+            default_stage: Ok(GitOutput::ok(Vec::new())),
+            stage_all: Ok(GitOutput::ok(Vec::new())),
+            unstage_results: HashMap::new(),
+            default_unstage: Ok(GitOutput::ok(Vec::new())),
+            unstage_all: Ok(GitOutput::ok(Vec::new())),
+            commit_result: Ok(GitOutput::ok(Vec::new())),
+            list_branches: Ok(GitOutput::ok(Vec::new())),
+            switch_branches: HashMap::new(),
+            default_switch_branch: Ok(GitOutput::ok(Vec::new())),
+            create_branches: HashMap::new(),
+            default_create_branch: Ok(GitOutput::ok(Vec::new())),
             handler: None,
         }
     }
@@ -3343,9 +3377,117 @@ impl FakeGitRunner {
         self.st().discard_hook = None;
     }
 
-    /// すべての操作を `Err(GitError::NotInstalled)` に設定する（個別登録・ハンドラも解除）。
+    /// 次の呼び出しから順に消費される FIFO 応答を積む（単位 #23）。
+    pub fn push_response(&self, res: Result<GitOutput, GitError>) {
+        self.st().queued.push_back(res);
+    }
+
+    /// 特定の `repo_rel` に対する `GitOp::DiffUnifiedStaged` 応答を設定する（単位 #23）。
+    pub fn set_unified_staged_diff(
+        &self,
+        repo_rel: impl Into<String>,
+        res: Result<GitOutput, GitError>,
+    ) {
+        self.st().unified_staged_diffs.insert(repo_rel.into(), res);
+    }
+
+    /// 個別未登録のパスに対する `GitOp::DiffUnifiedStaged` の既定応答を設定する（単位 #23）。
+    pub fn set_default_unified_staged_diff(&self, res: Result<GitOutput, GitError>) {
+        self.st().default_unified_staged_diff = res;
+    }
+
+    /// 特定の `repo_rel` に対する `GitOp::DiffUnifiedUnstaged` 応答を設定する（単位 #23）。
+    pub fn set_unified_unstaged_diff(
+        &self,
+        repo_rel: impl Into<String>,
+        res: Result<GitOutput, GitError>,
+    ) {
+        self.st()
+            .unified_unstaged_diffs
+            .insert(repo_rel.into(), res);
+    }
+
+    /// 個別未登録のパスに対する `GitOp::DiffUnifiedUnstaged` の既定応答を設定する（単位 #23）。
+    pub fn set_default_unified_unstaged_diff(&self, res: Result<GitOutput, GitError>) {
+        self.st().default_unified_unstaged_diff = res;
+    }
+
+    /// 特定の `repo_rel` に対する `GitOp::StageFile` 応答を設定する（単位 #23）。
+    pub fn set_stage_result(&self, repo_rel: impl Into<String>, res: Result<GitOutput, GitError>) {
+        self.st().stage_results.insert(repo_rel.into(), res);
+    }
+
+    /// 個別未登録のパスに対する `GitOp::StageFile` の既定応答を設定する（単位 #23）。
+    pub fn set_default_stage_result(&self, res: Result<GitOutput, GitError>) {
+        self.st().default_stage = res;
+    }
+
+    /// `GitOp::StageAll` の応答を設定する（単位 #23）。
+    pub fn set_stage_all_result(&self, res: Result<GitOutput, GitError>) {
+        self.st().stage_all = res;
+    }
+
+    /// 特定の `repo_rel` に対する `GitOp::UnstageFile` 応答を設定する（単位 #23）。
+    pub fn set_unstage_result(
+        &self,
+        repo_rel: impl Into<String>,
+        res: Result<GitOutput, GitError>,
+    ) {
+        self.st().unstage_results.insert(repo_rel.into(), res);
+    }
+
+    /// 個別未登録のパスに対する `GitOp::UnstageFile` の既定応答を設定する（単位 #23）。
+    pub fn set_default_unstage_result(&self, res: Result<GitOutput, GitError>) {
+        self.st().default_unstage = res;
+    }
+
+    /// `GitOp::UnstageAll` の応答を設定する（単位 #23）。
+    pub fn set_unstage_all_result(&self, res: Result<GitOutput, GitError>) {
+        self.st().unstage_all = res;
+    }
+
+    /// `GitOp::Commit` の応答を設定する（単位 #23）。
+    pub fn set_commit_result(&self, res: Result<GitOutput, GitError>) {
+        self.st().commit_result = res;
+    }
+
+    /// `GitOp::ListBranches` の応答を設定する（単位 #23）。
+    pub fn set_list_branches(&self, res: Result<GitOutput, GitError>) {
+        self.st().list_branches = res;
+    }
+
+    /// 特定のブランチ名に対する `GitOp::SwitchBranch` 応答を設定する（単位 #23）。
+    pub fn set_switch_branch_result(
+        &self,
+        name: impl Into<String>,
+        res: Result<GitOutput, GitError>,
+    ) {
+        self.st().switch_branches.insert(name.into(), res);
+    }
+
+    /// 個別未登録のブランチ名に対する `GitOp::SwitchBranch` の既定応答を設定する（単位 #23）。
+    pub fn set_default_switch_branch_result(&self, res: Result<GitOutput, GitError>) {
+        self.st().default_switch_branch = res;
+    }
+
+    /// 特定のブランチ名に対する `GitOp::CreateBranch` 応答を設定する（単位 #23）。
+    pub fn set_create_branch_result(
+        &self,
+        name: impl Into<String>,
+        res: Result<GitOutput, GitError>,
+    ) {
+        self.st().create_branches.insert(name.into(), res);
+    }
+
+    /// 個別未登録のブランチ名に対する `GitOp::CreateBranch` の既定応答を設定する（単位 #23）。
+    pub fn set_default_create_branch_result(&self, res: Result<GitOutput, GitError>) {
+        self.st().default_create_branch = res;
+    }
+
+    /// すべての操作を `Err(GitError::NotInstalled)` に設定する（個別登録・キュー・ハンドラも解除）。
     pub fn set_not_installed(&self) {
         let mut st = self.st();
+        st.queued.clear();
         st.rev_parse = Err(GitError::NotInstalled);
         st.rev_parse_by_cwd.clear();
         st.status = Err(GitError::NotInstalled);
@@ -3357,6 +3499,22 @@ impl FakeGitRunner {
         st.discards.clear();
         st.default_discard = Err(GitError::NotInstalled);
         st.discard_hook = None;
+        st.unified_staged_diffs.clear();
+        st.default_unified_staged_diff = Err(GitError::NotInstalled);
+        st.unified_unstaged_diffs.clear();
+        st.default_unified_unstaged_diff = Err(GitError::NotInstalled);
+        st.stage_results.clear();
+        st.default_stage = Err(GitError::NotInstalled);
+        st.stage_all = Err(GitError::NotInstalled);
+        st.unstage_results.clear();
+        st.default_unstage = Err(GitError::NotInstalled);
+        st.unstage_all = Err(GitError::NotInstalled);
+        st.commit_result = Err(GitError::NotInstalled);
+        st.list_branches = Err(GitError::NotInstalled);
+        st.switch_branches.clear();
+        st.default_switch_branch = Err(GitError::NotInstalled);
+        st.create_branches.clear();
+        st.default_create_branch = Err(GitError::NotInstalled);
         st.handler = None;
     }
 
@@ -3391,6 +3549,8 @@ impl GitRunner for FakeGitRunner {
                 (Some(h), None, None)
             } else if cancel.load(Ordering::Relaxed) {
                 (None, Some(Err(GitError::Cancelled)), None)
+            } else if let Some(res) = st.queued.pop_front() {
+                (None, Some(res), None)
             } else {
                 let (res, hook) = match op {
                     GitOp::RevParse => (
@@ -3434,6 +3594,52 @@ impl GitRunner for FakeGitRunner {
                         };
                         (res, hook)
                     }
+                    GitOp::DiffUnifiedStaged { repo_rel } => (
+                        st.unified_staged_diffs
+                            .get(repo_rel)
+                            .cloned()
+                            .unwrap_or_else(|| st.default_unified_staged_diff.clone()),
+                        None,
+                    ),
+                    GitOp::DiffUnifiedUnstaged { repo_rel } => (
+                        st.unified_unstaged_diffs
+                            .get(repo_rel)
+                            .cloned()
+                            .unwrap_or_else(|| st.default_unified_unstaged_diff.clone()),
+                        None,
+                    ),
+                    GitOp::StageFile { repo_rel } => (
+                        st.stage_results
+                            .get(repo_rel)
+                            .cloned()
+                            .unwrap_or_else(|| st.default_stage.clone()),
+                        None,
+                    ),
+                    GitOp::StageAll { .. } => (st.stage_all.clone(), None),
+                    GitOp::UnstageFile { repo_rel, .. } => (
+                        st.unstage_results
+                            .get(repo_rel)
+                            .cloned()
+                            .unwrap_or_else(|| st.default_unstage.clone()),
+                        None,
+                    ),
+                    GitOp::UnstageAll { .. } => (st.unstage_all.clone(), None),
+                    GitOp::Commit { .. } => (st.commit_result.clone(), None),
+                    GitOp::ListBranches => (st.list_branches.clone(), None),
+                    GitOp::SwitchBranch { name } => (
+                        st.switch_branches
+                            .get(name)
+                            .cloned()
+                            .unwrap_or_else(|| st.default_switch_branch.clone()),
+                        None,
+                    ),
+                    GitOp::CreateBranch { name } => (
+                        st.create_branches
+                            .get(name)
+                            .cloned()
+                            .unwrap_or_else(|| st.default_create_branch.clone()),
+                        None,
+                    ),
                 };
                 (None, Some(res), hook)
             }
@@ -3836,5 +4042,178 @@ mod git_tests {
             ),
             Err(GitError::NotInstalled)
         );
+    }
+
+    #[test]
+    fn fake_git_runner_supports_unit23_ops_and_queued_responses() {
+        let runner = FakeGitRunner::new();
+        let cancel = AtomicBool::new(false);
+        let timeout = Duration::from_secs(5);
+        let repo = PathBuf::from(r"C:\repo");
+
+        let all_ops = vec![
+            GitOp::DiffUnifiedStaged {
+                repo_rel: "src/a.rs".to_owned(),
+            },
+            GitOp::DiffUnifiedUnstaged {
+                repo_rel: "src/a.rs".to_owned(),
+            },
+            GitOp::StageFile {
+                repo_rel: "src/a.rs".to_owned(),
+            },
+            GitOp::StageAll {
+                scope_rel: Some("sub".to_owned()),
+            },
+            GitOp::UnstageFile {
+                repo_rel: "src/a.rs".to_owned(),
+                initial: true,
+            },
+            GitOp::UnstageAll {
+                scope_rel: None,
+                initial: false,
+            },
+            GitOp::Commit {
+                message: "feat: initial".to_owned(),
+            },
+            GitOp::ListBranches,
+            GitOp::SwitchBranch {
+                name: "dev".to_owned(),
+            },
+            GitOp::CreateBranch {
+                name: "feat/new".to_owned(),
+            },
+        ];
+
+        // 既定応答はすべて空の正常終了
+        for op in &all_ops {
+            assert_eq!(
+                runner.run(&repo, op, timeout, &cancel).unwrap(),
+                GitOutput::ok(Vec::new())
+            );
+        }
+        assert_eq!(runner.call_count(), all_ops.len());
+        assert_eq!(
+            runner.calls(),
+            all_ops
+                .iter()
+                .cloned()
+                .map(|op| (repo.clone(), op))
+                .collect::<Vec<_>>()
+        );
+
+        // 個別・既定応答と FIFO キューの設定
+        runner.set_unified_staged_diff("src/a.rs", Ok(GitOutput::ok(b"staged-diff")));
+        runner.set_unified_unstaged_diff("src/a.rs", Ok(GitOutput::ok(b"unstaged-diff")));
+        runner.set_stage_result("src/a.rs", Ok(GitOutput::ok(b"staged")));
+        runner.set_stage_all_result(Ok(GitOutput::ok(b"staged-all")));
+        runner.set_unstage_result("src/a.rs", Ok(GitOutput::ok(b"unstaged")));
+        runner.set_unstage_all_result(Ok(GitOutput::ok(b"unstaged-all")));
+        runner.set_commit_result(Ok(GitOutput::ok(b"[main abc1234] feat: initial\n")));
+        runner.set_list_branches(Ok(GitOutput::ok(b"*\tmain\n \tdev\n")));
+        runner.set_switch_branch_result("dev", Ok(GitOutput::ok(b"switched")));
+        runner.set_create_branch_result("feat/new", Ok(GitOutput::ok(b"created")));
+
+        assert_eq!(
+            runner
+                .run(&repo, &all_ops[0], timeout, &cancel)
+                .unwrap()
+                .stdout,
+            b"staged-diff"
+        );
+        assert_eq!(
+            runner
+                .run(&repo, &all_ops[1], timeout, &cancel)
+                .unwrap()
+                .stdout,
+            b"unstaged-diff"
+        );
+        assert_eq!(
+            runner
+                .run(&repo, &all_ops[2], timeout, &cancel)
+                .unwrap()
+                .stdout,
+            b"staged"
+        );
+        assert_eq!(
+            runner
+                .run(&repo, &all_ops[3], timeout, &cancel)
+                .unwrap()
+                .stdout,
+            b"staged-all"
+        );
+        assert_eq!(
+            runner
+                .run(&repo, &all_ops[4], timeout, &cancel)
+                .unwrap()
+                .stdout,
+            b"unstaged"
+        );
+        assert_eq!(
+            runner
+                .run(&repo, &all_ops[5], timeout, &cancel)
+                .unwrap()
+                .stdout,
+            b"unstaged-all"
+        );
+        assert_eq!(
+            runner
+                .run(&repo, &all_ops[6], timeout, &cancel)
+                .unwrap()
+                .stdout,
+            b"[main abc1234] feat: initial\n"
+        );
+        assert_eq!(
+            runner
+                .run(&repo, &all_ops[7], timeout, &cancel)
+                .unwrap()
+                .stdout,
+            b"*\tmain\n \tdev\n"
+        );
+        assert_eq!(
+            runner
+                .run(&repo, &all_ops[8], timeout, &cancel)
+                .unwrap()
+                .stdout,
+            b"switched"
+        );
+        assert_eq!(
+            runner
+                .run(&repo, &all_ops[9], timeout, &cancel)
+                .unwrap()
+                .stdout,
+            b"created"
+        );
+
+        // FIFO キューは応答マップより優先して消費される
+        runner.push_response(Ok(GitOutput::ok(b"queued-1")));
+        runner.push_response(Err(GitError::TimedOut));
+        assert_eq!(
+            runner
+                .run(&repo, &GitOp::ListBranches, timeout, &cancel)
+                .unwrap()
+                .stdout,
+            b"queued-1"
+        );
+        assert_eq!(
+            runner.run(&repo, &GitOp::ListBranches, timeout, &cancel),
+            Err(GitError::TimedOut)
+        );
+        assert_eq!(
+            runner
+                .run(&repo, &GitOp::ListBranches, timeout, &cancel)
+                .unwrap()
+                .stdout,
+            b"*\tmain\n \tdev\n"
+        );
+
+        // set_not_installed は全 10 バリアントとキューにも効く
+        runner.push_response(Ok(GitOutput::ok(b"stale")));
+        runner.set_not_installed();
+        for op in &all_ops {
+            assert_eq!(
+                runner.run(&repo, op, timeout, &cancel),
+                Err(GitError::NotInstalled)
+            );
+        }
     }
 }

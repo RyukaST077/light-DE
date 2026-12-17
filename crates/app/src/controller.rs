@@ -22,7 +22,10 @@ use ulide_core::close_flow::{Answer, Step, TabCloseFlow};
 use ulide_core::editor::Selection;
 use ulide_core::errlog::{ErrLog, Level, Record};
 use ulide_core::fileio::{Loaded, SaveDecision, SaveTarget, plan_save};
-use ulide_core::git::{ConflictChoice, UnifiedDiff, jump_line_list, resolve_conflict_edit};
+use ulide_core::git::{
+    BranchItem, ChangeKind, ChangeSection, ConflictChoice, DiffScope, UnifiedDiff, jump_line_list,
+    resolve_conflict_edit,
+};
 use ulide_core::settings::{LoadResult, Notice as SettingsNotice, Settings};
 use ulide_core::tabs::{Tab, TabId, TabView, Tabs};
 use ulide_core::{CoreError, EditCmd, EditOutcome, EditRejected, EditorState, Eol};
@@ -41,11 +44,13 @@ use ulide_platform::ui::{
 use ulide_platform::{ErrorKind, PlatformError};
 use ulide_ui::editor_view::{GitEditorOverlay, ImeAction, TIMER_SYNTAX, notify_highlighter};
 use ulide_ui::messages::{self, BTN_DISCARD_CLOSE, BTN_SAVE_CLOSE, ConfirmId, FileOp};
-use ulide_ui::overlays::FIND_TIMER;
 use ulide_ui::overlays::find_bar::{FindBar, FindMode};
+use ulide_ui::overlays::{BranchPicker, BranchPickerAction, FIND_TIMER};
+use ulide_ui::shell::SidebarMode;
 use ulide_ui::{
     Area, Command, CommandContext, EditorView, GotoLine, InputResult, MenuBarState, NOTICE_MS,
-    NOTICE_TIMER, Notice, QuickOpen, Shell, StatusDoc, StatusGit, TabItem, Theme, TreeView,
+    NOTICE_TIMER, Notice, PopupOwner, QuickOpen, ScAction, ScEmptyState, ScFocus, Shell,
+    SourceControlView, StatusDoc, StatusGit, TabItem, Theme, TreeView,
 };
 
 use crate::exit_flow;
@@ -54,15 +59,18 @@ use crate::file_flow::{
 };
 use crate::find_flow::{self, FindJob, FindMemory};
 use crate::git_flow::{
-    DiscardOutcome, DiscardPlan, GIT_DEBOUNCE_MS, GitFlow, GitStatusUpdate, RefreshAction,
-    TIMER_GIT_REFRESH, UnifiedOutcome, UnifiedPlan,
+    BranchesPlan, DiscardOutcome, DiscardPlan, GIT_DEBOUNCE_MS, GitAvailability, GitFlow,
+    GitStatusUpdate, RefreshAction, TIMER_GIT_REFRESH, UnifiedOutcome, UnifiedPlan, WriteOutcome,
+    WritePlan, error_cause_text,
 };
 use crate::goto_flow;
 use crate::recovery_flow::{Out, RECOVERY_TAG, RecoveryFlow, TIMER_SNAPSHOT};
 use crate::settings_flow;
 use crate::terminal_flow::{self, NowFn, Terminals};
 use crate::tree_ops::{self, TreeOpState, TreeOpsAux};
-use crate::workers::{EntryKind, GitStatusOutcome, Job, Notify, RecoveryNote, Workers};
+use crate::workers::{
+    EntryKind, GitOpErrorKind, GitStatusOutcome, GitWriteOp, Job, Notify, RecoveryNote, Workers,
+};
 use crate::workspace_flow::{self, WorkspaceState};
 
 /// エディタの表示領域は `Shell` のエディタ領域をこの量だけ内側へ縮める
@@ -193,6 +201,14 @@ pub struct AppState {
     pub quick_open: Option<QuickOpen>,
     /// 行へ移動（Ctrl+G）。表示中だけ（起動時は `None`：原則 III）。
     pub(crate) goto: Option<GotoLine>,
+    /// ソース管理パネル（単位 #23）。最初に開くまで `None`（起動時 0 B：原則 I・III）。
+    pub(crate) source_control: Option<SourceControlView>,
+    /// ブランチ切替・作成オーバーレイ（単位 #23）。表示中だけ（起動時は `None`：原則 III）。
+    pub(crate) branch_picker: Option<BranchPicker>,
+    /// 表示中のソース管理パネル右クリックメニューの対象エントリ添字。
+    sc_menu_entry: Option<usize>,
+    /// ソース管理パネル上で左ボタン押下中（つまみ・入力欄のドラッグ継続用）。
+    sc_mouse_down: bool,
     /// 閉じたタブの履歴（新しいものが末尾。起動時は空で確保なし）。
     pub(crate) closed_tabs: Vec<ClosedTab>,
     /// 開き直し中のタブの位置（読み込みが終わってタブを表示したときに戻す。失敗したら捨てる）。
@@ -342,6 +358,10 @@ impl AppState {
             clipboard_path_len: None,
             quick_open: None,
             goto: None,
+            source_control: None,
+            branch_picker: None,
+            sc_menu_entry: None,
+            sc_mouse_down: false,
             closed_tabs: Vec::new(),
             pending_restore: None,
             terminal: None,
@@ -388,6 +408,95 @@ fn file_name(p: &Path) -> String {
         .unwrap_or(p.as_os_str())
         .to_string_lossy()
         .into_owned()
+}
+
+/// `ws_root` へ `/` または `\` 区切りの相対パスを結合する。
+fn join_ws_rel_path(ws_root: &Path, ws_rel: &str) -> PathBuf {
+    let mut path = ws_root.to_path_buf();
+    for part in ws_rel.split(['/', '\\']) {
+        if !part.is_empty() {
+            path.push(part);
+        }
+    }
+    path
+}
+
+/// ソース管理パネルのコミット入力欄にフォーカス中、メニューやグローバル操作へ通すキーか。
+fn is_sc_input_shell_key(e: &KeyEvent, chord_pending: bool) -> bool {
+    use ulide_ui::keymap::vk;
+    if chord_pending {
+        return true;
+    }
+    if vk::is_alt(e.vk) {
+        return true;
+    }
+    if e.vk == vk::F10 && !e.ctrl && !e.shift && !e.alt {
+        return true;
+    }
+    if e.alt && !e.ctrl && !e.shift && (matches!(e.vk, 0x41..=0x5A) || e.vk == vk::F4) {
+        return true;
+    }
+    if e.vk == vk::F6 && !e.ctrl && !e.alt {
+        return true;
+    }
+    if e.ctrl && !e.alt {
+        return matches!(
+            (e.vk, e.shift),
+            (vk::B, false)
+                | (vk::E, true)
+                | (vk::G, true)
+                | (vk::B, true)
+                | (0x50, false)
+                | (vk::TAB, _)
+                | (0x53, _)
+                | (0x57, false)
+                | (vk::OEM_3, _)
+                | (0x4A, false)
+                | (0x4B, false)
+        );
+    }
+    false
+}
+
+/// ソース管理パネルの変更一覧にフォーカス中、`Shell` より先にパネルへ直接渡すキーか。
+fn is_sc_list_direct_key(e: &KeyEvent) -> bool {
+    use ulide_ui::keymap::vk;
+    const KEY_END: u16 = 0x23;
+    const KEY_HOME: u16 = 0x24;
+    const KEY_O: u16 = 0x4F;
+    const KEY_APPS: u16 = 0x5D;
+    if e.composing {
+        return true;
+    }
+    if e.ctrl && !e.alt && !e.shift && e.vk == vk::RETURN {
+        return true;
+    }
+    if !e.ctrl && !e.alt {
+        if e.vk == vk::TAB {
+            return true;
+        }
+        if e.shift && e.vk == vk::F10 {
+            return true;
+        }
+        if !e.shift {
+            return matches!(
+                e.vk,
+                vk::UP
+                    | vk::DOWN
+                    | vk::PRIOR
+                    | vk::NEXT
+                    | KEY_HOME
+                    | KEY_END
+                    | vk::SPACE
+                    | vk::RETURN
+                    | KEY_O
+                    | vk::DELETE
+                    | vk::ESCAPE
+                    | KEY_APPS
+            );
+        }
+    }
+    false
 }
 
 /// 閉じたタブの履歴 1 件（Ctrl+Shift+T で開き直す：specs/017 R-06）。内容は持たない（パスと位置だけ）。
@@ -608,6 +717,12 @@ impl AppHandler {
             win.invalidate(Some(r));
         }
         self.sync_git_watch(false, None);
+        if let Some(sc) = self.state.source_control.as_mut() {
+            sc.reset_for_workspace();
+        }
+        let closed_bp = self.state.branch_picker.take().is_some();
+        self.state.sc_menu_entry = None;
+        self.state.sc_mouse_down = false;
         let ws_root = self
             .state
             .ws
@@ -619,7 +734,12 @@ impl AppHandler {
             .state
             .git
             .reset_workspace(ws_root, self.state.settings.git_status);
-        if had_status && let Some(r) = self.state.shell.tree_rect() {
+        self.sync_source_control();
+        if closed_bp {
+            win.invalidate(None);
+        } else if (had_status || self.state.shell.is_source_control_visible())
+            && let Some(r) = self.state.shell.tree_rect()
+        {
             win.invalidate(Some(r));
         }
         if active_diff_closed {
@@ -740,10 +860,13 @@ impl AppHandler {
         else {
             return;
         };
+        self.sync_source_control();
         if let Some(r) = self.state.shell.set_status_git(status_git) {
             win.invalidate(Some(r));
         }
-        if repaint_tree && let Some(r) = self.state.shell.tree_rect() {
+        if (repaint_tree || self.state.shell.is_source_control_visible())
+            && let Some(r) = self.state.shell.tree_rect()
+        {
             win.invalidate(Some(r));
         }
         if repaint_editor {
@@ -844,12 +967,14 @@ impl AppHandler {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn on_git_diff_unified_done(
         &mut self,
         win: &dyn Window,
         (req, repo_gen): (u64, u64),
         source_path: PathBuf,
         repo_rel: String,
+        scope: DiffScope,
         warn_unsaved: bool,
         result: Result<UnifiedDiff, GitError>,
     ) {
@@ -858,6 +983,7 @@ impl AppHandler {
             repo_gen,
             source_path,
             repo_rel,
+            scope,
             warn_unsaved,
             result,
         ) else {
@@ -867,6 +993,7 @@ impl AppHandler {
             UnifiedOutcome::OpenDiff {
                 source_path,
                 repo_rel,
+                scope,
                 text,
                 line_kinds,
                 hunk_lines,
@@ -877,6 +1004,7 @@ impl AppHandler {
                 let id = self.state.tabs.open_or_update_diff(
                     source_path,
                     repo_rel,
+                    scope,
                     &text,
                     line_kinds,
                     hunk_lines,
@@ -1009,6 +1137,12 @@ impl AppHandler {
         else {
             return;
         };
+        self.sync_source_control();
+        if self.state.shell.is_source_control_visible()
+            && let Some(r) = self.state.shell.tree_rect()
+        {
+            win.invalidate(Some(r));
+        }
         match outcome {
             DiscardOutcome::Succeeded {
                 tab_id,
@@ -1016,11 +1150,12 @@ impl AppHandler {
                 file_name,
                 loaded,
             } => {
-                let target_matches = self
-                    .state
-                    .tabs
-                    .get(tab_id)
-                    .is_some_and(|t| t.path.as_deref() == Some(path.as_path()));
+                let target_matches = tab_id != TabId(0)
+                    && self
+                        .state
+                        .tabs
+                        .get(tab_id)
+                        .is_some_and(|t| t.path.as_deref() == Some(path.as_path()));
                 let target_active = target_matches && self.state.tabs.active_id() == Some(tab_id);
                 if target_matches {
                     if target_active {
@@ -1042,16 +1177,14 @@ impl AppHandler {
                     }
                 }
 
-                let diff_was_active = self
-                    .state
-                    .tabs
-                    .find_diff_by_source(&path)
-                    .is_some_and(|id| self.state.tabs.active_id() == Some(id));
-                if let Some(diff_id) = self.state.tabs.close_diff_for_source(&path) {
+                let prev_active = self.state.tabs.active_id();
+                let closed_diffs = self.state.tabs.close_diff_for_source(&path);
+                let diff_was_active = prev_active.is_some_and(|id| closed_diffs.contains(&id));
+                for &diff_id in &closed_diffs {
                     self.cleanup_closed_diff_tab(diff_id, win);
-                    if diff_was_active {
-                        self.after_active_changed_inner(win, false);
-                    }
+                }
+                if diff_was_active {
+                    self.after_active_changed_inner(win, false);
                 }
 
                 self.tabs_changed(win);
@@ -1065,6 +1198,605 @@ impl AppHandler {
                     tag: messages::GIT_DISCARD_ERROR_TAG,
                 };
                 self.request_dialog(win, req, Some("E-403"), None, &file_name);
+            }
+        }
+    }
+
+    // ---- ソース管理パネル・ブランチ切替・Git 基本操作（単位 #23）---------------------------
+
+    fn workspace_root_opt(&self) -> Option<&Path> {
+        self.state
+            .ws
+            .workspace
+            .as_ref()
+            .filter(|w| !w.root_missing)
+            .map(|w| w.tree.root_path())
+    }
+
+    /// ソース管理パネルが生成済みの場合のみ Git 状態・ビジー状態・レイアウトを同期する（未生成なら作らない）。
+    fn sync_source_control(&mut self) {
+        let Some(sc) = self.state.source_control.as_mut() else {
+            return;
+        };
+        if let Some(t) = self.state.shell.tree_rect() {
+            sc.layout(RectDip {
+                x: t.x + VIEW_INSET,
+                y: t.y + VIEW_INSET,
+                w: (t.w - 2.0 * VIEW_INSET).max(0.0),
+                h: (t.h - 2.0 * VIEW_INSET).max(0.0),
+            });
+        }
+        let ws_open = self
+            .state
+            .ws
+            .workspace
+            .as_ref()
+            .is_some_and(|w| !w.root_missing);
+        if !self.state.settings.git_status {
+            sc.set_empty_state(ScEmptyState::Disabled);
+        } else if !ws_open {
+            sc.set_empty_state(ScEmptyState::NoWorkspace);
+        } else {
+            match self.state.git.availability() {
+                GitAvailability::Disabled => sc.set_empty_state(ScEmptyState::Disabled),
+                GitAvailability::NotARepo => sc.set_empty_state(ScEmptyState::NotARepo),
+                GitAvailability::NotInstalled => sc.set_empty_state(ScEmptyState::NotInstalled),
+                GitAvailability::Active => sc.set_status(
+                    self.state.git.branch_label(),
+                    self.state.git.changes().to_vec(),
+                ),
+                GitAvailability::Idle => {
+                    if self.state.git.status().is_some() {
+                        sc.set_status(
+                            self.state.git.branch_label(),
+                            self.state.git.changes().to_vec(),
+                        );
+                    } else {
+                        sc.set_status(String::new(), Vec::new());
+                    }
+                }
+            }
+        }
+        sc.set_busy(self.state.git.is_write_busy());
+    }
+
+    /// ソース管理パネルを表示してフォーカスする（初回のみ `SourceControlView` を生成）。
+    fn open_source_control(&mut self, win: &dyn Window, sub_focus: ScFocus) {
+        if self.state.shell.term_only() {
+            return;
+        }
+        if self.state.tree_view.is_editing()
+            && let Some(a) = self.state.tree_view.commit_on_blur()
+        {
+            workspace_flow::on_tree_action(self, win, a);
+        }
+        if !self.state.shell.panels().tree_visible {
+            self.state.shell.apply(&Command::ViewToggleTree);
+        }
+        self.state
+            .shell
+            .set_sidebar_mode(SidebarMode::SourceControl);
+        self.state
+            .source_control
+            .get_or_insert_with(SourceControlView::new);
+        self.sync_view_rect();
+        self.sync_source_control();
+        if let Some(sc) = self.state.source_control.as_mut() {
+            sc.set_sub_focus(sub_focus);
+        }
+        self.state.shell.set_focus(Area::Tree);
+        self.update_status();
+        find_flow::after_focus_change(self, win);
+        win.invalidate(None);
+        self.sync_ime(win);
+    }
+
+    /// ファイルツリーを表示してフォーカスする（Ctrl+Shift+E）。
+    fn open_explorer_sidebar(&mut self, win: &dyn Window) {
+        if self.state.shell.term_only() {
+            return;
+        }
+        if !self.state.shell.panels().tree_visible {
+            self.state.shell.apply(&Command::ViewToggleTree);
+        }
+        self.state.shell.set_sidebar_mode(SidebarMode::Explorer);
+        self.state.shell.set_focus(Area::Tree);
+        self.sync_view_rect();
+        self.update_status();
+        find_flow::after_focus_change(self, win);
+        win.invalidate(None);
+        self.sync_ime(win);
+    }
+
+    fn apply_git_write_plan(&mut self, win: &dyn Window, plan: WritePlan) {
+        match plan {
+            WritePlan::Dispatch(job) => {
+                self.submit_git(win, job);
+                self.sync_source_control();
+                if self.state.shell.is_source_control_visible()
+                    && let Some(r) = self.state.shell.tree_rect()
+                {
+                    win.invalidate(Some(r));
+                }
+            }
+            WritePlan::Notice(id, text) => self.show_git_notice(win, id, text),
+        }
+    }
+
+    fn toggle_branch_picker(&mut self, win: &dyn Window) {
+        if self.state.shell.term_only() {
+            return;
+        }
+        if self.state.branch_picker.is_some() {
+            self.close_branch_picker(win, true);
+            self.sync_ime(win);
+            return;
+        }
+        match self.state.git.plan_list_branches() {
+            BranchesPlan::Notice(id, text) => self.show_git_notice(win, id, text),
+            BranchesPlan::Dispatch(job) => {
+                workspace_flow::close_quick_open(self, win, true);
+                goto_flow::close(self, win, true);
+                if self.state.view.is_composing() {
+                    win.ime().complete();
+                }
+                self.submit_git(win, job);
+                let mut bp = BranchPicker::open(self.state.shell.focus());
+                let top = self.state.shell.current_layout().editor.y;
+                bp.layout(win.client_size(), top);
+                self.state.branch_picker = Some(bp);
+                win.invalidate(None);
+                self.sync_ime(win);
+            }
+        }
+    }
+
+    fn close_branch_picker(&mut self, win: &dyn Window, restore: bool) {
+        let Some(bp) = self.state.branch_picker.take() else {
+            return;
+        };
+        if restore {
+            self.state.shell.set_focus(bp.prev_area());
+        }
+        win.invalidate(None);
+    }
+
+    fn handle_bp_action(&mut self, win: &dyn Window, action: BranchPickerAction) {
+        match action {
+            BranchPickerAction::Close | BranchPickerAction::CloseAndPass => {
+                self.close_branch_picker(win, true);
+            }
+            BranchPickerAction::Switch(name) => {
+                self.close_branch_picker(win, true);
+                let plan = self.state.git.plan_switch_branch(&name);
+                self.apply_git_write_plan(win, plan);
+            }
+            BranchPickerAction::Create(name) => {
+                self.close_branch_picker(win, true);
+                let plan = self.state.git.plan_create_branch(&name);
+                self.apply_git_write_plan(win, plan);
+            }
+        }
+    }
+
+    fn bp_key(&mut self, win: &dyn Window, e: &KeyEvent) -> bool {
+        if self.state.branch_picker.is_none() {
+            return false;
+        }
+        if (e.alt && e.vk == ulide_ui::keymap::vk::F4) || e.vk == ulide_ui::keymap::vk::F6 {
+            return false;
+        }
+        let before = self.state.branch_picker.as_ref().map(BranchPicker::rect);
+        let action = self
+            .state
+            .branch_picker
+            .as_mut()
+            .and_then(|bp| bp.on_key(e, win.clipboard()));
+        if let Some(r) = before {
+            win.invalidate(Some(r));
+        }
+        if let Some(r) = self.state.branch_picker.as_ref().map(BranchPicker::rect) {
+            win.invalidate(Some(r));
+        }
+        if let Some(action) = action {
+            self.handle_bp_action(win, action);
+        }
+        true
+    }
+
+    fn bp_char(&mut self, win: &dyn Window, text: &str) -> bool {
+        let Some(bp) = self.state.branch_picker.as_mut() else {
+            return false;
+        };
+        let before = bp.rect();
+        if bp.on_char(text) {
+            win.invalidate(Some(before));
+            win.invalidate(Some(bp.rect()));
+        }
+        true
+    }
+
+    fn bp_ime(&mut self, win: &dyn Window, ev: &ImeEvent) -> bool {
+        let Some(bp) = self.state.branch_picker.as_mut() else {
+            return false;
+        };
+        let before = bp.rect();
+        if bp.on_ime(ev) {
+            win.invalidate(Some(before));
+            win.invalidate(Some(bp.rect()));
+        }
+        true
+    }
+
+    fn bp_mouse(&mut self, win: &dyn Window, e: &MouseEvent) -> bool {
+        let Some(bp) = self.state.branch_picker.as_mut() else {
+            return false;
+        };
+        let before = bp.rect();
+        let inside = bp.contains(e.pos) || bp.is_dragging();
+        let action = bp.on_mouse(e, win.shaper());
+        match action {
+            Some(BranchPickerAction::CloseAndPass) => {
+                win.invalidate(Some(before));
+                self.close_branch_picker(win, true);
+                false
+            }
+            Some(action) => {
+                win.invalidate(Some(before));
+                self.handle_bp_action(win, action);
+                true
+            }
+            None => {
+                if inside {
+                    win.invalidate(Some(before));
+                    if let Some(bp) = self.state.branch_picker.as_ref() {
+                        win.invalidate(Some(bp.rect()));
+                    }
+                }
+                inside
+            }
+        }
+    }
+
+    /// ソース管理パネルへフォーカスがあるときのキー前処理（`Shell::on_key_down` より前）。
+    fn sc_key(&mut self, win: &dyn Window, e: &KeyEvent) -> bool {
+        if self.state.shell.focus() != Area::Tree || !self.state.shell.is_source_control_visible() {
+            return false;
+        }
+        let Some(sc) = self.state.source_control.as_ref() else {
+            return false;
+        };
+        let take = match sc.sub_focus() {
+            ScFocus::CommitInput => {
+                e.composing
+                    || sc.is_composing()
+                    || !is_sc_input_shell_key(e, self.state.shell.chord_pending())
+            }
+            ScFocus::List => is_sc_list_direct_key(e),
+        };
+        if !take {
+            return false;
+        }
+        let action = self
+            .state
+            .source_control
+            .as_mut()
+            .and_then(|sc| sc.on_key(e, win.clipboard()));
+        if let Some(r) = self.state.shell.tree_rect() {
+            win.invalidate(Some(r));
+        }
+        if let Some(action) = action {
+            self.handle_sc_action(win, action);
+        }
+        true
+    }
+
+    fn handle_sc_action(&mut self, win: &dyn Window, action: ScAction) {
+        match action {
+            ScAction::SwitchToExplorer => self.open_explorer_sidebar(win),
+            ScAction::Refresh => self.dispatch_git_refresh(win, true),
+            ScAction::SwitchBranch => self.toggle_branch_picker(win),
+            ScAction::Commit(msg) => {
+                let plan = self.state.git.plan_commit(&msg);
+                self.apply_git_write_plan(win, plan);
+            }
+            ScAction::StageFile(repo_rel) => {
+                let plan = self.state.git.plan_stage_repo_rel(&repo_rel);
+                self.apply_git_write_plan(win, plan);
+            }
+            ScAction::UnstageFile(repo_rel) => {
+                let plan = self.state.git.plan_unstage_repo_rel(&repo_rel);
+                self.apply_git_write_plan(win, plan);
+            }
+            ScAction::StageAll => {
+                let plan = self.state.git.plan_stage_all();
+                self.apply_git_write_plan(win, plan);
+            }
+            ScAction::UnstageAll => {
+                let plan = self.state.git.plan_unstage_all();
+                self.apply_git_write_plan(win, plan);
+            }
+            ScAction::OpenDiff {
+                repo_rel,
+                ws_rel,
+                scope,
+            } => {
+                let ws_root = self.workspace_root_opt().map(Path::to_path_buf);
+                let dirty = ws_root.as_deref().is_some_and(|root| {
+                    let full = join_ws_rel_path(root, &ws_rel);
+                    let norm = self.state.paths.normalize(&full).unwrap_or(full);
+                    self.state
+                        .tabs
+                        .find_by_path(&norm, &*self.state.paths)
+                        .and_then(|id| self.state.tabs.get(id))
+                        .is_some_and(Tab::is_dirty)
+                });
+                let plan = self.state.git.plan_panel_diff(
+                    ws_root.as_deref(),
+                    &repo_rel,
+                    &ws_rel,
+                    scope,
+                    dirty,
+                    &*self.state.paths,
+                );
+                match plan {
+                    UnifiedPlan::Dispatch(job) => self.submit_git(win, job),
+                    UnifiedPlan::Notice(id, text) => self.show_git_notice(win, id, text),
+                }
+            }
+            ScAction::OpenFile(ws_rel) => {
+                if let Some(root) = self.workspace_root_opt().map(Path::to_path_buf) {
+                    let full = join_ws_rel_path(&root, &ws_rel);
+                    let path = self.state.paths.normalize(&full).unwrap_or(full);
+                    self.flow_in(FlowIn::CmdOpenPath(path, OpenFrom::Tree), win);
+                }
+            }
+            ScAction::DiscardFile { ws_rel, section } => {
+                self.discard_panel_file(win, &ws_rel, section);
+            }
+            ScAction::FocusEditor => {
+                if self.state.shell.focus() != Area::Editor {
+                    self.state.shell.set_focus(Area::Editor);
+                    self.update_status();
+                    win.invalidate(None);
+                    self.sync_ime(win);
+                }
+            }
+            ScAction::ContextMenu { pos, entry_idx } => {
+                self.open_sc_context_menu(win, pos, entry_idx);
+            }
+        }
+    }
+
+    fn discard_panel_file(&mut self, win: &dyn Window, ws_rel: &str, section: ChangeSection) {
+        if self.state.shell.term_only() || self.has_dialog(messages::GIT_DISCARD_CONFIRM_TAG) {
+            return;
+        }
+        let ws_root = self.workspace_root_opt().map(Path::to_path_buf);
+        let open_tab = ws_root.as_deref().and_then(|root| {
+            let full = join_ws_rel_path(root, ws_rel);
+            let norm = self.state.paths.normalize(&full).unwrap_or(full);
+            let id = self.state.tabs.find_by_path(&norm, &*self.state.paths)?;
+            let dirty = self.state.tabs.get(id).is_some_and(Tab::is_dirty);
+            Some((id, dirty))
+        });
+        match self.state.git.plan_panel_discard(
+            ws_root.as_deref(),
+            ws_rel,
+            section,
+            open_tab,
+            &*self.state.paths,
+        ) {
+            DiscardPlan::Confirm(target) => {
+                let spec = messages::c011_task(&target.file_name, target.dirty);
+                let req = DialogRequest::Task {
+                    spec,
+                    tag: messages::GIT_DISCARD_CONFIRM_TAG,
+                };
+                self.request_dialog(win, req, Some("C-011"), None, &target.file_name);
+            }
+            DiscardPlan::Notice(id, text) => self.show_git_notice(win, id, text),
+            DiscardPlan::Busy => {
+                self.show_git_notice(win, messages::NOTICE_I421, messages::I421_TEXT);
+            }
+        }
+    }
+
+    fn open_sc_context_menu(&mut self, win: &dyn Window, pos: PointDip, entry_idx: usize) {
+        let Some(entry) = self
+            .state
+            .source_control
+            .as_ref()
+            .and_then(|sc| sc.entry(entry_idx))
+            .cloned()
+        else {
+            return;
+        };
+        let initial = self.state.git.status().is_some_and(|st| st.branch.initial);
+        let can_diff = entry.section == ChangeSection::Staged
+            || (entry.section == ChangeSection::Unstaged && entry.kind != ChangeKind::Untracked);
+        let can_open = !entry.is_dir && entry.kind != ChangeKind::Deleted;
+        let can_stage = entry.section != ChangeSection::Staged;
+        let can_unstage = entry.section == ChangeSection::Staged;
+        let can_discard =
+            entry.section == ChangeSection::Unstaged && entry.tracked_in_head && !initial;
+        let menu = ulide_ui::shell::source_control_context_menu(
+            pos,
+            can_diff,
+            can_open,
+            can_stage,
+            can_unstage,
+            can_discard,
+        );
+        self.state.tree_popup = Some(ulide_ui::shell::popup_probe("source_control", &menu));
+        let menu = self.state.shell.open_source_control_menu(menu);
+        self.state.sc_menu_entry = Some(entry_idx);
+        win.popup_menu(menu, self.state.shell.menu_style());
+    }
+
+    fn apply_sc_menu_item(&mut self, win: &dyn Window, id: u32, entry_idx: usize) {
+        let Some(entry) = self
+            .state
+            .source_control
+            .as_ref()
+            .and_then(|sc| sc.entry(entry_idx))
+            .cloned()
+        else {
+            return;
+        };
+        let action = match id {
+            x if x == messages::SC_MENU_DIFF.0 => match entry.section {
+                ChangeSection::Staged => Some(ScAction::OpenDiff {
+                    repo_rel: entry.repo_rel,
+                    ws_rel: entry.ws_rel,
+                    scope: DiffScope::Staged,
+                }),
+                ChangeSection::Unstaged if entry.kind != ChangeKind::Untracked => {
+                    Some(ScAction::OpenDiff {
+                        repo_rel: entry.repo_rel,
+                        ws_rel: entry.ws_rel,
+                        scope: DiffScope::Unstaged,
+                    })
+                }
+                _ => None,
+            },
+            x if x == messages::SC_MENU_OPEN.0 => (!entry.is_dir
+                && entry.kind != ChangeKind::Deleted)
+                .then_some(ScAction::OpenFile(entry.ws_rel)),
+            x if x == messages::SC_MENU_STAGE.0 => (entry.section != ChangeSection::Staged)
+                .then_some(ScAction::StageFile(entry.repo_rel)),
+            x if x == messages::SC_MENU_UNSTAGE.0 => (entry.section == ChangeSection::Staged)
+                .then_some(ScAction::UnstageFile(entry.repo_rel)),
+            x if x == messages::SC_MENU_DISCARD.0 => Some(ScAction::DiscardFile {
+                ws_rel: entry.ws_rel,
+                section: entry.section,
+            }),
+            _ => None,
+        };
+        if let Some(action) = action {
+            self.handle_sc_action(win, action);
+        }
+    }
+
+    fn on_git_branches_done(
+        &mut self,
+        win: &dyn Window,
+        req: u64,
+        repo_gen: u64,
+        result: Result<Vec<BranchItem>, GitOpErrorKind>,
+    ) {
+        let Some(result) = self.state.git.apply_branches(req, repo_gen, result) else {
+            return;
+        };
+        match result {
+            Ok(branches) => {
+                if let Some(bp) = self.state.branch_picker.as_mut() {
+                    let before = bp.rect();
+                    bp.set_branches(branches);
+                    win.invalidate(Some(before));
+                    win.invalidate(Some(bp.rect()));
+                }
+            }
+            Err(GitOpErrorKind::Cancelled) => {
+                self.close_branch_picker(win, true);
+            }
+            Err(err) => {
+                self.close_branch_picker(win, true);
+                let cause = error_cause_text(err);
+                let req = DialogRequest::Task {
+                    spec: messages::e405_task(cause),
+                    tag: messages::GIT_BRANCH_ERROR_TAG,
+                };
+                self.request_dialog(win, req, Some("E-405"), None, "");
+            }
+        }
+    }
+
+    fn on_git_write_done(
+        &mut self,
+        win: &dyn Window,
+        req: u64,
+        repo_gen: u64,
+        op: GitWriteOp,
+        result: Result<(), GitOpErrorKind>,
+    ) {
+        let Some(outcome) = self.state.git.apply_write_done(req, repo_gen, op, result) else {
+            return;
+        };
+        self.sync_source_control();
+        match outcome {
+            WriteOutcome::StageOk => {
+                self.dispatch_git_refresh(win, false);
+                if self.state.shell.is_source_control_visible()
+                    && let Some(r) = self.state.shell.tree_rect()
+                {
+                    win.invalidate(Some(r));
+                }
+            }
+            WriteOutcome::CommitOk => {
+                if let Some(sc) = self.state.source_control.as_mut() {
+                    sc.clear_commit_input();
+                }
+                self.show_git_notice(win, messages::NOTICE_I417, messages::I417_TEXT);
+                self.dispatch_git_refresh(win, false);
+                if self.state.shell.is_source_control_visible()
+                    && let Some(r) = self.state.shell.tree_rect()
+                {
+                    win.invalidate(Some(r));
+                }
+            }
+            WriteOutcome::BranchSwitched { name, created } => {
+                let prev_active = self.state.tabs.active_id();
+                let closed_diffs = self.state.tabs.close_all_diffs();
+                let active_diff_closed = prev_active.is_some_and(|id| closed_diffs.contains(&id));
+                for &id in &closed_diffs {
+                    self.cleanup_closed_diff_tab(id, win);
+                }
+                if active_diff_closed {
+                    self.after_active_changed_inner(win, false);
+                } else if !closed_diffs.is_empty() {
+                    self.tabs_changed(win);
+                }
+                if created {
+                    self.show_git_notice(win, messages::NOTICE_I419, &messages::i419(&name));
+                } else {
+                    self.show_git_notice(win, messages::NOTICE_I418, &messages::i418(&name));
+                }
+                self.dispatch_git_refresh(win, false);
+                if self.state.shell.is_source_control_visible()
+                    && let Some(r) = self.state.shell.tree_rect()
+                {
+                    win.invalidate(Some(r));
+                }
+            }
+            WriteOutcome::Failed { op, err } => {
+                let cause = error_cause_text(err);
+                let (tag, code, spec) = match op {
+                    GitWriteOp::Commit { .. } => (
+                        messages::GIT_COMMIT_ERROR_TAG,
+                        "E-404",
+                        messages::e404_task(cause),
+                    ),
+                    GitWriteOp::SwitchBranch { .. } | GitWriteOp::CreateBranch { .. } => (
+                        messages::GIT_BRANCH_ERROR_TAG,
+                        "E-405",
+                        messages::e405_task(cause),
+                    ),
+                    GitWriteOp::StageFile { .. }
+                    | GitWriteOp::StageAll { .. }
+                    | GitWriteOp::UnstageFile { .. }
+                    | GitWriteOp::UnstageAll { .. } => (
+                        messages::GIT_STAGE_ERROR_TAG,
+                        "E-406",
+                        messages::e406_task(cause),
+                    ),
+                };
+                self.request_dialog(win, DialogRequest::Task { spec, tag }, Some(code), None, "");
+                if self.state.shell.is_source_control_visible()
+                    && let Some(r) = self.state.shell.tree_rect()
+                {
+                    win.invalidate(Some(r));
+                }
             }
         }
     }
@@ -1229,22 +1961,38 @@ impl AppHandler {
 
     /// `Shell` のエディタ領域に表示領域を合わせる（リサイズ・パネルの開閉・分割線のドラッグの後）。
     pub(crate) fn sync_view_rect(&mut self) {
-        // ツリーはツリー領域を 1 DIP 内側に（フォーカス枠を残す：単位 #8 の R-09）
+        // ツリー・ソース管理パネルはツリー領域を 1 DIP 内側に（フォーカス枠を残す：単位 #8 の R-09）
         if let Some(t) = self.state.shell.tree_rect() {
-            self.state.tree_view.set_rect(RectDip {
+            let inset = RectDip {
                 x: t.x + VIEW_INSET,
                 y: t.y + VIEW_INSET,
                 w: (t.w - 2.0 * VIEW_INSET).max(0.0),
                 h: (t.h - 2.0 * VIEW_INSET).max(0.0),
-            });
+            };
+            self.state.tree_view.set_rect(inset);
+            if let Some(sc) = self.state.source_control.as_mut() {
+                sc.layout(inset);
+            }
         }
-        let e = self.state.shell.current_layout().editor;
+        let l = *self.state.shell.current_layout();
+        let e = l.editor;
         self.state.view.set_rect(RectDip {
             x: e.x + VIEW_INSET,
             y: e.y + VIEW_INSET,
             w: (e.w - 2.0 * VIEW_INSET).max(0.0),
             h: (e.h - 2.0 * VIEW_INSET).max(0.0),
         });
+        if let Some(bp) = self.state.branch_picker.as_mut()
+            && l.menu.w > 0.0
+        {
+            bp.layout(
+                SizeDip {
+                    w: l.menu.w,
+                    h: l.status.bottom(),
+                },
+                e.y,
+            );
+        }
         find_flow::layout_bar(&mut self.state); // バーは表示領域の右上に重ねる（SCR-003）
         terminal_flow::sync_body(&mut self.state); // 桁数・行数が変わったら resize（TF30）
     }
@@ -1542,7 +2290,7 @@ impl AppHandler {
             | Command::TreeNewFolder
             | Command::TreeRename
             | Command::TreeDelete
-                if cmd.is_enabled(&self.ctx()) =>
+                if !self.state.shell.is_source_control_visible() && cmd.is_enabled(&self.ctx()) =>
             {
                 tree_ops::focus_tree(self, win);
                 match cmd {
@@ -1553,12 +2301,16 @@ impl AppHandler {
                     _ => unreachable!(),
                 }
             }
-            Command::TreeOpen if cmd.is_enabled(&self.ctx()) => {
+            Command::TreeOpen
+                if !self.state.shell.is_source_control_visible() && cmd.is_enabled(&self.ctx()) =>
+            {
                 if let Some(id) = self.state.tree_view.selected() {
                     workspace_flow::on_tree_action(self, win, ulide_ui::TreeAction::Open(id));
                 }
             }
-            Command::TreeCopyPath if cmd.is_enabled(&self.ctx()) => {
+            Command::TreeCopyPath
+                if !self.state.shell.is_source_control_visible() && cmd.is_enabled(&self.ctx()) =>
+            {
                 if let Some(path) = tree_ops::selected_path(self) {
                     let display = tree_ops::display_path(&path);
                     if self.clip_set(win, &display) {
@@ -1647,7 +2399,45 @@ impl AppHandler {
             Command::TerminalPaste => terminal_flow::paste_clipboard(&mut self.state, win),
             // 新しいターミナルウィンドウ：依頼を 1 回出すだけ（パネル・フォーカス・タブは変えない：020）
             Command::TerminalNewWindow => terminal_flow::new_window(&mut self.state, win),
-            // Git の状態表示・差分ビュー・コンフリクト補助・変更破棄（単位 #21・#22）
+            // Git の状態表示・差分ビュー・コンフリクト補助・変更破棄・ソース管理パネル・基本操作（単位 #21・#22・#23）
+            Command::ViewSourceControl => self.open_source_control(win, ScFocus::List),
+            Command::ViewExplorer => self.open_explorer_sidebar(win),
+            Command::GitCommit => self.open_source_control(win, ScFocus::CommitInput),
+            Command::GitStageFile => {
+                if !self.state.shell.term_only() {
+                    let ws_root = self.workspace_root_opt().map(Path::to_path_buf);
+                    let plan = self.state.git.plan_stage_active_tab(
+                        ws_root.as_deref(),
+                        self.state.tabs.active(),
+                        &*self.state.paths,
+                    );
+                    self.apply_git_write_plan(win, plan);
+                }
+            }
+            Command::GitUnstageFile => {
+                if !self.state.shell.term_only() {
+                    let ws_root = self.workspace_root_opt().map(Path::to_path_buf);
+                    let plan = self.state.git.plan_unstage_active_tab(
+                        ws_root.as_deref(),
+                        self.state.tabs.active(),
+                        &*self.state.paths,
+                    );
+                    self.apply_git_write_plan(win, plan);
+                }
+            }
+            Command::GitStageAll => {
+                if !self.state.shell.term_only() {
+                    let plan = self.state.git.plan_stage_all();
+                    self.apply_git_write_plan(win, plan);
+                }
+            }
+            Command::GitUnstageAll => {
+                if !self.state.shell.term_only() {
+                    let plan = self.state.git.plan_unstage_all();
+                    self.apply_git_write_plan(win, plan);
+                }
+            }
+            Command::GitSwitchBranch => self.toggle_branch_picker(win),
             Command::GitRefresh => self.dispatch_git_refresh(win, true),
             Command::GitNextChange => self.jump_git_change(true, win),
             Command::GitPrevChange => self.jump_git_change(false, win),
@@ -2190,7 +2980,19 @@ impl AppHandler {
     /// `Shell` にはキャレットの矩形を毎回渡す（メモリへの代入だけ）。
     pub(crate) fn sync_ime(&mut self, win: &dyn Window) {
         let st = &mut self.state;
-        // 行へ移動・ファイル名検索の表示中は入力欄（領域・タブの有無によらない：単位 #8）
+        // ブランチ切替・行へ移動・ファイル名検索の表示中は入力欄（領域・タブの有無によらない）
+        if let Some(bp) = st.branch_picker.as_ref() {
+            if !st.ime_enabled {
+                st.ime_enabled = true;
+                win.ime().enable(true);
+            }
+            let rects = (bp.ime_caret_rect(), bp.input_rect());
+            if st.last_caret != Some(rects) {
+                st.last_caret = Some(rects);
+                win.ime().set_caret(rects.0, rects.1);
+            }
+            return;
+        }
         if let Some(g) = st.goto.as_ref() {
             if !st.ime_enabled {
                 st.ime_enabled = true;
@@ -2212,6 +3014,32 @@ impl AppHandler {
             if st.last_caret != Some(rects) {
                 st.last_caret = Some(rects);
                 win.ime().set_caret(rects.0, rects.1);
+            }
+            return;
+        }
+        if st.shell.is_source_control_visible() && st.shell.focus() == Area::Tree {
+            let caret = st
+                .source_control
+                .as_ref()
+                .and_then(SourceControlView::ime_caret_rect);
+            let on = caret.is_some();
+            if on != st.ime_enabled {
+                st.ime_enabled = on;
+                win.ime().enable(on);
+            }
+            st.shell.set_caret_rect(caret);
+            if let (Some(c), Some(sc)) = (caret, st.source_control.as_ref()) {
+                let excl = RectDip {
+                    x: sc.rect().x,
+                    y: c.y,
+                    w: sc.rect().w,
+                    h: c.h,
+                };
+                let rects = (c, excl);
+                if st.last_caret != Some(rects) {
+                    st.last_caret = Some(rects);
+                    win.ime().set_caret(rects.0, rects.1);
+                }
             }
             return;
         }
@@ -2321,8 +3149,9 @@ impl WindowHandler for AppHandler {
         let st = &mut self.state;
         let theme = st.shell.theme();
         // バーの入力欄にフォーカスがある間は、エディタのキャレットを出さない（`focused` を false に）
-        let focused =
-            st.shell.focus() == Area::Editor && st.find.as_ref().is_none_or(|b| b.focus.is_none());
+        let focused = st.shell.focus() == Area::Editor
+            && st.find.as_ref().is_none_or(|b| b.focus.is_none())
+            && st.branch_picker.is_none();
         // 本文が左へはみ出してもツリー等を汚さないよう、背景 → 本文 → 周りの領域の順に描く。
         // 専用ウィンドウにエディタは無いので、本文も案内も描かない（020）
         if st.term_cwd.is_none() {
@@ -2366,25 +3195,34 @@ impl WindowHandler for AppHandler {
         {
             bar.paint(r, win.shaper(), theme);
         }
-        // ファイルツリー（ワークスペースがあるとき：単位 #8 の R-09）。周りの領域の前に描く
-        if let (Some(w), Some(tr)) = (st.ws.workspace.as_ref(), st.shell.tree_rect())
+        // ファイルツリーまたはソース管理パネル（周りの領域の前に描く）
+        if let Some(tr) = st.shell.tree_rect()
             && tr.intersects(&dirty)
         {
-            let focused = st.shell.focus() == Area::Tree && st.quick_open.is_none();
-            st.tree_view.paint_with_git(
-                r,
-                win.shaper(),
-                Some(&w.tree),
-                theme,
-                focused,
-                st.git.status(),
-            );
+            let focused = st.shell.focus() == Area::Tree
+                && st.quick_open.is_none()
+                && st.goto.is_none()
+                && st.branch_picker.is_none();
+            if st.shell.is_source_control_visible() {
+                if let Some(sc) = st.source_control.as_mut() {
+                    sc.paint(r, win.shaper(), theme, focused);
+                }
+            } else if let Some(w) = st.ws.workspace.as_ref() {
+                st.tree_view.paint_with_git(
+                    r,
+                    win.shaper(),
+                    Some(&w.tree),
+                    theme,
+                    focused,
+                    st.git.status(),
+                );
+            }
         }
         // ターミナルの本体（開いた後だけ）。ツリーと同じく周りの領域の前に描く（`paint_chrome` は本体を塗らない）
         terminal_flow::paint(st, win, r, dirty);
         st.shell.shape_status(win.shaper()); // カーソル位置は枠 1 つを使い回す（キャッシュを増やさない）
         st.shell.paint_chrome(r, dirty);
-        // ファイル名検索はツリーとエディタにまたがるので最後（R-09）
+        // ファイル名検索・行へ移動・ブランチ切替はツリーとエディタにまたがるので最後（R-09）
         if let Some(qo) = st.quick_open.as_mut()
             && qo.rect().intersects(&dirty)
         {
@@ -2394,6 +3232,11 @@ impl WindowHandler for AppHandler {
             && g.rect().intersects(&dirty)
         {
             g.paint(r, win.shaper(), theme);
+        }
+        if let Some(bp) = st.branch_picker.as_mut()
+            && bp.rect().intersects(&dirty)
+        {
+            bp.paint(r, win.shaper(), theme);
         }
         // 最初の描画が終わってから測定用のフォルダ・ファイルを開く（M-54）
         workspace_flow::fire_perf_workspace(self, win);
@@ -2415,6 +3258,10 @@ impl WindowHandler for AppHandler {
             terminal_flow::start_window(&mut self.state, win);
         } else {
             goto_flow::relayout(self, win);
+            if let Some(bp) = self.state.branch_picker.as_mut() {
+                let top = self.state.shell.current_layout().editor.y;
+                bp.layout(size, top);
+            }
             self.state.view.ensure_metrics(win.shaper());
         }
         if !self.state.tabs_synced {
@@ -2432,7 +3279,13 @@ impl WindowHandler for AppHandler {
             return true;
         }
         self.dismiss_tooltip(win);
-        // ファイル名検索の表示中はこの画面が受ける（検索バーより前。Alt+F4・F6 だけ従来へ：単位 #8 の R-09）
+        // ブランチ切替・行へ移動・ファイル名検索の表示中は最優先で受ける（Alt+F4・F6 だけ従来へ）
+        if self.bp_key(win, &e) {
+            self.state.shell.key_taken(e.vk);
+            self.sync_status(win);
+            self.sync_ime(win);
+            return true;
+        }
         if goto_flow::on_key(self, win, &e) {
             self.state.shell.key_taken(e.vk);
             self.sync_ime(win);
@@ -2444,13 +3297,20 @@ impl WindowHandler for AppHandler {
             self.sync_ime(win);
             return true;
         }
-        if tree_ops::edit_key(self, win, &e) {
+        if !self.state.shell.is_source_control_visible() && tree_ops::edit_key(self, win, &e) {
             self.state.shell.key_taken(e.vk);
             self.sync_ime(win);
             return true;
         }
         // 検索・置換バーが先に処理する（処理しなかったキーは従来の経路：R-07）
         if find_flow::on_key(self, win, &e) {
+            self.state.shell.key_taken(e.vk);
+            self.sync_status(win);
+            self.sync_ime(win);
+            return true;
+        }
+        // ソース管理パネルにフォーカスがあるとき、パネル専用・入力欄のキーは Shell より先に受ける
+        if self.sc_key(win, &e) {
             self.state.shell.key_taken(e.vk);
             self.sync_status(win);
             self.sync_ime(win);
@@ -2482,6 +3342,7 @@ impl WindowHandler for AppHandler {
         if !handled
             && !e.composing
             && self.state.shell.focus() == Area::Tree
+            && !self.state.shell.is_source_control_visible()
             && workspace_flow::tree_key(self, win, &e)
         {
             handled = true;
@@ -2512,6 +3373,10 @@ impl WindowHandler for AppHandler {
             return;
         }
         self.dismiss_tooltip(win);
+        if self.bp_char(win, text) {
+            self.sync_ime(win);
+            return;
+        }
         if goto_flow::on_char(self, win, text) {
             self.sync_ime(win);
             return;
@@ -2520,10 +3385,21 @@ impl WindowHandler for AppHandler {
             self.sync_ime(win);
             return;
         }
-        // ツリーの頭文字ジャンプ（M-51：単位 #8）
+        // ソース管理パネルのコミット入力欄・ツリーの頭文字ジャンプ（M-51：単位 #8・#23）
         if self.state.shell.focus() == Area::Tree
             && self.state.shell.menu_bar_state() == MenuBarState::Inactive
         {
+            if self.state.shell.is_source_control_visible() {
+                if let Some(sc) = self.state.source_control.as_mut()
+                    && sc.sub_focus() == ScFocus::CommitInput
+                    && sc.on_char(text)
+                    && let Some(r) = self.state.shell.tree_rect()
+                {
+                    win.invalidate(Some(r));
+                }
+                self.sync_ime(win);
+                return;
+            }
             workspace_flow::tree_char(self, win, text);
             self.sync_ime(win);
             return;
@@ -2550,7 +3426,11 @@ impl WindowHandler for AppHandler {
         if exit_flow::blocks_input(&self.state) {
             return;
         }
-        // ファイル名検索の表示中：画面の上はこの画面。外の押下は閉じてから従来の経路へ（A-010：単位 #8）
+        // ブランチ切替・行へ移動・ファイル名検索の表示中：画面の上はこの画面。外の押下は閉じてから従来の経路へ
+        if self.bp_mouse(win, &e) {
+            self.sync_ime(win);
+            return;
+        }
         if goto_flow::on_mouse(self, win, &e) {
             self.sync_ime(win);
             return;
@@ -2559,8 +3439,36 @@ impl WindowHandler for AppHandler {
             self.sync_ime(win);
             return;
         }
+        // ソース管理パネルのつまみ・コミット入力欄のドラッグ中は `Move`／`Up` をパネルへ
+        if self.state.sc_mouse_down
+            && self.state.shell.is_source_control_visible()
+            && matches!(e.kind, MouseKind::Move | MouseKind::Up)
+        {
+            if e.kind == MouseKind::Up {
+                self.state.sc_mouse_down = false;
+            }
+            let action = self
+                .state
+                .source_control
+                .as_mut()
+                .and_then(|sc| sc.on_mouse(&e, win.shaper()));
+            if let Some(r) = self.state.shell.tree_rect() {
+                win.invalidate(Some(r));
+            }
+            if let Some(action) = action {
+                self.handle_sc_action(win, action);
+            }
+            self.sync_status(win);
+            if e.kind == MouseKind::Up {
+                self.sync_ime(win);
+            }
+            return;
+        }
         // ツリーのつまみのドラッグ中は `Move`／`Up` をツリーへ
-        if self.state.tree_view.is_dragging() && matches!(e.kind, MouseKind::Move | MouseKind::Up) {
+        if !self.state.shell.is_source_control_visible()
+            && self.state.tree_view.is_dragging()
+            && matches!(e.kind, MouseKind::Move | MouseKind::Up)
+        {
             workspace_flow::tree_mouse(self, win, &e);
             return;
         }
@@ -2644,7 +3552,7 @@ impl WindowHandler for AppHandler {
                 terminal_flow::on_mouse(&mut self.state, win, &e);
             }
         }
-        // ツリー領域の上の押下・ホイール・ホバー（`Shell` がフォーカスを移した後：単位 #8）。`Leave` も渡す
+        // ツリー・ソース管理領域の上の押下・ホイール・ホバー（`Shell` がフォーカスを移した後）。`Leave` も渡す
         let over_tree = self
             .state
             .shell
@@ -2654,7 +3562,34 @@ impl WindowHandler for AppHandler {
             && res.open_menu.is_none()
             && (over_tree || e.kind == MouseKind::Leave)
         {
-            workspace_flow::tree_mouse(self, win, &e);
+            if self.state.shell.is_source_control_visible() {
+                if matches!(e.kind, MouseKind::Down | MouseKind::DoubleClick)
+                    && matches!(e.button, MouseButton::Left | MouseButton::Right)
+                    && over_tree
+                    && self.state.shell.focus() != Area::Tree
+                {
+                    self.state.shell.set_focus(Area::Tree);
+                    win.invalidate(None);
+                }
+                if e.kind == MouseKind::Down && e.button == MouseButton::Left && over_tree {
+                    self.state.sc_mouse_down = true;
+                } else if e.kind == MouseKind::Up {
+                    self.state.sc_mouse_down = false;
+                }
+                let action = self
+                    .state
+                    .source_control
+                    .as_mut()
+                    .and_then(|sc| sc.on_mouse(&e, win.shaper()));
+                if let Some(r) = self.state.shell.tree_rect() {
+                    win.invalidate(Some(r));
+                }
+                if let Some(action) = action {
+                    self.handle_sc_action(win, action);
+                }
+            } else {
+                workspace_flow::tree_mouse(self, win, &e);
+            }
         }
         find_flow::after_focus_change(self, win); // ツリー等のクリックで領域が移ったらバーのフォーカスを外す
         self.sync_status(win);
@@ -2668,6 +3603,14 @@ impl WindowHandler for AppHandler {
     }
 
     fn cursor_at(&self, p: PointDip) -> CursorShape {
+        if let Some(c) = self
+            .state
+            .branch_picker
+            .as_ref()
+            .and_then(|b| b.cursor_at(p))
+        {
+            return c;
+        }
         if let Some(c) = self.state.goto.as_ref().and_then(|g| g.cursor_at(p)) {
             return c;
         }
@@ -2678,11 +3621,21 @@ impl WindowHandler for AppHandler {
         if let Some(c) = self.state.find.as_ref().and_then(|b| b.cursor_at(p)) {
             return c;
         }
-        if self
-            .state
-            .tree_view
-            .input_rect()
-            .is_some_and(|r| r.contains(p))
+        if self.state.shell.is_source_control_visible()
+            && let Some(c) = self
+                .state
+                .source_control
+                .as_ref()
+                .and_then(|sc| sc.cursor_at(p))
+        {
+            return c;
+        }
+        if !self.state.shell.is_source_control_visible()
+            && self
+                .state
+                .tree_view
+                .input_rect()
+                .is_some_and(|r| r.contains(p))
         {
             return CursorShape::IBeam;
         }
@@ -2764,12 +3717,29 @@ impl WindowHandler for AppHandler {
                 ImeEvent::Composition(_) => st.ime_orphan = false,
             }
         }
-        // ファイル名検索の入力欄（タブが無くても使える：単位 #8）
+        // ブランチ切替・行へ移動・ファイル名検索の入力欄（タブが無くても使える）
+        if self.bp_ime(win, &ev) {
+            self.sync_ime(win);
+            return;
+        }
         if goto_flow::on_ime(self, win, &ev) {
             self.sync_ime(win);
             return;
         }
         if workspace_flow::qo_ime(self, win, &ev) {
+            self.sync_ime(win);
+            return;
+        }
+        if !self.state.view.is_composing()
+            && self.state.shell.focus() == Area::Tree
+            && self.state.shell.is_source_control_visible()
+        {
+            if let Some(sc) = self.state.source_control.as_mut()
+                && sc.on_ime(&ev)
+                && let Some(r) = self.state.shell.tree_rect()
+            {
+                win.invalidate(Some(r));
+            }
             self.sync_ime(win);
             return;
         }
@@ -2812,11 +3782,23 @@ impl WindowHandler for AppHandler {
 
     fn ime_char_rect(&self, byte: usize) -> Option<RectDip> {
         let st = &self.state;
+        if let Some(bp) = st.branch_picker.as_ref() {
+            return bp.ime_char_rect(byte);
+        }
         if let Some(g) = st.goto.as_ref() {
             return g.ime_char_rect(byte);
         }
         if let Some(qo) = st.quick_open.as_ref() {
             return qo.ime_char_rect(byte);
+        }
+        if !st.view.is_composing()
+            && st.shell.focus() == Area::Tree
+            && st.shell.is_source_control_visible()
+        {
+            return st
+                .source_control
+                .as_ref()
+                .and_then(|sc| sc.ime_char_rect(byte));
         }
         if !st.view.is_composing() && tree_ops::editing_focused(self) {
             return st.tree_view.ime_char_rect(byte);
@@ -2843,6 +3825,10 @@ impl WindowHandler for AppHandler {
     fn capture_lost(&mut self, win: &dyn Window) {
         self.state.view.capture_lost(win);
         self.state.tree_view.capture_lost();
+        self.state.sc_mouse_down = false;
+        if let Some(sc) = self.state.source_control.as_mut() {
+            sc.capture_lost();
+        }
     }
 
     fn dpi_changed(&mut self, win: &dyn Window, _dpi: u32) {
@@ -2930,11 +3916,36 @@ impl WindowHandler for AppHandler {
         if self.state.shell.term_only() {
             return Some(self.state.git.probe_for_tab(false, None));
         }
-        Some(
-            self.state
-                .git
-                .probe_for_tab(self.state.settings.git_status, self.state.tabs.active()),
-        )
+        let mut p = self
+            .state
+            .git
+            .probe_for_tab(self.state.settings.git_status, self.state.tabs.active());
+        p.sidebar_sc = self.state.shell.is_source_control_visible();
+        p.sc_focused = p.sidebar_sc && self.state.shell.focus() == Area::Tree;
+        p.sc_input_focused = p.sc_focused
+            && self
+                .state
+                .source_control
+                .as_ref()
+                .is_some_and(|sc| sc.sub_focus() == ScFocus::CommitInput);
+        p.commit_chars = self
+            .state
+            .source_control
+            .as_ref()
+            .map_or(0, SourceControlView::commit_chars);
+        if let Some(bp) = self.state.branch_picker.as_ref() {
+            let bpp = bp.probe();
+            p.branch_picker_open = bpp.open;
+            p.branch_picker_count = bpp.count;
+            p.branch_picker_can_create = bpp.can_create;
+            p.branch_picker_invalid = bpp.invalid_name;
+        }
+        p.status_git_rect = self
+            .state
+            .shell
+            .status_git_rect()
+            .map_or((0.0, 0.0, 0.0, 0.0), |r| (r.x, r.y, r.w, r.h));
+        Some(p)
     }
 
     fn perf_term(&mut self, code: u32) {
@@ -3077,8 +4088,17 @@ impl WindowHandler for AppHandler {
         if self.state.view.is_composing() {
             win.ime().complete();
         }
+        let sc_owner = self.state.shell.popup_owner() == PopupOwner::SourceControl;
+        let sc_entry = self.state.sc_menu_entry.take();
         let ctx = self.ctx();
         let res = self.state.shell.on_menu_result(r, &ctx);
+        if sc_owner {
+            if let (MenuOutcome::Selected(id), Some(entry_idx)) = (r, sc_entry) {
+                self.apply_sc_menu_item(win, id, entry_idx);
+            }
+            self.sync_ime(win);
+            return;
+        }
         self.apply_input(res, win);
         self.sync_ime(win);
     }
@@ -3115,12 +4135,18 @@ impl WindowHandler for AppHandler {
         if let Some(i) = self.state.dialogs.iter().position(|p| p.tag == tag) {
             self.state.dialogs.remove(i);
         }
-        // Git 変更破棄の確認・エラーダイアログ（単位 #22：tag 22・23）
+        // Git 変更破棄・書き込みエラーダイアログ（単位 #22・#23：tag 22〜26）
         if tag == messages::GIT_DISCARD_CONFIRM_TAG {
             match result {
                 DialogResult::Button(messages::BTN_GIT_DISCARD) => {
                     if let Some(job) = self.state.git.confirm_discard() {
                         self.submit_git(win, job);
+                        self.sync_source_control();
+                        if self.state.shell.is_source_control_visible()
+                            && let Some(r) = self.state.shell.tree_rect()
+                        {
+                            win.invalidate(Some(r));
+                        }
                     }
                 }
                 _ => self.state.git.cancel_discard(),
@@ -3128,7 +4154,13 @@ impl WindowHandler for AppHandler {
             self.sync_ime(win);
             return;
         }
-        if tag == messages::GIT_DISCARD_ERROR_TAG {
+        if matches!(
+            tag,
+            messages::GIT_DISCARD_ERROR_TAG
+                | messages::GIT_COMMIT_ERROR_TAG
+                | messages::GIT_BRANCH_ERROR_TAG
+                | messages::GIT_STAGE_ERROR_TAG
+        ) {
             self.sync_ime(win);
             return;
         }
@@ -3627,6 +4659,7 @@ impl AppHandler {
                 repo_gen,
                 source_path,
                 repo_rel,
+                scope,
                 warn_unsaved,
                 result,
             } => {
@@ -3635,6 +4668,7 @@ impl AppHandler {
                     (req, repo_gen),
                     source_path,
                     repo_rel,
+                    scope,
                     warn_unsaved,
                     result,
                 );
@@ -3648,6 +4682,23 @@ impl AppHandler {
                 result,
             } => {
                 self.on_git_discard_done(win, req, repo_gen, TabId(tab_id), path, result);
+                return;
+            }
+            Notify::GitWriteDone {
+                req,
+                repo_gen,
+                op,
+                result,
+            } => {
+                self.on_git_write_done(win, req, repo_gen, op, result);
+                return;
+            }
+            Notify::GitBranches {
+                req,
+                repo_gen,
+                result,
+            } => {
+                self.on_git_branches_done(win, req, repo_gen, result);
                 return;
             }
             n => n,

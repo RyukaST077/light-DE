@@ -1,4 +1,4 @@
-//! `ulide-perf e2e --only git`：E359〜E386（単位 #21 E359〜E374・単位 #22 E375〜E386、contracts/perf-cli.md §2）。
+//! `ulide-perf e2e --only git`：E359〜E398（単位 #21 E359〜E374・単位 #22 E375〜E386・単位 #23 E387〜E398、contracts/perf-cli.md §2）。
 //!
 //! 実 Release の IDE を `ULIDE_PERF_WORKSPACE` で開き、probe の `git`（`GitInfo`）・`notice`・`tree`・画面の色で判定する。
 //! 準備のリポジトリは本物の `git` CLI で一時フォルダに作り（`std::env::temp_dir()` の下：`target\` は本リポジトリの中なので
@@ -21,6 +21,7 @@ use crate::e2e::Step;
 use crate::e2e_ctx::{Ed, R, WAIT_MS};
 use crate::e2e_ops::{focus_tree, launch_ws_env, select_row, tree_of};
 use crate::e2e_term::THEME_ENV;
+use crate::e2e_tree::WORKSPACE_ENV;
 use crate::fixtures::{DataArea, Fixtures};
 use crate::input::{self, Mods};
 use crate::layout::Panels;
@@ -28,12 +29,13 @@ use crate::probe::{Full, GitInfo, ProbeWindow, fnv1a};
 use crate::proc::{self, Ide};
 use crate::settings_guard::{APP_DIR, SettingsFile};
 
-/// この群のステップ（28 個：単位 #21 E359〜E374 ＋ 単位 #22 E375〜E386）
+/// この群のステップ（40 個：単位 #21 E359〜E374 ＋ 単位 #22 E375〜E386 ＋ 単位 #23 E387〜E398）
 #[allow(dead_code)] // 単体テストが番号を確かめる
-pub const STEP_IDS: [&str; 28] = [
+pub const STEP_IDS: [&str; 40] = [
     "E359", "E360", "E361", "E362", "E363", "E364", "E365", "E366", "E367", "E368", "E369", "E370",
     "E371", "E372", "E373", "E374", "E375", "E376", "E377", "E378", "E379", "E380", "E381", "E382",
-    "E383", "E384", "E385", "E386",
+    "E383", "E384", "E385", "E386", "E387", "E388", "E389", "E390", "E391", "E392", "E393", "E394",
+    "E395", "E396", "E397", "E398",
 ];
 
 /// 自動更新の上限（spec SC：保存・外部操作から 2 秒）
@@ -238,6 +240,26 @@ impl G<'_> {
         env.extend_from_slice(extra);
         launch_ws_env(self.exe, self.shots, ws, None, &env)
     }
+
+    /// ワークスペース `ws` を開いて IDE（ダーク：`THEME_ENV=dark`）を起動する。
+    /// `launch_ws_env` は先頭に `(THEME_ENV, "light")` を積むため、`env_block_multi` の重複を避けて直接起動する。
+    fn launch_dark<'s>(&'s self, ws: &Path, extra: &[(&str, &str)]) -> Result<Ed<'s>, String> {
+        let ws_s = ws.to_string_lossy().into_owned();
+        let base = self.env.ide_env();
+        let mut env: Vec<(&str, &str)> = vec![(THEME_ENV, "dark"), (WORKSPACE_ENV, &ws_s)];
+        env.extend(base.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        env.extend_from_slice(extra);
+        let mut ed = Ed::launch_bare(self.exe, self.shots, &env)?;
+        ed.theme = &DARK;
+        ed.wait("the workspace root is listed", WAIT_MS, |f| {
+            f.tree
+                .as_ref()
+                .is_some_and(|t| t.rows.iter().any(|r| r.depth == 0 && r.state == "loaded"))
+        })?;
+        ed.dock()?;
+        focus_tree(&ed)?;
+        Ok(ed)
+    }
 }
 
 fn gi(f: &Full) -> Result<&GitInfo, String> {
@@ -404,6 +426,24 @@ fn alt_f5(ed: &Ed, back: bool) -> Result<(), String> {
 fn ctrl_shift_d(ed: &Ed) -> Result<(), String> {
     ed.fg()?;
     input::chord(Mods::CTRL_SHIFT, VK_D);
+    Ok(())
+}
+
+fn ctrl_shift_g(ed: &Ed) -> Result<(), String> {
+    ed.fg()?;
+    input::chord(Mods::CTRL_SHIFT, VK_G);
+    Ok(())
+}
+
+fn ctrl_shift_e(ed: &Ed) -> Result<(), String> {
+    ed.fg()?;
+    input::chord(Mods::CTRL_SHIFT, VK_E);
+    Ok(())
+}
+
+fn ctrl_shift_b(ed: &Ed) -> Result<(), String> {
+    ed.fg()?;
+    input::chord(Mods::CTRL_SHIFT, VK_B);
     Ok(())
 }
 
@@ -2170,6 +2210,844 @@ fn e386(g: &G) -> R {
 }
 
 // ---------------------------------------------------------------------------------------------
+// 単位 #23（T028〜T031）：E387〜E398（ソース管理パネル・ステージング・コミット・ブランチ切替）
+
+/// E387（US1）：パネル表示・切替（Ctrl+Shift+G / Ctrl+Shift+E / Ctrl+B）とグループ別件数
+fn e387(g: &G) -> R {
+    let e = g.env;
+    let d = e.std_repo("e387")?;
+    put(&d, "staged.txt", "staged\n")?;
+    e.git(&d, &["add", "staged.txt"])?;
+    put(&d, "a.txt", &format!("{}changed\n", lines("a", 10)))?;
+    put(&d, "u.txt", "untracked\n")?;
+    let ed = g.launch(&d, &[])?;
+    let (f0, _) = wait_git(&ed, "repo active with 3 changes", UPD_MS, |b| {
+        b.active && b.dirty_count == 3
+    })?;
+    let b0 = gi(&f0)?;
+    ensure(!b0.sidebar_sc, || {
+        format!("startup sidebar_sc should be false: {}", b0.brief())
+    })?;
+    // Ctrl+Shift+G → ソース管理パネルへ切替・フォーカス・件数確認
+    ctrl_shift_g(&ed)?;
+    let (f1, ms_open) = wait_git(&ed, "source control opened and focused", WAIT_MS, |b| {
+        b.sidebar_sc && b.sc_focused
+    })?;
+    let b1 = gi(&f1)?;
+    ensure(
+        b1.staged_count == 1 && b1.unstaged_count == 2 && b1.conflict_count == 0,
+        || format!("unexpected section counts: {}", b1.brief()),
+    )?;
+    // Ctrl+B 2 回でサイドバーを非表示 → ソース管理パネルのまま再表示
+    ed.fg()?;
+    input::chord(Mods::CTRL, VK_B);
+    wait_git(&ed, "sidebar hidden via Ctrl+B", WAIT_MS, |b| !b.sidebar_sc)?;
+    ed.fg()?;
+    input::chord(Mods::CTRL, VK_B);
+    wait_git(&ed, "sidebar restored via Ctrl+B", WAIT_MS, |b| {
+        b.sidebar_sc && b.staged_count == 1 && b.unstaged_count == 2
+    })?;
+    // Ctrl+Shift+E → ファイルツリー（エクスプローラー）へ戻す
+    ctrl_shift_e(&ed)?;
+    let (f2, _) = wait_git(&ed, "switched back to explorer", WAIT_MS, |b| {
+        !b.sidebar_sc && !b.sc_focused
+    })?;
+    ensure(f2.tree.as_ref().is_some_and(|t| t.rect[2] > 0.0), || {
+        "explorer tree is not visible after Ctrl+Shift+E".to_string()
+    })?;
+    ed.finish();
+    Ok(format!(
+        "startup sidebar_sc=false; Ctrl+Shift+G opened in {ms_open:.0} ms (staged 1, unstaged 2, conflict 0); Ctrl+B hid & restored cleanly; Ctrl+Shift+E returned to explorer"
+    ))
+}
+
+/// E388（US1）：非 Git フォルダ・`git.status = false` 時のソース管理パネル案内表示（エラーダイアログなし）
+fn e388(g: &G) -> R {
+    let e = g.env;
+    // (1) 非 Git フォルダ
+    let plain = e.dir("e388-plain");
+    put(&plain, "p.txt", "plain\n")?;
+    {
+        let ed = g.launch(&plain, &[])?;
+        sleep(Duration::from_millis(800));
+        ctrl_shift_g(&ed)?;
+        let (f, _) = wait_git(&ed, "non-git SC opened", WAIT_MS, |b| {
+            b.sidebar_sc && b.sc_focused
+        })?;
+        let b = gi(&f)?;
+        ensure(
+            !b.active && b.staged_count == 0 && b.unstaged_count == 0 && b.conflict_count == 0,
+            || format!("non-git SC state wrong: {}", b.brief()),
+        )?;
+        no_dialog(&ed)?;
+        ed.finish();
+    }
+    // (2) git.status = false
+    let d = e.std_repo("e388-disabled")?;
+    put(&d, "a.txt", &format!("{}changed\n", lines("a", 10)))?;
+    {
+        let area = DataArea::new()?;
+        SettingsFile::in_dir(&area.path().join(APP_DIR)).write(b"[git]\nstatus = false\n")?;
+        let ed = g.launch(&d, &[area.env()])?;
+        sleep(Duration::from_millis(800));
+        ctrl_shift_g(&ed)?;
+        let (f, _) = wait_git(&ed, "disabled SC opened", WAIT_MS, |b| {
+            b.sidebar_sc && b.sc_focused
+        })?;
+        sleep(Duration::from_millis(400));
+        let b = gi(&f)?;
+        let b_after = gb(&ed)?;
+        ensure(
+            !b.enabled && !b.active && b_after.runner_calls == 0 && !b_after.active,
+            || format!("git.status=false SC state wrong: {}", b_after.brief()),
+        )?;
+        no_dialog(&ed)?;
+        ed.finish();
+    }
+    Ok("non-git folder -> sidebar_sc=true, active=false, no dialog; git.status=false -> sidebar_sc=true, enabled=false, runner_calls=0, no dialog".into())
+}
+
+/// E389（US1）：同一ファイル（MM）のステージ差分・作業差分タブ併存と O キーによる元ファイル表示
+fn e389(g: &G) -> R {
+    let e = g.env;
+    let d = e.std_repo("e389")?;
+    put(&d, "both.txt", &lines("both", 8))?;
+    e.git(&d, &["add", "both.txt"])?;
+    e.git(&d, &["commit", "-q", "-m", "add both"])?;
+    // ステージ変更＋作業ツリー変更（MM）
+    let staged_text = lines("both", 8).replace("both 02", "both 02 staged");
+    put(&d, "both.txt", &staged_text)?;
+    e.git(&d, &["add", "both.txt"])?;
+    let work_text = staged_text.replace("both 06", "both 06 work");
+    put(&d, "both.txt", &work_text)?;
+    let ed = g.launch(&d, &[])?;
+    wait_git(&ed, "MM state recognized", UPD_MS, |b| {
+        b.active && b.staged_count == 1 && b.unstaged_count == 1
+    })?;
+    // 1 つ目（Staged の both.txt）で Enter → ステージ差分タブ
+    ctrl_shift_g(&ed)?;
+    wait_git(&ed, "SC focused (staged)", WAIT_MS, |b| {
+        b.sidebar_sc && b.sc_focused
+    })?;
+    ed.fg()?;
+    input::tap(VK_RETURN);
+    let f1 = ed.wait("staged diff tab opened", WAIT_MS, |f| {
+        f.git
+            .as_ref()
+            .is_some_and(|b| b.active_is_diff && b.diff_hunk_count >= 1)
+            && f.active_tab()
+                .is_some_and(|t| t.name.contains("ステージ差分"))
+    })?;
+    let tabs_after_staged = f1.tabs.len();
+    // ソース管理へ戻り ↓ で Unstaged の both.txt を選んで Enter → 作業差分タブが別タブで併存
+    ctrl_shift_g(&ed)?;
+    wait_git(&ed, "SC focused (for unstaged)", WAIT_MS, |b| {
+        b.sidebar_sc && b.sc_focused
+    })?;
+    ed.fg()?;
+    input::tap(VK_DOWN);
+    sleep(Duration::from_millis(80));
+    input::tap(VK_RETURN);
+    let f2 = ed.wait("unstaged diff tab coexists", WAIT_MS, |f| {
+        f.tabs.len() == tabs_after_staged + 1
+            && f.git
+                .as_ref()
+                .is_some_and(|b| b.active_is_diff && b.diff_hunk_count >= 1)
+            && f.active_tab().is_some_and(|t| t.name.contains("作業差分"))
+    })?;
+    ensure(
+        f2.tabs.iter().any(|t| t.name.contains("ステージ差分"))
+            && f2.tabs.iter().any(|t| t.name.contains("作業差分")),
+        || format!("both diff tabs should coexist: {}", f2.tabs_brief()),
+    )?;
+    // ソース管理へ戻り O キー → 実ファイル both.txt を開く
+    ctrl_shift_g(&ed)?;
+    wait_git(&ed, "SC focused (for open file)", WAIT_MS, |b| {
+        b.sidebar_sc && b.sc_focused
+    })?;
+    ed.fg()?;
+    input::tap(VK_O);
+    let f3 = ed.wait("source file opened via O", WAIT_MS, |f| {
+        f.is_active("both.txt") && !f.busy() && f.git.as_ref().is_some_and(|b| !b.active_is_diff)
+    })?;
+    ed.finish();
+    Ok(format!(
+        "MM file: staged & unstaged diff tabs coexisted (tabs {} -> {}); O key opened real file (active_is_diff=false, tabs {})",
+        tabs_after_staged,
+        f2.tabs.len(),
+        f3.tabs.len()
+    ))
+}
+
+/// E390（US2）：パネルからのファイル単位ステージ／アンステージ（Space）と実 git 状態の照合
+fn e390(g: &G) -> R {
+    let e = g.env;
+    let d = e.dir("e390");
+    fs::create_dir_all(&d).map_err(|x| format!("create: {x}"))?;
+    e.git(&d, &["init", "-q", "-b", "main"])?;
+    e.git(&d, &["config", "core.autocrlf", "false"])?;
+    put(&d, "a.txt", &lines("a", 8))?;
+    e.git(&d, &["add", "a.txt"])?;
+    e.git(&d, &["commit", "-q", "-m", "init"])?;
+    put(&d, "a.txt", &format!("{}mod\n", lines("a", 8)))?;
+    put(&d, "b.txt", "untracked\n")?;
+
+    let ed = g.launch(&d, &[])?;
+    wait_git(&ed, "2 unstaged changes", UPD_MS, |b| {
+        b.active && b.staged_count == 0 && b.unstaged_count == 2
+    })?;
+    ctrl_shift_g(&ed)?;
+    wait_git(&ed, "SC focused", WAIT_MS, |b| b.sidebar_sc && b.sc_focused)?;
+    // Space で先頭エントリ（a.txt）をステージ
+    ed.fg()?;
+    input::tap(VK_SPACE);
+    let (f1, ms_stage) = wait_git(&ed, "staged 1 file", WAIT_MS, |b| {
+        b.stage_ops_completed >= 1 && b.staged_count == 1 && b.unstaged_count == 1
+    })?;
+    let cached_after_stage = e.git(&d, &["diff", "--cached", "--name-only"])?;
+    ensure(cached_after_stage == "a.txt", || {
+        format!(
+            "git index mismatch after stage (lines {})",
+            cached_after_stage.lines().count()
+        )
+    })?;
+    // 先頭（Staged の a.txt）を選んで Space でアンステージ
+    ed.fg()?;
+    input::tap(VK_HOME);
+    sleep(Duration::from_millis(80));
+    input::tap(VK_SPACE);
+    let (f2, ms_unstage) = wait_git(&ed, "unstaged 1 file", WAIT_MS, |b| {
+        b.stage_ops_completed >= 2 && b.staged_count == 0 && b.unstaged_count == 2
+    })?;
+    let cached_after_unstage = e.git(&d, &["diff", "--cached", "--name-only"])?;
+    let work_after_unstage = e.git(&d, &["diff", "--name-only"])?;
+    let untracked_after_unstage = e.git(&d, &["ls-files", "--others", "--exclude-standard"])?;
+    ensure(
+        cached_after_unstage.is_empty()
+            && work_after_unstage == "a.txt"
+            && untracked_after_unstage == "b.txt",
+        || {
+            format!(
+                "git status mismatch after unstage (cached {}, work {}, untracked {})",
+                cached_after_unstage.lines().count(),
+                work_after_unstage.lines().count(),
+                untracked_after_unstage.lines().count()
+            )
+        },
+    )?;
+    let (ops1, ops2) = (gi(&f1)?.stage_ops_completed, gi(&f2)?.stage_ops_completed);
+    ed.finish();
+    Ok(format!(
+        "Space stage ({ms_stage:.0} ms, ops={ops1}, 1/1) & unstage ({ms_unstage:.0} ms, ops={ops2}, 0/2) verified against git index/worktree"
+    ))
+}
+
+/// E391（US2）：一括ステージ／アンステージ（初期コミット前の unborn HEAD 対応）およびメニュー単体操作
+fn e391(g: &G) -> R {
+    let e = g.env;
+    // (a) 初期コミット前（unborn HEAD）で一括ステージ(E) → 一括アンステージ(L)
+    let d1 = e.dir("e391-init");
+    fs::create_dir_all(&d1).map_err(|x| format!("create: {x}"))?;
+    e.git(&d1, &["init", "-q", "-b", "main"])?;
+    e.git(&d1, &["config", "core.autocrlf", "false"])?;
+    put(&d1, "f1.txt", "one\n")?;
+    put(&d1, "f2.txt", "two\n")?;
+    {
+        let ed = g.launch(&d1, &[])?;
+        wait_git(&ed, "unborn HEAD with 2 untracked", UPD_MS, |b| {
+            b.active && b.initial && b.staged_count == 0 && b.unstaged_count == 2
+        })?;
+        git_menu(&ed, VK_E)?;
+        wait_git(&ed, "stage all on unborn HEAD", WAIT_MS, |b| {
+            b.stage_ops_completed >= 1 && b.staged_count == 2 && b.unstaged_count == 0
+        })?;
+        git_menu(&ed, VK_L)?;
+        wait_git(&ed, "unstage all on unborn HEAD", WAIT_MS, |b| {
+            b.stage_ops_completed >= 2 && b.staged_count == 0 && b.unstaged_count == 2
+        })?;
+        let cached = e.git(&d1, &["diff", "--cached", "--name-only"])?;
+        let untracked = e.git(&d1, &["ls-files", "--others", "--exclude-standard"])?;
+        ensure(cached.is_empty() && untracked.lines().count() == 2, || {
+            format!(
+                "unborn HEAD unstage-all mismatch (cached {}, untracked {})",
+                cached.lines().count(),
+                untracked.lines().count()
+            )
+        })?;
+        ed.finish();
+    }
+    // (b) 通常リポジトリでアクティブタブの単体ステージ(A) → アンステージ(U)
+    let d2 = e.std_repo("e391-norm")?;
+    put(&d2, "a.txt", &format!("{}mod\n", lines("a", 10)))?;
+    {
+        let ed = g.launch(&d2, &[])?;
+        wait_git(&ed, "normal repo 1 unstaged", UPD_MS, |b| {
+            b.active && !b.initial && b.staged_count == 0 && b.unstaged_count == 1
+        })?;
+        open_file(&ed, &d2.join("a.txt"))?;
+        git_menu(&ed, VK_A)?;
+        wait_git(&ed, "menu stage active file", WAIT_MS, |b| {
+            b.stage_ops_completed >= 1 && b.staged_count == 1 && b.unstaged_count == 0
+        })?;
+        git_menu(&ed, VK_U)?;
+        wait_git(&ed, "menu unstage active file", WAIT_MS, |b| {
+            b.stage_ops_completed >= 2 && b.staged_count == 0 && b.unstaged_count == 1
+        })?;
+        let cached = e.git(&d2, &["diff", "--cached", "--name-only"])?;
+        let work = e.git(&d2, &["diff", "--name-only"])?;
+        ensure(cached.is_empty() && work == "a.txt", || {
+            format!(
+                "menu single unstage mismatch (cached {}, work {})",
+                cached.lines().count(),
+                work.lines().count()
+            )
+        })?;
+        ed.finish();
+    }
+    Ok("unborn HEAD Alt+G E/L staged 2/0 then unstaged 0/2; normal repo Alt+G A/U staged 1/0 then unstaged 0/1".into())
+}
+
+/// E392（US2）：パネルからの変更破棄確認（未追跡 I-410 ガード・C-011 キャンセル・C-011 承認）
+fn e392(g: &G) -> R {
+    let e = g.env;
+    let d = e.dir("e392");
+    fs::create_dir_all(&d).map_err(|x| format!("create: {x}"))?;
+    e.git(&d, &["init", "-q", "-b", "main"])?;
+    e.git(&d, &["config", "core.autocrlf", "false"])?;
+    let head_text = lines("t", 6);
+    put(&d, "tracked.txt", &head_text)?;
+    e.git(&d, &["add", "tracked.txt"])?;
+    e.git(&d, &["commit", "-q", "-m", "init"])?;
+    let mod_text = format!("{head_text}modified\n");
+    let untracked_text = "untracked\n";
+    put(&d, "tracked.txt", &mod_text)?;
+    put(&d, "new.txt", untracked_text)?;
+
+    let ed = g.launch(&d, &[])?;
+    wait_git(&ed, "2 unstaged entries", UPD_MS, |b| {
+        b.active && b.staged_count == 0 && b.unstaged_count == 2
+    })?;
+    ctrl_shift_g(&ed)?;
+    wait_git(&ed, "SC focused", WAIT_MS, |b| b.sidebar_sc && b.sc_focused)?;
+    // 昇順ソートにより先頭は new.txt（未追跡）→ Delete でダイアログなし I-410
+    ed.fg()?;
+    input::tap(VK_DELETE);
+    wait_notice(&ed, "I-410")?;
+    no_dialog(&ed)?;
+    ensure(gb(&ed)?.discard_completed_count == 0, || {
+        "untracked Delete incremented discard_completed_count".into()
+    })?;
+    // ↓ で tracked.txt を選択 → Delete → C-011 を Esc キャンセル（ハッシュ不変）
+    ed.fg()?;
+    input::tap(VK_DOWN);
+    sleep(Duration::from_millis(80));
+    input::tap(VK_DELETE);
+    dialog::answer(&ed.win, &ed.ide, "C-011", dialog::Answer::Esc)?;
+    sleep(Duration::from_millis(300));
+    no_dialog(&ed)?;
+    let disk_after_cancel =
+        fs::read(d.join("tracked.txt")).map_err(|e| format!("read tracked: {e}"))?;
+    ensure(
+        fnv1a(&disk_after_cancel) == fnv1a(mod_text.as_bytes())
+            && gb(&ed)?.discard_completed_count == 0,
+        || "cancel changed tracked file or discard count".into(),
+    )?;
+    // 再度 Delete → C-011 を Alt+D 承認 → HEAD 復元・unstaged_count == 1・new.txt 無傷
+    ed.fg()?;
+    input::tap(VK_DELETE);
+    confirm_c011(&ed)?;
+    wait_git(&ed, "panel discard completed", WAIT_MS, |b| {
+        b.discard_completed_count == 1 && b.unstaged_count == 1 && b.dirty_count == 1
+    })?;
+    let disk_after_ok =
+        fs::read(d.join("tracked.txt")).map_err(|e| format!("read tracked: {e}"))?;
+    let disk_untracked = fs::read(d.join("new.txt")).map_err(|e| format!("read untracked: {e}"))?;
+    ensure(
+        fnv1a(&disk_after_ok) == fnv1a(head_text.as_bytes())
+            && fnv1a(&disk_untracked) == fnv1a(untracked_text.as_bytes()),
+        || "after discard: tracked did not match HEAD or untracked was altered".into(),
+    )?;
+    ed.finish();
+    Ok("untracked Delete -> I-410 (no dialog); tracked C-011 Esc -> hash unchanged (discards 0); tracked C-011 Alt+D -> reverted to HEAD (discards 1, unstaged 1, untracked intact)".into())
+}
+
+/// E393（US3）：コミット作成（日本語含むメッセージ・Ctrl+Enter）と自動同期・実 git log 検証
+fn e393(g: &G) -> R {
+    let e = g.env;
+    let d = e.std_repo("e393")?;
+    e.git(&d, &["config", "user.name", "ulide-e2e"])?;
+    e.git(&d, &["config", "user.email", "e2e@example.invalid"])?;
+    e.git(&d, &["config", "commit.gpgsign", "false"])?;
+    put(&d, "a.txt", &format!("{}committed\n", lines("a", 10)))?;
+    e.git(&d, &["add", "a.txt"])?;
+
+    let ed = g.launch(&d, &[])?;
+    wait_git(&ed, "1 staged change", UPD_MS, |b| {
+        b.active && b.staged_count == 1 && b.unstaged_count == 0
+    })?;
+    git_menu(&ed, VK_M)?;
+    wait_git(&ed, "commit input focused", WAIT_MS, |b| {
+        b.sidebar_sc && b.sc_focused && b.sc_input_focused
+    })?;
+    let msg = "feat: 日本語テスト commit";
+    let msg_chars = msg.chars().count();
+    ed.fg()?;
+    input::type_text(msg);
+    wait_git(&ed, "commit message typed", WAIT_MS, |b| {
+        b.commit_chars == msg_chars
+    })?;
+    ed.fg()?;
+    input::chord(Mods::CTRL, VK_RETURN);
+    wait_notice(&ed, "I-417")?;
+    let (_, ms_sync) = wait_git(&ed, "commit synced", WAIT_MS, |b| {
+        b.commits_completed == 1 && b.commit_chars == 0 && b.staged_count == 0 && b.dirty_count == 0
+    })?;
+    let head_subj = e.git(
+        &d,
+        &[
+            "-c",
+            "i18n.logOutputEncoding=utf-8",
+            "log",
+            "-1",
+            "--format=%s",
+        ],
+    )?;
+    ensure(fnv1a(head_subj.as_bytes()) == fnv1a(msg.as_bytes()), || {
+        format!(
+            "git log subject hash mismatch (got {} chars h={:016x}, want {} chars h={:016x})",
+            head_subj.chars().count(),
+            fnv1a(head_subj.as_bytes()),
+            msg_chars,
+            fnv1a(msg.as_bytes())
+        )
+    })?;
+    ed.finish();
+    Ok(format!(
+        "Alt+G M -> typed {msg_chars} chars -> Ctrl+Enter: I-417, commits_completed=1, commit_chars=0, staged=0, dirty=0 ({ms_sync:.0} ms); git log subject hash matched ({:016x})",
+        fnv1a(msg.as_bytes())
+    ))
+}
+
+/// E394（US3）：コミット事前検証（空メッセージ I-414・ステージ 0 件 I-415・コンフリクト中 I-416）
+fn e394(g: &G) -> R {
+    let e = g.env;
+    // (a) 空メッセージ → I-414
+    {
+        let d = e.std_repo("e394-empty")?;
+        put(&d, "a.txt", &format!("{}staged\n", lines("a", 10)))?;
+        e.git(&d, &["add", "a.txt"])?;
+        let ed = g.launch(&d, &[])?;
+        wait_git(&ed, "1 staged", UPD_MS, |b| b.active && b.staged_count == 1)?;
+        git_menu(&ed, VK_M)?;
+        wait_git(&ed, "commit input focused", WAIT_MS, |b| {
+            b.sidebar_sc && b.sc_input_focused
+        })?;
+        ed.fg()?;
+        input::chord(Mods::CTRL, VK_RETURN);
+        wait_notice(&ed, "I-414")?;
+        let b = gb(&ed)?;
+        ensure(b.commits_completed == 0 && b.staged_count == 1, || {
+            b.brief()
+        })?;
+        no_dialog(&ed)?;
+        ed.finish();
+    }
+    // (b) ステージ 0 件 → I-415 かつ入力 3 文字保持
+    {
+        let d = e.std_repo("e394-nostaged")?;
+        put(&d, "a.txt", &format!("{}unstaged\n", lines("a", 10)))?;
+        let ed = g.launch(&d, &[])?;
+        wait_git(&ed, "unstaged only", UPD_MS, |b| {
+            b.active && b.staged_count == 0 && b.unstaged_count == 1
+        })?;
+        git_menu(&ed, VK_M)?;
+        wait_git(&ed, "commit input focused", WAIT_MS, |b| {
+            b.sidebar_sc && b.sc_input_focused
+        })?;
+        ed.fg()?;
+        input::type_text("msg");
+        wait_git(&ed, "3 chars typed", WAIT_MS, |b| b.commit_chars == 3)?;
+        ed.fg()?;
+        input::chord(Mods::CTRL, VK_RETURN);
+        wait_notice(&ed, "I-415")?;
+        let b = gb(&ed)?;
+        ensure(b.commits_completed == 0 && b.commit_chars == 3, || {
+            b.brief()
+        })?;
+        no_dialog(&ed)?;
+        ed.finish();
+    }
+    // (c) コンフリクト中 → I-416
+    {
+        let d = e.std_repo("e394-conflict")?;
+        put(&d, "c.txt", &lines("c", 6))?;
+        e.git(&d, &["add", "c.txt"])?;
+        e.git(&d, &["commit", "-q", "-m", "add c"])?;
+        e.git(&d, &["checkout", "-q", "-b", "other"])?;
+        put(&d, "c.txt", &lines("c", 6).replace("c 03", "c 03 other"))?;
+        e.git(&d, &["commit", "-q", "-a", "-m", "other"])?;
+        e.git(&d, &["checkout", "-q", "main"])?;
+        put(&d, "c.txt", &lines("c", 6).replace("c 03", "c 03 main"))?;
+        e.git(&d, &["commit", "-q", "-a", "-m", "main"])?;
+        let (code, _) = e.git_raw(&d, &["merge", "other"])?;
+        ensure(code == 1, || format!("fixture: merge exit {code}, want 1"))?;
+        let ed = g.launch(&d, &[])?;
+        wait_git(&ed, "merge conflict active", UPD_MS, |b| {
+            b.active && b.conflict_count >= 1
+        })?;
+        git_menu(&ed, VK_M)?;
+        wait_git(&ed, "commit input focused", WAIT_MS, |b| {
+            b.sidebar_sc && b.sc_input_focused
+        })?;
+        ed.fg()?;
+        input::type_text("msg");
+        wait_git(&ed, "3 chars typed", WAIT_MS, |b| b.commit_chars == 3)?;
+        ed.fg()?;
+        input::chord(Mods::CTRL, VK_RETURN);
+        wait_notice(&ed, "I-416")?;
+        let b = gb(&ed)?;
+        ensure(b.commits_completed == 0 && b.commit_chars == 3, || {
+            b.brief()
+        })?;
+        no_dialog(&ed)?;
+        ed.finish();
+    }
+    Ok("empty message -> I-414 (commits 0); no staged -> I-415 (commits 0, commit_chars=3 preserved); merge conflict -> I-416 (commits 0, commit_chars=3 preserved)".into())
+}
+
+/// E395（US3）：`user.name` 未設定時のコミット失敗（E-404 ダイアログ）と入力・ステージ保持
+fn e395(g: &G) -> R {
+    let e = g.env;
+    // std_repo はローカル .git/config に user.name / user.email を書かない（env.ide_env() はシステム・グローバル設定を遮断）
+    let d = e.std_repo("e395")?;
+    put(&d, "a.txt", &format!("{}staged\n", lines("a", 10)))?;
+    e.git(&d, &["add", "a.txt"])?;
+
+    let ed = g.launch(&d, &[])?;
+    wait_git(&ed, "1 staged change", UPD_MS, |b| {
+        b.active && b.staged_count == 1
+    })?;
+    git_menu(&ed, VK_M)?;
+    wait_git(&ed, "commit input focused", WAIT_MS, |b| {
+        b.sidebar_sc && b.sc_input_focused
+    })?;
+    ed.fg()?;
+    input::type_text("keep-me");
+    wait_git(&ed, "7 chars typed", WAIT_MS, |b| b.commit_chars == 7)?;
+    ed.fg()?;
+    input::chord(Mods::CTRL, VK_RETURN);
+    dialog::answer(&ed.win, &ed.ide, "E-404", dialog::Answer::Enter)?;
+    sleep(Duration::from_millis(200));
+    no_dialog(&ed)?;
+    let b = gb(&ed)?;
+    ensure(
+        b.commits_completed == 0 && b.staged_count == 1 && b.commit_chars == 7,
+        || format!("commit failure did not preserve state: {}", b.brief()),
+    )?;
+    ed.finish();
+    Ok("missing user.name/email -> E-404 shown and dismissed; commits_completed=0, staged_count=1, commit_chars=7 preserved".into())
+}
+
+/// E396（US4）：ステータスバークリック起動・絞り込み・既存ブランチ切替・I-418・差分タブ自動クローズ
+fn e396(g: &G) -> R {
+    let e = g.env;
+    let d = e.std_repo("e396")?;
+    e.git(&d, &["branch", "feature/alpha"])?;
+    // main と feature/alpha で同一コミットの a.txt を変更 → 差分タブを開いたまま競合なく切替できる
+    put(&d, "a.txt", &format!("{}diff-check\n", lines("a", 10)))?;
+
+    let ed = g.launch(&d, &[])?;
+    wait_git(&ed, "main active with 1 change", UPD_MS, |b| {
+        b.active && b.branch == "main" && b.dirty_count == 1
+    })?;
+    open_file(&ed, &d.join("a.txt"))?;
+    focus_editor(&ed)?;
+    ctrl_shift_d(&ed)?;
+    let (f_diff, _) = wait_git(
+        &ed,
+        "diff tab opened and status_git_rect painted",
+        WAIT_MS,
+        |b| {
+            b.active_is_diff
+                && b.diff_hunk_count >= 1
+                && b.status_git_rect[2] > 0.0
+                && b.status_git_rect[3] > 0.0
+        },
+    )?;
+    let rect = gi(&f_diff)?.status_git_rect;
+    let (ox, oy, _, _, sc) = ed.info()?;
+    let (sx, sy) = input::dip_to_screen(
+        (ox, oy),
+        sc,
+        rect[0] + rect[2] / 2.0,
+        rect[1] + rect[3] / 2.0,
+    );
+    ed.fg()?;
+    input::click(sx, sy, input::Button::Left);
+    wait_git(&ed, "branch picker opened with 2 branches", WAIT_MS, |b| {
+        b.branch_picker_open && b.branch_picker_count == 2
+    })?;
+    ed.fg()?;
+    input::type_text("alpha");
+    wait_git(&ed, "filtered to 1 branch", WAIT_MS, |b| {
+        b.branch_picker_open && b.branch_picker_count == 1
+    })?;
+    ed.fg()?;
+    input::tap(VK_RETURN);
+    wait_notice(&ed, "I-418")?;
+    let (f_after, ms_sw) = wait_git(&ed, "switched to feature/alpha", WAIT_MS, |b| {
+        b.branch_switches_completed == 1
+            && b.branch == "feature/alpha"
+            && !b.branch_picker_open
+            && !b.active_is_diff
+    })?;
+    ensure(
+        !f_after.tabs.iter().any(|t| t.name.contains("差分")),
+        || format!("virtual diff tab remained: {}", f_after.tabs_brief()),
+    )?;
+    let cur_branch = e.git(&d, &["branch", "--show-current"])?;
+    ensure(cur_branch == "feature/alpha", || {
+        format!("git branch --show-current mismatch: {cur_branch:?}")
+    })?;
+    ed.finish();
+    Ok(format!(
+        "clicked status_git_rect ({:.0}x{:.0} dip) -> picker 2 -> filtered 1 -> switched to feature/alpha in {ms_sw:.0} ms (I-418, switches=1, diff tabs auto-closed)",
+        rect[2], rect[3]
+    ))
+}
+
+/// E397（US4）：新規ブランチ作成・不正名拒否・競合切替失敗（E-405）の非破壊保護
+fn e397(g: &G) -> R {
+    let e = g.env;
+    let d = e.std_repo("e397")?;
+    put(&d, "shared.txt", "line 1\nline 2\n")?;
+    e.git(&d, &["add", "shared.txt"])?;
+    e.git(&d, &["commit", "-q", "-m", "add shared"])?;
+    e.git(&d, &["checkout", "-q", "-b", "other"])?;
+    put(&d, "shared.txt", "line 1 other\nline 2 other\n")?;
+    e.git(&d, &["commit", "-q", "-a", "-m", "other shared"])?;
+    e.git(&d, &["checkout", "-q", "main"])?;
+
+    let ed = g.launch(&d, &[])?;
+    wait_git(&ed, "main active", UPD_MS, |b| {
+        b.active && b.branch == "main"
+    })?;
+    ctrl_shift_b(&ed)?;
+    wait_git(&ed, "branch picker opened (2)", WAIT_MS, |b| {
+        b.branch_picker_open && b.branch_picker_count == 2
+    })?;
+    // 不正ブランチ名の拒否
+    ed.fg()?;
+    input::type_text("bad..name");
+    wait_git(&ed, "invalid branch name rejected", WAIT_MS, |b| {
+        b.branch_picker_invalid && !b.branch_picker_can_create
+    })?;
+    // 入力をクリアして新規ブランチ作成
+    ed.fg()?;
+    input::chord(Mods::CTRL, VK_A);
+    input::tap(VK_BACK);
+    wait_git(&ed, "picker query cleared", WAIT_MS, |b| {
+        !b.branch_picker_invalid && b.branch_picker_count == 2
+    })?;
+    ed.fg()?;
+    input::type_text("feature/e2e-new");
+    wait_git(&ed, "can create feature/e2e-new", WAIT_MS, |b| {
+        b.branch_picker_can_create && !b.branch_picker_invalid
+    })?;
+    ed.fg()?;
+    input::tap(VK_RETURN);
+    wait_notice(&ed, "I-419")?;
+    wait_git(
+        &ed,
+        "created and switched to feature/e2e-new",
+        WAIT_MS,
+        |b| {
+            b.branch_switches_completed == 1
+                && b.branch == "feature/e2e-new"
+                && !b.branch_picker_open
+        },
+    )?;
+    let cur1 = e.git(&d, &["branch", "--show-current"])?;
+    ensure(cur1 == "feature/e2e-new", || {
+        format!("unexpected branch after create: {cur1:?}")
+    })?;
+    // 未コミットの競合編集を shared.txt へ書き、other へ切替を試みる → E-405 かつファイル無傷
+    let local_edit = "line 1 local-dirty\nline 2 local-dirty\n";
+    put(&d, "shared.txt", local_edit)?;
+    wait_git(&ed, "local edit reflected", UPD_MS, |b| b.dirty_count == 1)?;
+    ctrl_shift_b(&ed)?;
+    wait_git(&ed, "branch picker opened (3)", WAIT_MS, |b| {
+        b.branch_picker_open && b.branch_picker_count == 3
+    })?;
+    ed.fg()?;
+    input::type_text("other");
+    wait_git(&ed, "filtered to other", WAIT_MS, |b| {
+        b.branch_picker_open && b.branch_picker_count == 1
+    })?;
+    ed.fg()?;
+    input::tap(VK_RETURN);
+    dialog::answer(&ed.win, &ed.ide, "E-405", dialog::Answer::Enter)?;
+    sleep(Duration::from_millis(200));
+    no_dialog(&ed)?;
+    let b = gb(&ed)?;
+    let cur2 = e.git(&d, &["branch", "--show-current"])?;
+    let on_disk = fs::read(d.join("shared.txt")).map_err(|e| format!("read shared.txt: {e}"))?;
+    ensure(
+        b.branch == "feature/e2e-new"
+            && b.branch_switches_completed == 1
+            && cur2 == "feature/e2e-new"
+            && fnv1a(&on_disk) == fnv1a(local_edit.as_bytes()),
+        || {
+            format!(
+                "conflict switch failure altered state: branch={:?} git={cur2:?} switches={} disk_hash={:016x}",
+                b.branch,
+                b.branch_switches_completed,
+                fnv1a(&on_disk)
+            )
+        },
+    )?;
+    ed.finish();
+    Ok("invalid name rejected; created feature/e2e-new (I-419, switches=1); conflicting switch to other -> E-405, stayed on feature/e2e-new, local file hash intact".into())
+}
+
+/// E398（共通）：ダークテーマ描画・ワークスペース切替リセット・SCR-019 非波及・残存プロセス 0
+fn e398(g: &G) -> R {
+    let e = g.env;
+    let d = e.std_repo("e398")?;
+    put(&d, "staged.txt", "staged\n")?;
+    e.git(&d, &["add", "staged.txt"])?;
+    put(&d, "a.txt", &format!("{}changed\n", lines("a", 10)))?;
+    let plain = e.dir("e398-plain");
+    put(&plain, "p.txt", "plain\n")?;
+
+    // (1) ダークテーマ起動 → ソース管理パネル描画・ブランチピッカー開閉
+    let mut ed = g.launch_dark(&d, &[])?;
+    ed.wait("dark theme active", WAIT_MS, |f| {
+        f.settings.as_ref().is_some_and(|s| s.dark)
+            && f.git
+                .as_ref()
+                .is_some_and(|b| b.active && b.staged_count == 1 && b.unstaged_count == 1)
+    })?;
+    ctrl_shift_g(&ed)?;
+    wait_git(&ed, "dark SC opened", WAIT_MS, |b| {
+        b.sidebar_sc && b.sc_focused
+    })?;
+    sleep(Duration::from_millis(300));
+    let (shot, sc) = ed.capture()?;
+    let px = |dip: f32| (dip * sc).round() as i32;
+    let (x0, y0, x1, y1) = (px(6.0), px(32.0), px(200.0), px(260.0));
+    let dark_bg_px = shot.count_near(x0, y0, x1, y1, DARK.chrome_bg, TOL);
+    let dark_ink_px = shot.count_near(x0, y0, x1, y1, DARK.chrome_fg, INK_TOL)
+        + shot.count_near(x0, y0, x1, y1, modified(&DARK), INK_TOL)
+        + shot.count_near(x0, y0, x1, y1, added(&DARK), INK_TOL);
+    ensure(dark_bg_px >= 200 && dark_ink_px >= 10, || {
+        format!("dark SC sidebar blank: bg {dark_bg_px}, ink {dark_ink_px}")
+    })?;
+    ed.save_shot("E398-dark", &shot);
+    ctrl_shift_b(&ed)?;
+    wait_git(&ed, "dark branch picker opened", WAIT_MS, |b| {
+        b.branch_picker_open && b.branch_picker_count >= 1
+    })?;
+    ed.fg()?;
+    input::tap(VK_ESCAPE);
+    wait_git(&ed, "dark branch picker closed", WAIT_MS, |b| {
+        !b.branch_picker_open
+    })?;
+
+    // (2) ワークスペース切替でソース管理の入力・件数・状態がリセットされる
+    git_menu(&ed, VK_M)?;
+    wait_git(&ed, "commit input focused for reset test", WAIT_MS, |b| {
+        b.sidebar_sc && b.sc_input_focused
+    })?;
+    ed.fg()?;
+    input::type_text("draft");
+    wait_git(&ed, "draft typed", WAIT_MS, |b| b.commit_chars == 5)?;
+    ed.fg()?;
+    input::open_folder_keys();
+    dialog::pick_folder(&ed.ide, &plain)?;
+    let (_, ms_reset) = wait_git(&ed, "SC reset after workspace switch", WAIT_MS, |b| {
+        !b.active
+            && b.staged_count == 0
+            && b.unstaged_count == 0
+            && b.conflict_count == 0
+            && b.commit_chars == 0
+            && !b.branch_picker_open
+    })?;
+    no_dialog(&ed)?;
+    let main_pid = ed.ide.pid;
+    let main_closed = dialog::close_ide(&mut ed.ide, &ed.win);
+
+    // (3) ターミナル専用ウィンドウ（SCR-019）に［Git(G)］・Ctrl+Shift+G・Ctrl+Shift+B が非波及
+    let ds = d.to_string_lossy().into_owned();
+    let base = e.ide_env();
+    let mut env: Vec<(&str, &str)> = vec![(THEME_ENV, "dark")];
+    env.extend(base.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let ide = proc::launch_term_window(g.exe, &ds, &env)?;
+    let tw = term_ed(ide, g.shots)?;
+    tw.wait("terminal window answers", WAIT_MS, |f| f.git.is_some())?;
+    tw.fg()?;
+    if alt_g_is_free() {
+        input::chord(Mods::ALT, VK_G);
+    } else {
+        input::tap(VK_MENU);
+        sleep(Duration::from_millis(80));
+        input::tap(VK_G);
+    }
+    let git_popup_opened = tw.wait_popup(true, 400);
+    input::tap(VK_ESCAPE);
+    sleep(Duration::from_millis(100));
+    input::chord(Mods::CTRL_SHIFT, VK_G);
+    input::chord(Mods::CTRL_SHIFT, VK_B);
+    sleep(Duration::from_millis(400));
+    let tb = gb(&tw)?;
+    let tw_pid = tw.ide.pid;
+    let kids: Vec<u32> = descendants_of(tw_pid).iter().map(|x| x.0).collect();
+    let mut tw = tw;
+    let tw_closed = dialog::close_ide(&mut tw.ide, &tw.win);
+    for pid in kids {
+        let _ = crate::e2e_term::kill_pid(pid);
+    }
+    ensure(
+        !git_popup_opened
+            && !tb.sidebar_sc
+            && !tb.sc_focused
+            && !tb.branch_picker_open
+            && tb.runner_calls == 0
+            && !tb.active,
+        || {
+            format!(
+                "SCR-019 leaked Git/SC/BranchPicker (popup {git_popup_opened}): {}",
+                tb.brief()
+            )
+        },
+    )?;
+
+    // (4) 全ウィンドウ終了後 ORPHAN_MS 経過で残存プロセス（ulide / git 子孫）が 0
+    sleep(Duration::from_millis(ORPHAN_MS));
+    let all = proc::list_processes();
+    let main_alive = all.iter().any(|(p, _, _)| *p == main_pid);
+    let tw_alive = all.iter().any(|(p, _, _)| *p == tw_pid);
+    let mut left: Vec<String> = descendants_of(main_pid)
+        .into_iter()
+        .chain(descendants_of(tw_pid))
+        .map(|(p, n)| format!("{n}({p})"))
+        .collect();
+    left.sort();
+    left.dedup();
+    ensure(
+        main_closed && tw_closed && !main_alive && !tw_alive && left.is_empty(),
+        || {
+            format!(
+                "leftover processes: main_closed {main_closed} alive {main_alive}, tw_closed {tw_closed} alive {tw_alive}, children {left:?}"
+            )
+        },
+    )?;
+    Ok(format!(
+        "dark SC pixels (bg {dark_bg_px}, ink {dark_ink_px}); BranchPicker open/Esc ok; workspace switch reset SC/commit_chars in {ms_reset:.0} ms; SCR-019 isolated (no Git menu/SC/picker, runner_calls=0); 0 orphan processes after {ORPHAN_MS} ms"
+    ))
+}
+
+// ---------------------------------------------------------------------------------------------
 // 実行
 
 fn git_available() -> bool {
@@ -2198,7 +3076,7 @@ pub fn run(exe: &Path, shots: Option<&Path>) -> Result<Vec<Step>, String> {
         env: &env,
     };
     type F = fn(&G) -> R;
-    let table: [(&'static str, F); 28] = [
+    let table: [(&'static str, F); 40] = [
         ("E359", e359),
         ("E360", e360),
         ("E361", e361),
@@ -2227,6 +3105,18 @@ pub fn run(exe: &Path, shots: Option<&Path>) -> Result<Vec<Step>, String> {
         ("E384", e384),
         ("E385", e385),
         ("E386", e386),
+        ("E387", e387),
+        ("E388", e388),
+        ("E389", e389),
+        ("E390", e390),
+        ("E391", e391),
+        ("E392", e392),
+        ("E393", e393),
+        ("E394", e394),
+        ("E395", e395),
+        ("E396", e396),
+        ("E397", e397),
+        ("E398", e398),
     ];
     let mut out = Vec::new();
     let only = std::env::var("ULIDE_E2E_GIT_ONLY").unwrap_or_default(); // 手元の調整用（カンマ区切りの ID）
@@ -2251,11 +3141,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn steps_are_e359_to_e386_in_order() {
-        assert_eq!(STEP_IDS.len(), 28);
+    fn steps_are_e359_to_e398_in_order() {
+        assert_eq!(STEP_IDS.len(), 40);
         for (i, id) in STEP_IDS.iter().enumerate() {
             assert_eq!(*id, format!("E{}", 359 + i));
         }
+    }
+
+    #[test]
+    fn std_repo_has_no_local_git_identity_for_e395() {
+        if !git_available() {
+            return;
+        }
+        let env = GEnv::new().unwrap();
+        let d = env.std_repo("unit-no-id").unwrap();
+        let out = Command::new("git")
+            .args(["config", "--get", "user.name"])
+            .current_dir(&d)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &env.cfg)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "std_repo should not write user.name to local config"
+        );
     }
 
     #[test]

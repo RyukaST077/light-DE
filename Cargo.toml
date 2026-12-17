@@ -39,3 +39,8 @@ opt-level = "s"
 
 [profile.release.package.vte]
 opt-level = "s"
+
+# 単位 #23：アプリ層のイベント配線・状態機械（ホットパスである core / ui / platform-win32 は opt-level = 3 を維持）は
+# バイナリサイズと起動時命令キャッシュ効率を優先する（SC-005：増加 ≤ 120 KiB、gitperf GP1/GP4 で速度回帰なしを検証）
+[profile.release.package.ulide-app]
+opt-level = "s"

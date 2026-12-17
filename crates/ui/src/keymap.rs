@@ -40,7 +40,10 @@ pub mod vk {
     /// PageDown（`VK_NEXT`）。
     pub const NEXT: u16 = 0x22;
     pub const DELETE: u16 = 0x2E;
+    pub const B: u16 = 0x42;
     pub const D: u16 = 0x44;
+    pub const E: u16 = 0x45;
+    pub const G: u16 = 0x47;
     pub const F2: u16 = 0x71;
     pub const F4: u16 = 0x73;
     pub const F5: u16 = 0x74;
@@ -205,7 +208,7 @@ const fn b(v: u16, ctrl: bool, shift: bool, alt: bool, cmd: Command, scope: Scop
 }
 
 /// キー対応表（M-034 §4.2、contracts/keymap.md §1）。同じコマンドに複数あるときは先頭を表示に使う。
-pub static BINDINGS: [KeyBinding; 48] = [
+pub static BINDINGS: [KeyBinding; 51] = [
     // 全体
     b(0x4E, true, false, false, Command::FileNew, Scope::Global),
     b(0x4F, true, false, false, Command::FileOpen, Scope::Global),
@@ -484,6 +487,31 @@ pub static BINDINGS: [KeyBinding; 48] = [
         Command::GitPrevConflict,
         Scope::EditorOrTree,
     ),
+    // Git ソース管理パネル・ブランチ切替（023）：ターミナル・専用ウィンドウではシェルへ渡す
+    b(
+        vk::G,
+        true,
+        true,
+        false,
+        Command::ViewSourceControl,
+        Scope::EditorOrTree,
+    ),
+    b(
+        vk::E,
+        true,
+        true,
+        false,
+        Command::ViewExplorer,
+        Scope::EditorOrTree,
+    ),
+    b(
+        vk::B,
+        true,
+        true,
+        false,
+        Command::GitSwitchBranch,
+        Scope::EditorOrTree,
+    ),
 ];
 
 /// ターミナルにフォーカスがあっても IDE が処理する「全体」の束縛（M-034 §4.3）。
@@ -739,12 +767,18 @@ static WORKSPACE_ITEMS: [MenuItem; 4] = [
     it("削除(L)", 'L', Some("Delete"), Command::TreeDelete),
 ];
 
-static VIEW_ITEMS: [MenuItem; 8] = [
+static VIEW_ITEMS: [MenuItem; 9] = [
     it(
         "ファイルツリー(T)",
         'T',
         Some("Ctrl+B"),
         Command::ViewToggleTree,
+    ),
+    it(
+        "ソース管理(G)",
+        'G',
+        Some("Ctrl+Shift+G"),
+        Command::ViewSourceControl,
     ),
     it(
         "ターミナル(M)",
@@ -794,8 +828,41 @@ static TERMINAL_ITEMS: [MenuItem; 6] = [
     ),
 ];
 
-static GIT_ITEMS: [MenuItem; 13] = [
+static GIT_ITEMS: [MenuItem; 21] = [
+    it(
+        "ソース管理を表示(S)",
+        'S',
+        Some("Ctrl+Shift+G"),
+        Command::ViewSourceControl,
+    ),
+    it(
+        "ブランチの切替／作成(B)...",
+        'B',
+        Some("Ctrl+Shift+B"),
+        Command::GitSwitchBranch,
+    ),
     it("状態の更新(R)", 'R', None, Command::GitRefresh),
+    SEP,
+    it(
+        "このファイルをステージ(A)",
+        'A',
+        None,
+        Command::GitStageFile,
+    ),
+    it(
+        "このファイルをアンステージ(U)",
+        'U',
+        None,
+        Command::GitUnstageFile,
+    ),
+    it("すべての変更をステージ(E)", 'E', None, Command::GitStageAll),
+    it(
+        "すべての変更をアンステージ(L)",
+        'L',
+        None,
+        Command::GitUnstageAll,
+    ),
+    it("コミット(M)...", 'M', None, Command::GitCommit),
     SEP,
     it(
         "差分を表示(D)",
@@ -962,6 +1029,21 @@ mod tests {
                 "Shift+Alt+F7",
                 Command::GitPrevConflict,
             ),
+            (
+                KeyChord::new(vk::G, true, true, false),
+                "Ctrl+Shift+G",
+                Command::ViewSourceControl,
+            ),
+            (
+                KeyChord::new(vk::E, true, true, false),
+                "Ctrl+Shift+E",
+                Command::ViewExplorer,
+            ),
+            (
+                KeyChord::new(vk::B, true, true, false),
+                "Ctrl+Shift+B",
+                Command::GitSwitchBranch,
+            ),
         ];
         for (chord, text, cmd) in cases {
             assert_eq!(chord.display().as_deref(), Some(text));
@@ -976,6 +1058,11 @@ mod tests {
         }
         for cmd in [
             Command::GitRefresh,
+            Command::GitStageFile,
+            Command::GitUnstageFile,
+            Command::GitStageAll,
+            Command::GitUnstageAll,
+            Command::GitCommit,
             Command::GitAcceptCurrent,
             Command::GitAcceptIncoming,
             Command::GitAcceptBoth,
@@ -993,10 +1080,17 @@ mod tests {
         assert_eq!(MENUS.len(), 6);
         assert_eq!(MENUS[5].title, "Git");
         assert_eq!(MENUS[5].access, 'G');
-        assert_eq!(MENUS[5].items.len(), 13);
+        assert_eq!(MENUS[5].items.len(), 21);
         assert_eq!(menu_for_access_vk(&MENUS, 0x47), Some(5));
         let want = [
+            Command::ViewSourceControl,
+            Command::GitSwitchBranch,
             Command::GitRefresh,
+            Command::GitStageFile,
+            Command::GitUnstageFile,
+            Command::GitStageAll,
+            Command::GitUnstageAll,
+            Command::GitCommit,
             Command::GitShowDiff,
             Command::GitNextChange,
             Command::GitPrevChange,
@@ -1010,7 +1104,7 @@ mod tests {
         for (i, cmd) in want.iter().enumerate() {
             assert_eq!(MENUS[5].command_for_id((i + 1) as u32), Some(*cmd));
         }
-        assert_eq!(MENUS[5].command_for_id(11), None);
+        assert_eq!(MENUS[5].command_for_id(18), None);
         // 専用ウィンドウでは Alt+G を奪わない
         assert_eq!(TERM_WINDOW_MENUS.len(), 1);
         assert_eq!(menu_for_access_vk(&TERM_WINDOW_MENUS, 0x47), None);

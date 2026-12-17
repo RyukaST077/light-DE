@@ -1,4 +1,4 @@
-//! 読み取り専用の Git 実行の Win32 実装（単位 #21、contracts/git-platform.md §2、ASM-031・BRL-017）。
+//! 許可された Git 操作の Win32 実装（単位 #21・#22、contracts/git-platform.md §2、ASM-031・BRL-017）。
 //!
 //! 許可された `GitOp` のみを、カレントディレクトリを参照しない `PATH` 探索で見つけた `git.exe` の絶対パスで
 //! 非表示起動する。`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` で継承ハンドルを `NUL` と stdout パイプ書き込み端だけに
@@ -66,6 +66,7 @@ impl GitRunner for Win32GitRunner {
         if cancel.load(Ordering::Relaxed) {
             return Err(GitError::Cancelled);
         }
+        validate_op(op)?;
         let git_exe = resolve_git_exe().ok_or(GitError::NotInstalled)?;
         let mut app_wide = encode_wide_no_nul(git_exe.as_os_str())?;
         app_wide.push(0);
@@ -87,9 +88,38 @@ impl GitRunner for Win32GitRunner {
 
 fn output_cap(op: &GitOp) -> usize {
     match op {
-        GitOp::RevParse => CAP_REV_PARSE,
+        GitOp::RevParse | GitOp::DiscardFile { .. } => CAP_REV_PARSE,
         GitOp::Status => CAP_STATUS,
-        GitOp::DiffHead { .. } => CAP_DIFF_HEAD,
+        GitOp::DiffHead { .. } | GitOp::DiffUnifiedHead { .. } => CAP_DIFF_HEAD,
+    }
+}
+
+/// リポジトリ相対パスの安全検証（GP08、contracts/git-platform.md §2）。
+/// 空文字・NUL・先頭 `/` または `\`・`:`・`..` 要素を拒否する。
+fn validate_repo_rel(repo_rel: &str) -> bool {
+    if repo_rel.is_empty()
+        || repo_rel.contains('\0')
+        || repo_rel.starts_with('/')
+        || repo_rel.starts_with('\\')
+        || repo_rel.contains(':')
+    {
+        return false;
+    }
+    !repo_rel.split(['/', '\\']).any(|comp| comp == "..")
+}
+
+fn validate_op(op: &GitOp) -> Result<(), GitError> {
+    match op {
+        GitOp::RevParse | GitOp::Status => Ok(()),
+        GitOp::DiffHead { repo_rel }
+        | GitOp::DiffUnifiedHead { repo_rel }
+        | GitOp::DiscardFile { repo_rel } => {
+            if validate_repo_rel(repo_rel) {
+                Ok(())
+            } else {
+                Err(GitError::Failed(ERROR_INVALID_PARAMETER.0))
+            }
+        }
     }
 }
 
@@ -190,6 +220,7 @@ fn push_quoted_wide(out: &mut Vec<u16>, arg: &[u16]) {
 
 /// `git_exe` と固定の安全引数・`GitOp` から NUL 終端 UTF-16 コマンドラインを組み立てる（GP02）。
 fn build_command_line(git_exe: &Path, op: &GitOp) -> Result<Vec<u16>, GitError> {
+    validate_op(op)?;
     let exe_wide = encode_wide_no_nul(git_exe.as_os_str())?;
     let mut cmd = Vec::with_capacity(exe_wide.len() + SAFE_PREFIX_ARGS.len() + 96);
     push_quoted_wide(&mut cmd, &exe_wide);
@@ -206,12 +237,21 @@ fn build_command_line(git_exe: &Path, op: &GitOp) -> Result<Vec<u16>, GitError> 
             );
         }
         GitOp::DiffHead { repo_rel } => {
-            if repo_rel.contains('\0') {
-                return Err(GitError::Failed(ERROR_INVALID_PARAMETER.0));
-            }
             cmd.extend(
                 "diff --no-color --no-ext-diff --no-textconv --unified=0 HEAD -- ".encode_utf16(),
             );
+            let rel_wide: Vec<u16> = repo_rel.encode_utf16().collect();
+            push_quoted_wide(&mut cmd, &rel_wide);
+        }
+        GitOp::DiffUnifiedHead { repo_rel } => {
+            cmd.extend("diff --no-ext-diff --no-color --unified=3 HEAD -- ".encode_utf16());
+            let rel_wide: Vec<u16> = repo_rel.encode_utf16().collect();
+            push_quoted_wide(&mut cmd, &rel_wide);
+        }
+        GitOp::DiscardFile { repo_rel } => {
+            // リポジトリ内・設定由来の任意フック実行を封じ込めるため、Windows でディレクトリとして
+            // 存在し得ない予約デバイス名 `NUL` を core.hooksPath に上書き指定する（GP07）。
+            cmd.extend("-c core.hooksPath=NUL checkout HEAD -- ".encode_utf16());
             let rel_wide: Vec<u16> = repo_rel.encode_utf16().collect();
             push_quoted_wide(&mut cmd, &rel_wide);
         }
@@ -751,7 +791,42 @@ mod tests {
                 "--",
                 p,
             ]);
-            assert_eq!(argv, want, "round-trip failed for {p:?}");
+            assert_eq!(argv, want, "round-trip failed for DiffHead {p:?}");
+
+            let cmd_u = build_command_line(
+                exe,
+                &GitOp::DiffUnifiedHead {
+                    repo_rel: p.to_string(),
+                },
+            )
+            .unwrap();
+            let argv_u = split_cmdline(&cmd_u);
+            let mut want_u: Vec<&str> = expected_prefix.to_vec();
+            want_u.extend_from_slice(&[
+                "diff",
+                "--no-ext-diff",
+                "--no-color",
+                "--unified=3",
+                "HEAD",
+                "--",
+                p,
+            ]);
+            assert_eq!(
+                argv_u, want_u,
+                "round-trip failed for DiffUnifiedHead {p:?}"
+            );
+
+            let cmd_d = build_command_line(
+                exe,
+                &GitOp::DiscardFile {
+                    repo_rel: p.to_string(),
+                },
+            )
+            .unwrap();
+            let argv_d = split_cmdline(&cmd_d);
+            let mut want_d: Vec<&str> = expected_prefix.to_vec();
+            want_d.extend_from_slice(&["-c", "core.hooksPath=NUL", "checkout", "HEAD", "--", p]);
+            assert_eq!(argv_d, want_d, "round-trip failed for DiscardFile {p:?}");
         }
 
         // NUL バイトを含むパスは拒否する。
@@ -1049,5 +1124,363 @@ mod tests {
         assert_eq!(out.exit_code, 0);
         assert!(out.truncated);
         assert_eq!(out.stdout.len(), 8);
+    }
+
+    fn init_test_repo(git_exe: &Path, repo: &Path) {
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new(git_exe)
+                .current_dir(repo)
+                .args(args)
+                .output()
+                .expect("spawn git for test setup");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.name", "ULIDE Test"]);
+        run_git(&["config", "user.email", "test@example.invalid"]);
+        run_git(&["config", "core.autocrlf", "false"]);
+    }
+
+    fn run_git_checked(git_exe: &Path, repo: &Path, args: &[&str]) {
+        let out = std::process::Command::new(git_exe)
+            .current_dir(repo)
+            .args(args)
+            .output()
+            .expect("spawn git for test setup");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// GP06: 実リポジトリで `DiffUnifiedHead` が `--unified=3` のユニファイド差分を返し、
+    /// 変更なしなら空出力、バイナリ変更なら `Binary files` を返す。
+    #[test]
+    fn gp06_real_git_diff_unified_head() {
+        assert_eq!(
+            output_cap(&GitOp::DiffUnifiedHead {
+                repo_rel: "a.txt".into()
+            }),
+            CAP_DIFF_HEAD
+        );
+        let Some(git_exe) = resolve_git_exe() else {
+            return;
+        };
+        let tmp = TempDir::new("gp06");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_test_repo(&git_exe, &repo);
+
+        let initial_lines = (1..=10).map(|i| format!("line{i}\n")).collect::<String>();
+        fs::write(repo.join("text.txt"), &initial_lines).unwrap();
+        fs::write(repo.join("same.txt"), "unchanged\n").unwrap();
+        fs::write(repo.join("bin.dat"), [0x00u8, 0x01, 0x02, 0x03, 0xFF]).unwrap();
+        run_git_checked(&git_exe, &repo, &["add", "text.txt", "same.txt", "bin.dat"]);
+        run_git_checked(&git_exe, &repo, &["commit", "-m", "initial"]);
+
+        // 中央の 1 行だけ変更（前後 3 行コンテキストの検証）
+        let modified_lines = (1..=10)
+            .map(|i| {
+                if i == 5 {
+                    "line5-mod\n".to_string()
+                } else {
+                    format!("line{i}\n")
+                }
+            })
+            .collect::<String>();
+        fs::write(repo.join("text.txt"), modified_lines).unwrap();
+        fs::write(repo.join("bin.dat"), [0x00u8, 0x01, 0x99, 0x03, 0xFF]).unwrap();
+
+        let runner = Win32GitRunner::new();
+        let cancel = AtomicBool::new(false);
+        let timeout = Duration::from_secs(5);
+
+        // 1) テキスト変更：--unified=3 のハンクと前後 3 行のコンテキストが含まれること
+        let diff = runner
+            .run(
+                &repo,
+                &GitOp::DiffUnifiedHead {
+                    repo_rel: "text.txt".into(),
+                },
+                timeout,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(diff.exit_code, 0);
+        assert!(!diff.truncated);
+        let diff_txt = String::from_utf8_lossy(&diff.stdout);
+        let diff_lines: Vec<&str> = diff_txt.lines().collect();
+        assert!(
+            diff_lines.iter().any(|l| l.starts_with("@@ -2,7 +2,7 @@")),
+            "expected unified=3 hunk header, got: {diff_txt:?}"
+        );
+        assert!(diff_lines.contains(&" line2"), "diff: {diff_txt:?}");
+        assert!(diff_lines.contains(&" line4"), "diff: {diff_txt:?}");
+        assert!(diff_lines.contains(&"-line5"), "diff: {diff_txt:?}");
+        assert!(diff_lines.contains(&"+line5-mod"), "diff: {diff_txt:?}");
+        assert!(diff_lines.contains(&" line6"), "diff: {diff_txt:?}");
+        assert!(diff_lines.contains(&" line8"), "diff: {diff_txt:?}");
+        assert!(!diff_lines.contains(&" line1"), "diff: {diff_txt:?}");
+        assert!(!diff_lines.contains(&" line9"), "diff: {diff_txt:?}");
+
+        // 2) 変更なし：空出力で正常終了
+        let empty = runner
+            .run(
+                &repo,
+                &GitOp::DiffUnifiedHead {
+                    repo_rel: "same.txt".into(),
+                },
+                timeout,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(empty.exit_code, 0);
+        assert!(!empty.truncated);
+        assert!(
+            empty.stdout.is_empty(),
+            "expected empty diff for unchanged file, got: {:?}",
+            String::from_utf8_lossy(&empty.stdout)
+        );
+
+        // 3) バイナリ変更：Binary files が返ること
+        let bin = runner
+            .run(
+                &repo,
+                &GitOp::DiffUnifiedHead {
+                    repo_rel: "bin.dat".into(),
+                },
+                timeout,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(bin.exit_code, 0);
+        assert!(!bin.truncated);
+        let bin_txt = String::from_utf8_lossy(&bin.stdout);
+        assert!(
+            bin_txt.contains("Binary files"),
+            "expected Binary files notice, got: {bin_txt:?}"
+        );
+    }
+
+    /// GP07: 実リポジトリで `DiscardFile` が作業ツリーおよびステージ済み変更（`git add` 済み含む）を
+    /// HEAD の内容に復元し、リポジトリ内フックを実行せず、子プロセスを残さない。
+    #[test]
+    fn gp07_real_git_discard_file() {
+        assert_eq!(
+            output_cap(&GitOp::DiscardFile {
+                repo_rel: "a.txt".into()
+            }),
+            CAP_REV_PARSE
+        );
+        let Some(git_exe) = resolve_git_exe() else {
+            return;
+        };
+        let tmp = TempDir::new("gp07");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_test_repo(&git_exe, &repo);
+
+        fs::write(repo.join("wt.txt"), "head-wt\n").unwrap();
+        fs::write(repo.join("staged.txt"), "head-staged\n").unwrap();
+        run_git_checked(&git_exe, &repo, &["add", "wt.txt", "staged.txt"]);
+        run_git_checked(&git_exe, &repo, &["commit", "-m", "initial"]);
+
+        // 既定の .git/hooks/post-checkout にフックを仕込み、DiscardFile で走らないことを検証する
+        let hook_dir = repo.join(".git").join("hooks");
+        fs::create_dir_all(&hook_dir).unwrap();
+        fs::write(
+            hook_dir.join("post-checkout"),
+            "#!/bin/sh\necho RAN > hook_ran.txt\n",
+        )
+        .unwrap();
+
+        // 作業ツリー変更のみ
+        fs::write(repo.join("wt.txt"), "dirty-wt\n").unwrap();
+        // ステージ済み + さらに作業ツリー変更
+        fs::write(repo.join("staged.txt"), "staged-change\n").unwrap();
+        run_git_checked(&git_exe, &repo, &["add", "staged.txt"]);
+        fs::write(repo.join("staged.txt"), "staged-and-wt-change\n").unwrap();
+
+        let runner = Win32GitRunner::new();
+        let cancel = AtomicBool::new(false);
+        let timeout = Duration::from_secs(5);
+
+        let out_wt = runner
+            .run(
+                &repo,
+                &GitOp::DiscardFile {
+                    repo_rel: "wt.txt".into(),
+                },
+                timeout,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(out_wt.exit_code, 0);
+        assert!(!out_wt.truncated);
+        assert_eq!(
+            fs::read_to_string(repo.join("wt.txt")).unwrap(),
+            "head-wt\n"
+        );
+        assert!(
+            !repo.join("hook_ran.txt").exists(),
+            ".git/hooks/post-checkout must not run"
+        );
+
+        // リポジトリ設定 core.hooksPath のカスタムフックも無効化されることを検証する
+        let custom_hooks = repo.join("custom-hooks");
+        fs::create_dir_all(&custom_hooks).unwrap();
+        fs::write(
+            custom_hooks.join("post-checkout"),
+            "#!/bin/sh\necho RAN > custom_hook_ran.txt\n",
+        )
+        .unwrap();
+        run_git_checked(
+            &git_exe,
+            &repo,
+            &["config", "core.hooksPath", "custom-hooks"],
+        );
+
+        let out_staged = runner
+            .run(
+                &repo,
+                &GitOp::DiscardFile {
+                    repo_rel: "staged.txt".into(),
+                },
+                timeout,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(out_staged.exit_code, 0);
+        assert!(!out_staged.truncated);
+        assert_eq!(
+            fs::read_to_string(repo.join("staged.txt")).unwrap(),
+            "head-staged\n"
+        );
+        assert!(
+            !repo.join("custom_hook_ran.txt").exists(),
+            "repo core.hooksPath post-checkout must not run"
+        );
+
+        // インデックス（ステージ領域）も HEAD と一致し、wt.txt / staged.txt の変更が残っていないこと
+        let st = runner.run(&repo, &GitOp::Status, timeout, &cancel).unwrap();
+        assert_eq!(st.exit_code, 0);
+        let st_txt = String::from_utf8_lossy(&st.stdout);
+        assert!(!st_txt.contains("wt.txt"), "status still dirty: {st_txt:?}");
+        assert!(
+            !st_txt.contains("staged.txt"),
+            "staged.txt still dirty in index or worktree: {st_txt:?}"
+        );
+    }
+
+    /// GP08: `validate_repo_rel` が不正パスをプロセス起動前に拒否し、
+    /// 先頭 `-` ファイル名は `--` により安全に扱われる。
+    #[test]
+    fn gp08_validate_repo_rel_and_leading_dash() {
+        let invalid_paths = [
+            "",
+            "../escape",
+            "a/../b",
+            "..",
+            "a/..",
+            r"a\..\b",
+            "/abs",
+            r"\abs",
+            "C:foo",
+            r"C:\foo",
+            "a\0b",
+        ];
+
+        let runner = Win32GitRunner::new();
+        let cancel = AtomicBool::new(false);
+        let timeout = Duration::from_secs(5);
+        // 存在しないディレクトリを cwd にして、プロセス起動前に拒否されることを確かめる。
+        let non_existent = Path::new(r"C:\ulide-no-such-repo-dir-gp08");
+        let fake_exe = Path::new(r"C:\Program Files\Git\cmd\git.exe");
+
+        for bad in invalid_paths {
+            assert!(!validate_repo_rel(bad), "should reject {bad:?}");
+            for op in [
+                GitOp::DiffHead {
+                    repo_rel: bad.to_string(),
+                },
+                GitOp::DiffUnifiedHead {
+                    repo_rel: bad.to_string(),
+                },
+                GitOp::DiscardFile {
+                    repo_rel: bad.to_string(),
+                },
+            ] {
+                assert_eq!(
+                    build_command_line(fake_exe, &op).unwrap_err(),
+                    GitError::Failed(ERROR_INVALID_PARAMETER.0),
+                    "build_command_line should reject {op:?}"
+                );
+                assert_eq!(
+                    runner.run(non_existent, &op, timeout, &cancel).unwrap_err(),
+                    GitError::Failed(ERROR_INVALID_PARAMETER.0),
+                    "runner.run should reject before spawn for {op:?}"
+                );
+            }
+        }
+
+        for ok in [
+            "-dash.txt",
+            "--option-like.txt",
+            "a..b",
+            ".gitignore",
+            "src/main.rs",
+            "日本語/ファイル.txt",
+        ] {
+            assert!(validate_repo_rel(ok), "should allow {ok:?}");
+        }
+
+        // 実リポジトリで先頭 `-` ファイル名に対して DiffUnifiedHead と DiscardFile が安全に動くこと
+        let Some(git_exe) = resolve_git_exe() else {
+            return;
+        };
+        let tmp = TempDir::new("gp08");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_test_repo(&git_exe, &repo);
+
+        let dash_file = "-dash.txt";
+        fs::write(repo.join(dash_file), "v1\n").unwrap();
+        run_git_checked(&git_exe, &repo, &["add", "--", dash_file]);
+        run_git_checked(&git_exe, &repo, &["commit", "-m", "add dash file"]);
+
+        fs::write(repo.join(dash_file), "v2\n").unwrap();
+
+        let diff = runner
+            .run(
+                &repo,
+                &GitOp::DiffUnifiedHead {
+                    repo_rel: dash_file.into(),
+                },
+                timeout,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(diff.exit_code, 0);
+        let diff_txt = String::from_utf8_lossy(&diff.stdout);
+        assert!(diff_txt.contains("-v1\n"), "diff: {diff_txt:?}");
+        assert!(diff_txt.contains("+v2\n"), "diff: {diff_txt:?}");
+
+        let discard = runner
+            .run(
+                &repo,
+                &GitOp::DiscardFile {
+                    repo_rel: dash_file.into(),
+                },
+                timeout,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(discard.exit_code, 0);
+        assert_eq!(fs::read_to_string(repo.join(dash_file)).unwrap(), "v1\n");
     }
 }

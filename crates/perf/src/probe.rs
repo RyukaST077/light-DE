@@ -182,7 +182,7 @@ pub struct Full {
     pub git: Option<GitInfo>,
 }
 
-/// 単位 #21：`git`（specs/021-git-status-indicators/contracts/perf-cli.md §1）。パス・内容は持たない（原則 V）
+/// 単位 #21・#22：`git`（contracts/perf-cli.md §1）。パス・内容は持たない（原則 V）
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct GitInfo {
     pub enabled: bool,
@@ -204,12 +204,22 @@ pub struct GitInfo {
     pub refreshes: u64,
     pub diff_runs: u64,
     pub runner_calls: u64,
+    /// 単位 #22：アクティブタブが仮想差分タブか
+    pub active_is_diff: bool,
+    /// 単位 #22：アクティブな仮想差分タブのハンク数
+    pub diff_hunk_count: u64,
+    /// 単位 #22：アクティブな仮想差分タブが 4 MiB 上限で打ち切られたか
+    pub diff_truncated: bool,
+    /// 単位 #22：アクティブタブのマージコンフリクト検出件数
+    pub active_conflict_count: u64,
+    /// 単位 #22：変更破棄が完了した累計回数
+    pub discard_completed_count: u64,
 }
 
 impl GitInfo {
     pub fn brief(&self) -> String {
         format!(
-            "git enabled {} active {} branch {:?} detached {} initial {} op {} dirty {} ahead {} behind {} text {:?} marked {} hunks {} (+{} ~{} -{}) refreshes {} diffs {} runner_calls {}",
+            "git enabled {} active {} branch {:?} detached {} initial {} op {} dirty {} ahead {} behind {} text {:?} marked {} hunks {} (+{} ~{} -{}) refreshes {} diffs {} runner_calls {} diff_tab {}({}) trunc {} conflicts {} discards {}",
             self.enabled,
             self.active,
             self.branch,
@@ -227,7 +237,12 @@ impl GitInfo {
             self.hunk_deleted,
             self.refreshes,
             self.diff_runs,
-            self.runner_calls
+            self.runner_calls,
+            self.active_is_diff,
+            self.diff_hunk_count,
+            self.diff_truncated,
+            self.active_conflict_count,
+            self.discard_completed_count
         )
     }
 }
@@ -1397,7 +1412,7 @@ fn parse_settings(json: &str) -> Option<SettingsProbe> {
     })
 }
 
-/// `"git":{…}`（無い・null・欠けたキーは None）
+/// `"git":{…}`（無い・null・欠けたキーは None。単位 #22 の 5 項目は古い IDE 互換のため既定値）
 fn parse_git(json: &str) -> Option<GitInfo> {
     let b = object_body(json, "git")?;
     Some(GitInfo {
@@ -1419,6 +1434,11 @@ fn parse_git(json: &str) -> Option<GitInfo> {
         refreshes: json_u64(b, "refreshes")?,
         diff_runs: json_u64(b, "diff_runs")?,
         runner_calls: json_u64(b, "runner_calls")?,
+        active_is_diff: json_bool(b, "active_is_diff").unwrap_or(false),
+        diff_hunk_count: json_u64(b, "diff_hunk_count").unwrap_or(0),
+        diff_truncated: json_bool(b, "diff_truncated").unwrap_or(false),
+        active_conflict_count: json_u64(b, "active_conflict_count").unwrap_or(0),
+        discard_completed_count: json_u64(b, "discard_completed_count").unwrap_or(0),
     })
 }
 
@@ -2449,6 +2469,33 @@ mod tests {
             (2, 1, 1, 0)
         );
         assert_eq!((g.refreshes, g.diff_runs, g.runner_calls), (4, 5, 6));
+        assert!(!g.active_is_diff && !g.diff_truncated);
+        assert_eq!(
+            (
+                g.diff_hunk_count,
+                g.active_conflict_count,
+                g.discard_completed_count
+            ),
+            (0, 0, 0)
+        );
+        // 単位 #22 の 5 フィールド付き（23 フィールド）
+        let body22 = body.replace(
+            "\"runner_calls\":6}",
+            "\"runner_calls\":6,\"active_is_diff\":true,\"diff_hunk_count\":3,\"diff_truncated\":true,\"active_conflict_count\":2,\"discard_completed_count\":4}",
+        );
+        let g22 = parse_full(&format!("{base},\"git\":{body22}}}"))
+            .expect("parse")
+            .git
+            .expect("git");
+        assert!(g22.active_is_diff && g22.diff_truncated);
+        assert_eq!(
+            (
+                g22.diff_hunk_count,
+                g22.active_conflict_count,
+                g22.discard_completed_count
+            ),
+            (3, 2, 4)
+        );
         let old = parse_full(&format!("{base}}}")).expect("parse");
         assert!(old.git.is_none());
         let nul = parse_full(&format!("{base},\"git\":null}}")).expect("parse");

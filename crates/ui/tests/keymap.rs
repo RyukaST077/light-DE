@@ -791,7 +791,7 @@ fn k108_next_and_prev_do_nothing_with_a_single_terminal() {
 fn kw01_ctrl_alt_shift_oem3_opens_a_terminal_window_everywhere() {
     use ulide_ui::keymap::{BINDINGS, shortcut_text};
     matrix(0xC0, "CAS", |_| run(TerminalNewWindow));
-    assert_eq!(BINDINGS.len(), 45);
+    assert_eq!(BINDINGS.len(), 48);
     assert_eq!(TerminalNewWindow.name(), "terminal.new_window");
     assert_eq!(
         shortcut_text(TerminalNewWindow).as_deref(),
@@ -834,15 +834,18 @@ fn kw02_term_window_runs_only_the_listed_keys() {
         assert_eq!(term_window_lookup(chord(v, m), false), run(cmd));
         assert_eq!(term_window_lookup(chord(v, m), true), KeyAction::PassToView);
     }
-    // 表にない近いキー・IDE 専用のキー（021 の Alt+F5 / Shift+Alt+F5 / Alt+G も含む）
+    // 表にない近いキー・IDE 専用のキー（021・022 の Alt+F5 / Shift+Alt+F5 / Ctrl+Shift+D / Alt+F7 / Shift+Alt+F7 / Alt+G も含む）
     for (v, m) in [
         (0x4B, "C"),
         (0x75, ""),
         (0x25, "CS"),
         (0x4A, "C"),
         (0xC0, "C"),
+        (0x44, "CS"),
         (0x74, "A"),
         (0x74, "SA"),
+        (0x76, "A"),
+        (0x76, "SA"),
         (0x47, "A"),
     ] {
         assert_eq!(
@@ -875,4 +878,44 @@ fn git_alt_f5_and_shift_alt_f5_are_editor_or_tree_only() {
         Some("Shift+Alt+F5")
     );
     assert_eq!(shortcut_text(GitRefresh), None);
+}
+
+#[test]
+fn git_diff_and_conflict_shortcuts_are_editor_or_tree_only() {
+    use ulide_ui::keymap::{shortcut_text, vk};
+    matrix(vk::D, "CS", |a| {
+        if a == Terminal {
+            KeyAction::PassToShell
+        } else {
+            run(GitShowDiff)
+        }
+    });
+    matrix(vk::F7, "A", |a| {
+        if a == Terminal {
+            KeyAction::PassToShell
+        } else {
+            run(GitNextConflict)
+        }
+    });
+    matrix(vk::F7, "SA", |a| {
+        if a == Terminal {
+            KeyAction::PassToShell
+        } else {
+            run(GitPrevConflict)
+        }
+    });
+    assert_eq!(shortcut_text(GitShowDiff).as_deref(), Some("Ctrl+Shift+D"));
+    assert_eq!(shortcut_text(GitNextConflict).as_deref(), Some("Alt+F7"));
+    assert_eq!(
+        shortcut_text(GitPrevConflict).as_deref(),
+        Some("Shift+Alt+F7")
+    );
+    for cmd in [
+        GitAcceptCurrent,
+        GitAcceptIncoming,
+        GitAcceptBoth,
+        GitDiscardFile,
+    ] {
+        assert_eq!(shortcut_text(cmd), None, "{}", cmd.name());
+    }
 }

@@ -25,7 +25,8 @@ use ulide_core::CoreError;
 use ulide_core::buffer::{BufferSnapshot, Eol};
 use ulide_core::fileio::{self, Loaded, SaveJob};
 use ulide_core::git::{
-    DiffHunk, RepoOperation, RepoStatus, parse_diff_hunks, parse_rev_parse, parse_status,
+    DiffHunk, RepoOperation, RepoStatus, UnifiedDiff, parse_diff_hunks, parse_rev_parse,
+    parse_status, parse_unified_diff,
 };
 use ulide_core::recovery::store::{
     BatchResult, Candidate, RestoreError, Restored, ScanResult, SnapItem, SnapOutcome, Store,
@@ -265,6 +266,28 @@ pub enum Job {
         repo_rel: String,
         cancel: Arc<AtomicBool>,
     },
+    /// ユニファイド差分（`--unified=3 HEAD`）の取得（`Lane::Git` 固定、単位 #22）。
+    /// 結果は `Notify::GitDiffUnified`。
+    GitDiffUnified {
+        req: u64,
+        repo_gen: u64,
+        repo_root: PathBuf,
+        repo_rel: String,
+        source_path: PathBuf,
+        warn_unsaved: bool,
+        cancel: Arc<AtomicBool>,
+    },
+    /// 確認付き変更破棄（`checkout HEAD -- <repo_rel>`）と復元直後の再読み込み（`Lane::Git` 固定、単位 #22）。
+    /// 結果は `Notify::GitDiscard`。
+    GitDiscard {
+        req: u64,
+        repo_gen: u64,
+        tab_id: u32,
+        repo_root: PathBuf,
+        repo_rel: String,
+        path: PathBuf,
+        cancel: Arc<AtomicBool>,
+    },
     Shutdown,
 }
 
@@ -377,6 +400,23 @@ pub enum Notify {
         hunks: Option<Vec<DiffHunk>>,
         runner_calls: u64,
     },
+    /// ユニファイド差分取得の結果（単位 #22）。
+    GitDiffUnified {
+        req: u64,
+        repo_gen: u64,
+        source_path: PathBuf,
+        repo_rel: String,
+        warn_unsaved: bool,
+        result: Result<UnifiedDiff, GitError>,
+    },
+    /// 変更破棄および最新ファイル再読み込みの結果（単位 #22）。
+    GitDiscard {
+        req: u64,
+        repo_gen: u64,
+        tab_id: u32,
+        path: PathBuf,
+        result: Result<Box<Loaded>, GitError>,
+    },
 }
 
 /// ワーカーのスレッド 1 本（レーン 1 つ）。
@@ -452,11 +492,17 @@ impl Workers {
             Job::StatTabs { .. } => Lane::Io,
             Job::ClassifyPaths { .. } => Lane::Scan,
             Job::Recovery { .. } => Lane::Io,
-            Job::GitStatus { .. } | Job::GitDiff { .. } => Lane::Git,
+            Job::GitStatus { .. }
+            | Job::GitDiff { .. }
+            | Job::GitDiffUnified { .. }
+            | Job::GitDiscard { .. } => Lane::Git,
             _ => lane,
         };
         let cancel = match &job {
-            Job::GitStatus { cancel, .. } | Job::GitDiff { cancel, .. } => cancel.clone(),
+            Job::GitStatus { cancel, .. }
+            | Job::GitDiff { cancel, .. }
+            | Job::GitDiffUnified { cancel, .. }
+            | Job::GitDiscard { cancel, .. } => cancel.clone(),
             _ => Arc::new(AtomicBool::new(false)),
         };
         if let Job::Load { req, .. }
@@ -464,7 +510,9 @@ impl Workers {
         | Job::ListDir { req, .. }
         | Job::IndexSlice { req, .. }
         | Job::GitStatus { req, .. }
-        | Job::GitDiff { req, .. } = &job
+        | Job::GitDiff { req, .. }
+        | Job::GitDiffUnified { req, .. }
+        | Job::GitDiscard { req, .. } = &job
         {
             self.cancels.insert(*req, cancel.clone());
         }
@@ -522,7 +570,9 @@ impl Workers {
         }
         | Notify::IndexChunk { req, .. }
         | Notify::GitStatus { req, .. }
-        | Notify::GitDiff { req, .. } = &n
+        | Notify::GitDiff { req, .. }
+        | Notify::GitDiffUnified { req, .. }
+        | Notify::GitDiscard { req, .. } = &n
         {
             self.cancels.remove(req);
         }
@@ -744,6 +794,34 @@ fn internal_result(job: &Job) -> Option<Notify> {
             hunks: None,
             runner_calls: 0,
         }),
+        Job::GitDiffUnified {
+            req,
+            repo_gen,
+            source_path,
+            repo_rel,
+            warn_unsaved,
+            ..
+        } => Some(Notify::GitDiffUnified {
+            req: *req,
+            repo_gen: *repo_gen,
+            source_path: source_path.clone(),
+            repo_rel: repo_rel.clone(),
+            warn_unsaved: *warn_unsaved,
+            result: Err(GitError::Failed(1)),
+        }),
+        Job::GitDiscard {
+            req,
+            repo_gen,
+            tab_id,
+            path,
+            ..
+        } => Some(Notify::GitDiscard {
+            req: *req,
+            repo_gen: *repo_gen,
+            tab_id: *tab_id,
+            path: path.clone(),
+            result: Err(GitError::Failed(1)),
+        }),
         Job::Shutdown => None,
     }
 }
@@ -919,6 +997,8 @@ fn run_job(
         | Job::VerifyRemoved { .. }
         | Job::GitStatus { .. }
         | Job::GitDiff { .. }
+        | Job::GitDiffUnified { .. }
+        | Job::GitDiscard { .. }
         | Job::Shutdown => None,
     }
 }
@@ -963,6 +1043,45 @@ fn run_git_job(job: &Job, fs: &dyn FsOps, git: &Mutex<Arc<dyn GitRunner>>) -> Op
                 doc_rev: *doc_rev,
                 hunks,
                 runner_calls,
+            })
+        }
+        Job::GitDiffUnified {
+            req,
+            repo_gen,
+            repo_root,
+            repo_rel,
+            source_path,
+            warn_unsaved,
+            cancel,
+        } => {
+            let runner = git.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let result = run_git_diff_unified(runner.as_ref(), repo_root, repo_rel, cancel);
+            Some(Notify::GitDiffUnified {
+                req: *req,
+                repo_gen: *repo_gen,
+                source_path: source_path.clone(),
+                repo_rel: repo_rel.clone(),
+                warn_unsaved: *warn_unsaved,
+                result,
+            })
+        }
+        Job::GitDiscard {
+            req,
+            repo_gen,
+            tab_id,
+            repo_root,
+            repo_rel,
+            path,
+            cancel,
+        } => {
+            let runner = git.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let result = run_git_discard(fs, runner.as_ref(), repo_root, repo_rel, path, cancel);
+            Some(Notify::GitDiscard {
+                req: *req,
+                repo_gen: *repo_gen,
+                tab_id: *tab_id,
+                path: path.clone(),
+                result,
             })
         }
         _ => None,
@@ -1090,6 +1209,53 @@ fn run_git_diff(
     }
 }
 
+fn run_git_diff_unified(
+    runner: &dyn GitRunner,
+    repo_root: &Path,
+    repo_rel: &str,
+    cancel: &AtomicBool,
+) -> Result<UnifiedDiff, GitError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(GitError::Cancelled);
+    }
+    let op = GitOp::DiffUnifiedHead {
+        repo_rel: repo_rel.to_owned(),
+    };
+    match runner.run(repo_root, &op, GIT_TIMEOUT, cancel) {
+        Ok(out) if out.exit_code == 0 => Ok(parse_unified_diff(&out.stdout, out.truncated)),
+        Ok(out) => Err(GitError::Failed(out.exit_code)),
+        Err(e) => Err(e),
+    }
+}
+
+fn run_git_discard(
+    fs: &dyn FsOps,
+    runner: &dyn GitRunner,
+    repo_root: &Path,
+    repo_rel: &str,
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<Box<Loaded>, GitError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(GitError::Cancelled);
+    }
+    let op = GitOp::DiscardFile {
+        repo_rel: repo_rel.to_owned(),
+    };
+    match runner.run(repo_root, &op, GIT_TIMEOUT, cancel) {
+        Ok(out) if out.exit_code == 0 => {
+            let no_progress = |_: u64, _: u64| {};
+            match fileio::load(fs, path, Eol::Lf, &no_progress, cancel) {
+                Ok(loaded) => Ok(Box::new(loaded)),
+                Err(CoreError::Cancelled) => Err(GitError::Cancelled),
+                Err(_) => Err(GitError::Failed(1)),
+            }
+        }
+        Ok(out) => Err(GitError::Failed(out.exit_code)),
+        Err(e) => Err(e),
+    }
+}
+
 /// ツリーのファイル操作のジョブ（単位 #9）。操作の後に `check` を `stat` して `affected` を作る（A-011）。
 /// 他のジョブなら `None`。
 fn run_entry_job(job: &Job, fs: &dyn FsOps, recycle: &dyn Recycle) -> Option<Notify> {
@@ -1207,7 +1373,7 @@ fn list_dir_job(
 mod tests {
     use super::*;
     use ulide_core::buffer::Buffer;
-    use ulide_core::git::{FileStatus, HunkKind};
+    use ulide_core::git::{DiffLineKind, FileStatus, HunkKind};
     use ulide_platform::fake::{FakeFs, FakeGitRunner, FakeOp, FakeRecycle, FakeWaker};
     use ulide_platform::fs::{Baseline, FileRead};
     use ulide_platform::git::GitOutput;
@@ -3078,5 +3244,488 @@ mod tests {
             "キャンセルにより即座に終了・join する"
         );
         assert!(!w.is_started(Lane::Git));
+    }
+
+    // ---- 単位 #22（T008）：GitDiffUnified / GitDiscard ----
+
+    #[test]
+    fn git_diff_unified_routes_to_git_lane_and_handles_text_binary_empty_and_errors() {
+        let (_fs, waker, runner, mut w) = setup_git();
+        let repo = PathBuf::from(r"C:\repo");
+        let diff_out = concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "@@ -1,2 +1,2 @@\n",
+            " keep\n",
+            "-old\n",
+            "+new\n",
+        );
+        runner.set_unified_diff("src/lib.rs", Ok(GitOutput::ok(diff_out.as_bytes())));
+
+        // `Lane::Scan` を指定しても `Lane::Git` へ固定ルーティングされる。
+        let src_path = PathBuf::from(r"C:\repo\src\lib.rs");
+        w.submit(
+            Lane::Scan,
+            Job::GitDiffUnified {
+                req: 70,
+                repo_gen: 5,
+                repo_root: repo.clone(),
+                repo_rel: "src/lib.rs".to_owned(),
+                source_path: src_path.clone(),
+                warn_unsaved: true,
+                cancel: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        assert!(w.is_started(Lane::Git));
+        assert!(!w.is_started(Lane::Scan));
+        assert!(!w.is_started(Lane::Io));
+
+        match wait_one(&mut w) {
+            Notify::GitDiffUnified {
+                req: 70,
+                repo_gen: 5,
+                source_path,
+                repo_rel,
+                warn_unsaved: true,
+                result:
+                    Ok(UnifiedDiff::Text {
+                        text,
+                        line_kinds,
+                        hunk_lines,
+                        truncated: false,
+                    }),
+            } => {
+                assert_eq!(source_path, src_path);
+                assert_eq!(repo_rel, "src/lib.rs");
+                assert_eq!(
+                    text,
+                    "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1,2 +1,2 @@\n keep\n-old\n+new"
+                );
+                assert_eq!(
+                    line_kinds,
+                    vec![
+                        DiffLineKind::Header,
+                        DiffLineKind::Hunk,
+                        DiffLineKind::Context,
+                        DiffLineKind::Deleted,
+                        DiffLineKind::Added,
+                    ]
+                );
+                assert_eq!(hunk_lines, vec![1]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(waker.wake_count() >= 1);
+
+        // truncated == true が保持されること。
+        runner.set_unified_diff(
+            "src/big.rs",
+            Ok(GitOutput {
+                exit_code: 0,
+                stdout: b"@@ -1 +1 @@\n+line\n".to_vec(),
+                truncated: true,
+            }),
+        );
+        w.submit_git(Job::GitDiffUnified {
+            req: 71,
+            repo_gen: 5,
+            repo_root: repo.clone(),
+            repo_rel: "src/big.rs".to_owned(),
+            source_path: PathBuf::from(r"C:\repo\src\big.rs"),
+            warn_unsaved: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        match wait_one(&mut w) {
+            Notify::GitDiffUnified {
+                req: 71,
+                result:
+                    Ok(UnifiedDiff::Text {
+                        line_kinds,
+                        truncated: true,
+                        ..
+                    }),
+                ..
+            } => {
+                assert_eq!(line_kinds.last(), Some(&DiffLineKind::Header));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Binary 判定。
+        runner.set_unified_diff(
+            "assets/logo.png",
+            Ok(GitOutput::ok(
+                b"Binary files a/assets/logo.png and b/assets/logo.png differ\n",
+            )),
+        );
+        w.submit_git(Job::GitDiffUnified {
+            req: 72,
+            repo_gen: 5,
+            repo_root: repo.clone(),
+            repo_rel: "assets/logo.png".to_owned(),
+            source_path: PathBuf::from(r"C:\repo\assets\logo.png"),
+            warn_unsaved: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitDiffUnified {
+                req: 72,
+                result: Ok(UnifiedDiff::Binary),
+                ..
+            }
+        ));
+
+        // Empty 判定（FakeGitRunner 既定は空の exit_code=0）。
+        w.submit_git(Job::GitDiffUnified {
+            req: 73,
+            repo_gen: 5,
+            repo_root: repo.clone(),
+            repo_rel: "src/clean.rs".to_owned(),
+            source_path: PathBuf::from(r"C:\repo\src\clean.rs"),
+            warn_unsaved: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitDiffUnified {
+                req: 73,
+                result: Ok(UnifiedDiff::Empty),
+                ..
+            }
+        ));
+
+        // 終了コード非 0 は Err(GitError::Failed(code))。
+        runner.set_unified_diff(
+            "src/nonzero.rs",
+            Ok(GitOutput {
+                exit_code: 128,
+                stdout: b"@@ -1 +1 @@\n".to_vec(),
+                truncated: false,
+            }),
+        );
+        w.submit_git(Job::GitDiffUnified {
+            req: 74,
+            repo_gen: 5,
+            repo_root: repo.clone(),
+            repo_rel: "src/nonzero.rs".to_owned(),
+            source_path: PathBuf::from(r"C:\repo\src\nonzero.rs"),
+            warn_unsaved: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitDiffUnified {
+                req: 74,
+                result: Err(GitError::Failed(128)),
+                ..
+            }
+        ));
+
+        // ランナーエラーはそのまま返る。
+        runner.set_unified_diff("src/timeout.rs", Err(GitError::TimedOut));
+        w.submit_git(Job::GitDiffUnified {
+            req: 75,
+            repo_gen: 5,
+            repo_root: repo.clone(),
+            repo_rel: "src/timeout.rs".to_owned(),
+            source_path: PathBuf::from(r"C:\repo\src\timeout.rs"),
+            warn_unsaved: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitDiffUnified {
+                req: 75,
+                result: Err(GitError::TimedOut),
+                ..
+            }
+        ));
+
+        // 開始前キャンセル時は runner を呼ばず Err(GitError::Cancelled)。
+        runner.clear_calls();
+        w.submit_git(Job::GitDiffUnified {
+            req: 76,
+            repo_gen: 5,
+            repo_root: repo,
+            repo_rel: "src/lib.rs".to_owned(),
+            source_path: src_path,
+            warn_unsaved: false,
+            cancel: Arc::new(AtomicBool::new(true)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitDiffUnified {
+                req: 76,
+                result: Err(GitError::Cancelled),
+                ..
+            }
+        ));
+        assert_eq!(runner.call_count(), 0);
+        assert!(w.cancels.is_empty());
+    }
+
+    /// `read_file` の呼び出し回数を数える `FsOps` ラッパー（`GitDiscard` 失敗時に読まない検証用）。
+    struct CountingReadFs {
+        inner: Arc<FakeFs>,
+        read_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl FsOps for CountingReadFs {
+        fn read_file(
+            &self,
+            q: &Path,
+            limit: u64,
+            progress: &dyn Fn(u64, u64),
+        ) -> Result<FileRead, PlatformError> {
+            self.read_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.read_file(q, limit, progress)
+        }
+        fn stat(&self, q: &Path) -> Result<FileStat, PlatformError> {
+            self.inner.stat(q)
+        }
+        fn write_atomic(
+            &self,
+            q: &Path,
+            b: &[u8],
+            e: Option<Baseline>,
+        ) -> Result<SaveOutcome, PlatformError> {
+            self.inner.write_atomic(q, b, e)
+        }
+        fn list_dir(
+            &self,
+            q: &Path,
+            c: &mut dyn FnMut(Vec<ulide_platform::fs::DirEntry>),
+        ) -> Result<(), PlatformError> {
+            self.inner.list_dir(q, c)
+        }
+    }
+
+    #[test]
+    fn git_discard_reloads_latest_file_on_success_and_skips_read_on_failure() {
+        let inner_fs = Arc::new(FakeFs::new());
+        let read_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fs: Arc<dyn FsOps> = Arc::new(CountingReadFs {
+            inner: inner_fs.clone(),
+            read_calls: read_calls.clone(),
+        });
+        let runner = Arc::new(FakeGitRunner::new());
+        let waker = Arc::new(FakeWaker::default());
+        let mut w = Workers::new(
+            fs,
+            Arc::new(FakeRecycle::new(inner_fs.clone())),
+            waker.clone(),
+        )
+        .with_git_runner(runner.clone());
+
+        let repo = PathBuf::from(r"C:\repo");
+        let file_path = PathBuf::from(r"C:\repo\src\a.rs");
+        inner_fs.put(&file_path, b"modified\n");
+        let fs_hook = inner_fs.clone();
+        let hook_path = file_path.clone();
+        runner.set_discard_hook(move |_cwd, repo_rel| {
+            if repo_rel == "src/a.rs" {
+                fs_hook.put(&hook_path, b"restored\n");
+            }
+        });
+
+        // `Lane::Io` を渡しても `Lane::Git` へ固定ルーティングされ、DiscardFile 成功後に最新内容を読む。
+        w.submit(
+            Lane::Io,
+            Job::GitDiscard {
+                req: 80,
+                repo_gen: 7,
+                tab_id: 4,
+                repo_root: repo.clone(),
+                repo_rel: "src/a.rs".to_owned(),
+                path: file_path.clone(),
+                cancel: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        assert!(w.is_started(Lane::Git));
+        assert!(!w.is_started(Lane::Io));
+
+        match wait_one(&mut w) {
+            Notify::GitDiscard {
+                req: 80,
+                repo_gen: 7,
+                tab_id: 4,
+                path,
+                result: Ok(loaded),
+            } => {
+                assert_eq!(path, file_path);
+                assert_eq!(
+                    loaded.buffer.text_range(0..loaded.buffer.len()),
+                    "restored\n"
+                );
+                assert_eq!(loaded.baseline.size, 9);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(read_calls.load(Ordering::SeqCst), 1);
+        assert!(waker.wake_count() >= 1);
+
+        // DiscardFile が非 0 終了のときはファイルを読まず Err(GitError::Failed(code))。
+        runner.set_discard_result(
+            "src/fail.rs",
+            Ok(GitOutput {
+                exit_code: 128,
+                stdout: Vec::new(),
+                truncated: false,
+            }),
+        );
+        w.submit_git(Job::GitDiscard {
+            req: 81,
+            repo_gen: 7,
+            tab_id: 4,
+            repo_root: repo.clone(),
+            repo_rel: "src/fail.rs".to_owned(),
+            path: file_path.clone(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitDiscard {
+                req: 81,
+                result: Err(GitError::Failed(128)),
+                ..
+            }
+        ));
+        assert_eq!(read_calls.load(Ordering::SeqCst), 1);
+
+        // DiscardFile がエラーのときもファイルを読まずそのまま Err を返す。
+        runner.set_discard_result("src/timeout.rs", Err(GitError::TimedOut));
+        w.submit_git(Job::GitDiscard {
+            req: 82,
+            repo_gen: 7,
+            tab_id: 4,
+            repo_root: repo.clone(),
+            repo_rel: "src/timeout.rs".to_owned(),
+            path: file_path.clone(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitDiscard {
+                req: 82,
+                result: Err(GitError::TimedOut),
+                ..
+            }
+        ));
+        assert_eq!(read_calls.load(Ordering::SeqCst), 1);
+
+        // DiscardFile 成功後の読み込みに失敗した場合は Err(GitError::Failed(1))。
+        let missing_path = PathBuf::from(r"C:\repo\src\missing.rs");
+        w.submit_git(Job::GitDiscard {
+            req: 83,
+            repo_gen: 7,
+            tab_id: 5,
+            repo_root: repo.clone(),
+            repo_rel: "src/missing.rs".to_owned(),
+            path: missing_path,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitDiscard {
+                req: 83,
+                tab_id: 5,
+                result: Err(GitError::Failed(1)),
+                ..
+            }
+        ));
+        assert_eq!(read_calls.load(Ordering::SeqCst), 2);
+
+        // 開始前キャンセル時は runner も fs も呼ばず Err(GitError::Cancelled)。
+        runner.clear_calls();
+        w.submit_git(Job::GitDiscard {
+            req: 84,
+            repo_gen: 7,
+            tab_id: 4,
+            repo_root: repo,
+            repo_rel: "src/a.rs".to_owned(),
+            path: file_path,
+            cancel: Arc::new(AtomicBool::new(true)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitDiscard {
+                req: 84,
+                result: Err(GitError::Cancelled),
+                ..
+            }
+        ));
+        assert_eq!(runner.call_count(), 0);
+        assert_eq!(read_calls.load(Ordering::SeqCst), 2);
+        assert!(w.cancels.is_empty());
+    }
+
+    #[test]
+    fn git_diff_unified_and_discard_panic_becomes_failed_and_worker_survives() {
+        let (_fs, _wk, mut w) = setup();
+        w.set_git_runner(Arc::new(PanickyGitRunner));
+        let src_path = PathBuf::from(r"C:\repo\a.rs");
+        w.submit_git(Job::GitDiffUnified {
+            req: 90,
+            repo_gen: 3,
+            repo_root: PathBuf::from(r"C:\repo"),
+            repo_rel: "a.rs".to_owned(),
+            source_path: src_path.clone(),
+            warn_unsaved: true,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        match wait_one(&mut w) {
+            Notify::GitDiffUnified {
+                req: 90,
+                repo_gen: 3,
+                source_path,
+                repo_rel,
+                warn_unsaved: true,
+                result: Err(GitError::Failed(1)),
+            } => {
+                assert_eq!(source_path, src_path);
+                assert_eq!(repo_rel, "a.rs");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        w.submit_git(Job::GitDiscard {
+            req: 91,
+            repo_gen: 3,
+            tab_id: 9,
+            repo_root: PathBuf::from(r"C:\repo"),
+            repo_rel: "a.rs".to_owned(),
+            path: src_path.clone(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        match wait_one(&mut w) {
+            Notify::GitDiscard {
+                req: 91,
+                repo_gen: 3,
+                tab_id: 9,
+                path,
+                result: Err(GitError::Failed(1)),
+            } => assert_eq!(path, src_path),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // パニック後もワーカーが生存していること。
+        let ok_runner = Arc::new(FakeGitRunner::new());
+        w.set_git_runner(ok_runner);
+        w.submit_git(Job::GitDiffUnified {
+            req: 92,
+            repo_gen: 4,
+            repo_root: PathBuf::from(r"C:\repo"),
+            repo_rel: "a.rs".to_owned(),
+            source_path: src_path,
+            warn_unsaved: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitDiffUnified {
+                req: 92,
+                result: Ok(UnifiedDiff::Empty),
+                ..
+            }
+        ));
     }
 }

@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-/// 許可された読み取り専用の Git 操作のみ（任意コマンド実行の口を作らない：FR-003、ASM-031）。
+/// 許可された Git 操作のみ（任意コマンド実行の口を作らない：FR-003、ASM-031、単位 #22）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GitOp {
     /// `rev-parse --show-toplevel --git-dir --show-prefix`
@@ -13,6 +13,10 @@ pub enum GitOp {
     Status,
     /// `diff --no-color --no-ext-diff --no-textconv --unified=0 HEAD -- <repo_rel>`
     DiffHead { repo_rel: String },
+    /// `diff --no-ext-diff --no-color --unified=3 HEAD -- <repo_rel>`（単位 #22）
+    DiffUnifiedHead { repo_rel: String },
+    /// `checkout HEAD -- <repo_rel>`（確認付き変更破棄：単位 #22）
+    DiscardFile { repo_rel: String },
 }
 
 /// Git コマンドの標準出力結果。
@@ -47,7 +51,7 @@ pub enum GitError {
     Failed(u32),
 }
 
-/// 読み取り専用の Git 操作を実行する入口。
+/// 許可された Git 操作を実行する入口。
 pub trait GitRunner: Send + Sync {
     fn run(
         &self,

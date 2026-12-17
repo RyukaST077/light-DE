@@ -1,4 +1,4 @@
-//! `ulide-perf e2e --only git`：E359〜E374（specs/021-git-status-indicators/contracts/perf-cli.md §2）。
+//! `ulide-perf e2e --only git`：E359〜E386（単位 #21 E359〜E374・単位 #22 E375〜E386、contracts/perf-cli.md §2）。
 //!
 //! 実 Release の IDE を `ULIDE_PERF_WORKSPACE` で開き、probe の `git`（`GitInfo`）・`notice`・`tree`・画面の色で判定する。
 //! 準備のリポジトリは本物の `git` CLI で一時フォルダに作り（`std::env::temp_dir()` の下：`target\` は本リポジトリの中なので
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
-use crate::capture::{DARK, LIGHT, Theme};
+use crate::capture::{DARK, LIGHT, TOL, Theme};
 use crate::dialog;
 use crate::e2e::Step;
 use crate::e2e_ctx::{Ed, R, WAIT_MS};
@@ -24,15 +24,16 @@ use crate::e2e_term::THEME_ENV;
 use crate::fixtures::{DataArea, Fixtures};
 use crate::input::{self, Mods};
 use crate::layout::Panels;
-use crate::probe::{Full, GitInfo, ProbeWindow};
+use crate::probe::{Full, GitInfo, ProbeWindow, fnv1a};
 use crate::proc::{self, Ide};
 use crate::settings_guard::{APP_DIR, SettingsFile};
 
-/// この群のステップ（16 個）
+/// この群のステップ（28 個：単位 #21 E359〜E374 ＋ 単位 #22 E375〜E386）
 #[allow(dead_code)] // 単体テストが番号を確かめる
-pub const STEP_IDS: [&str; 16] = [
+pub const STEP_IDS: [&str; 28] = [
     "E359", "E360", "E361", "E362", "E363", "E364", "E365", "E366", "E367", "E368", "E369", "E370",
-    "E371", "E372", "E373", "E374",
+    "E371", "E372", "E373", "E374", "E375", "E376", "E377", "E378", "E379", "E380", "E381", "E382",
+    "E383", "E384", "E385", "E386",
 ];
 
 /// 自動更新の上限（spec SC：保存・外部操作から 2 秒）
@@ -43,10 +44,14 @@ const QUIET_MS: u64 = 1_000;
 const ORPHAN_MS: u64 = 4_000;
 /// 通知（I-40x）が出るまでの上限
 const NOTICE_MS: u64 = 3_000;
+/// 通知（5 秒）が自動で消えるのを待つ上限
+const NOTICE_CLEAR_MS: u64 = 6_500;
 /// 色の比較の許容（文字のにじみ）
 const INK_TOL: u32 = 24;
 /// 装飾の判定：その色に近い画素がこれ以上あれば「その色の文字／バッジがある」
 const INK_MIN: usize = 4;
+/// エディタ行背景色の判定：1 行まるごと塗られるため最低画素数を高めに取る
+const BG_MIN: usize = 50;
 /// 一時フォルダの名前の前置き（前回の異常終了の残りを消す目印）
 const TMP_PREFIX: &str = "ulide-git-e2e-";
 
@@ -281,17 +286,21 @@ fn quiet_git(ed: &Ed, what: &str, ms: u64, bad: impl Fn(&GitInfo) -> bool) -> Re
     }
 }
 
-/// Alt+G を他のアプリがグローバルホットキーとして登録していないか（登録済みだと OS がキーを横取りして IDE に届かない）。
+/// Alt+`vk` を他のアプリがグローバルホットキーとして登録していないか（登録済みだと OS がキーを横取りして IDE に届かない）。
 /// 登録を試みて、すぐ解除する（`e2e_watch::alt_r_is_free` と同じ方式）
-fn alt_g_is_free() -> bool {
+fn alt_key_is_free(vk: VIRTUAL_KEY) -> bool {
     // SAFETY: ウィンドウなし（None）のホットキーを 1 つ登録して直ちに解除するだけ
     unsafe {
-        let ok = RegisterHotKey(None, 0x2E2F, MOD_ALT | MOD_NOREPEAT, u32::from(VK_G.0)).is_ok();
+        let ok = RegisterHotKey(None, 0x2E2F, MOD_ALT | MOD_NOREPEAT, u32::from(vk.0)).is_ok();
         if ok {
             let _ = UnregisterHotKey(None, 0x2E2F);
         }
         ok
     }
+}
+
+fn alt_g_is_free() -> bool {
+    alt_key_is_free(VK_G)
 }
 
 /// Alt+G（他アプリが横取りしている環境では Alt → G）→ `key`（メニュー［Git(G)］の項目）
@@ -327,6 +336,11 @@ fn wait_notice(ed: &Ed, id: &str) -> Result<(), String> {
         f.notice.as_deref() == Some(id)
     })
     .map(|_| ())
+}
+
+fn wait_notice_clear(ed: &Ed) -> Result<(), String> {
+    ed.wait("notice cleared", NOTICE_CLEAR_MS, |f| f.notice.is_none())
+        .map(|_| ())
 }
 
 /// 画面に何のダイアログも出ていない（probe の `dialog` と TaskDialog）
@@ -385,6 +399,73 @@ fn alt_f5(ed: &Ed, back: bool) -> Result<(), String> {
         VK_F5,
     );
     Ok(())
+}
+
+fn ctrl_shift_d(ed: &Ed) -> Result<(), String> {
+    ed.fg()?;
+    input::chord(Mods::CTRL_SHIFT, VK_D);
+    Ok(())
+}
+
+fn alt_f7(ed: &Ed, back: bool) -> Result<(), String> {
+    ed.fg()?;
+    input::chord(
+        Mods {
+            ctrl: false,
+            shift: back,
+            alt: true,
+        },
+        VK_F7,
+    );
+    Ok(())
+}
+
+/// C-011（変更破棄の確認）を待ち、［変更を破棄(D)］で承認して閉じるまで待つ。
+/// 他のアプリが Alt+D を横取りしている環境では既定のキャンセルから Tab → Enter へフォールバックする
+fn confirm_c011(ed: &Ed) -> Result<(), String> {
+    ed.wait("dialog C-011", WAIT_MS, |f| f.dialog_is("C-011"))?;
+    sleep(Duration::from_millis(150));
+    if alt_key_is_free(VK_D) {
+        dialog::Answer::Alt(VK_D).send(&ed.ide);
+    } else {
+        if let Some(td) = dialog::task_dialog(&ed.ide) {
+            input::ensure_foreground(td);
+        }
+        input::tap(VK_TAB);
+        sleep(Duration::from_millis(100));
+        dialog::Answer::Enter.send(&ed.ide);
+    }
+    ed.wait("dialog C-011 closed", WAIT_MS, |f| f.dialog.is_none())
+        .map(|_| ())
+}
+
+/// エディタ本文領域内（スクロールバー・ガターを除く）で `color` に近い画素の数
+fn editor_bg_pixels(ed: &Ed, color: u32) -> Result<usize, String> {
+    let f = ed.full()?;
+    let g = ed.geo(&f)?;
+    let (shot, _) = ed.capture()?;
+    let x0 = g.px(g.p.text_left);
+    let y0 = g.px(g.p.text_top);
+    let x1 = g.px(g.text_right());
+    let y1 = g.px(g.b - 10.0);
+    Ok(shot.count_near(x0, y0, x1, y1, color, TOL))
+}
+
+/// エディタ本文領域に `color` の行背景が描画される（`BG_MIN` 画素以上）まで最大 `ms` 待つ
+fn wait_editor_bg(ed: &Ed, label: &str, color: u32, ms: u64) -> Result<usize, String> {
+    let end = Instant::now() + Duration::from_millis(ms);
+    loop {
+        let c = editor_bg_pixels(ed, color)?;
+        if c >= BG_MIN {
+            return Ok(c);
+        }
+        if Instant::now() >= end {
+            return Err(format!(
+                "editor bg {label}: only {c} pixels near #{color:06X} (want >= {BG_MIN})"
+            ));
+        }
+        sleep(Duration::from_millis(100));
+    }
 }
 
 /// ツリーの `name` の行（表示中）の、`color` に近い画素の数と、文字色 `th.fg` に近い画素の数
@@ -479,6 +560,55 @@ const fn conflict(th: &Theme) -> u32 {
         0xF1_4C4C
     } else {
         0xC4_2B1C
+    }
+}
+const fn diff_add_bg(th: &Theme) -> u32 {
+    if th.bg == DARK.bg {
+        0x1E_3A2A
+    } else {
+        0xE6_FFEC
+    }
+}
+const fn diff_del_bg(th: &Theme) -> u32 {
+    if th.bg == DARK.bg {
+        0x3F_1F22
+    } else {
+        0xFF_EBE9
+    }
+}
+const fn diff_hunk_bg(th: &Theme) -> u32 {
+    if th.bg == DARK.bg {
+        0x1C_3144
+    } else {
+        0xDD_F4FF
+    }
+}
+const fn conflict_current_bg(th: &Theme) -> u32 {
+    if th.bg == DARK.bg {
+        0x1F_3B2D
+    } else {
+        0xDF_F6DD
+    }
+}
+const fn conflict_incoming_bg(th: &Theme) -> u32 {
+    if th.bg == DARK.bg {
+        0x1D_324A
+    } else {
+        0xDE_ECF9
+    }
+}
+const fn conflict_base_bg(th: &Theme) -> u32 {
+    if th.bg == DARK.bg {
+        0x2D_2D30
+    } else {
+        0xF3_F2F1
+    }
+}
+const fn conflict_marker_bg(th: &Theme) -> u32 {
+    if th.bg == DARK.bg {
+        0x43_3519
+    } else {
+        0xFF_F4CE
     }
 }
 
@@ -1159,6 +1289,887 @@ fn e374(g: &G) -> R {
 }
 
 // ---------------------------------------------------------------------------------------------
+// 単位 #22（T020〜T023）：E375〜E386（差分ビュー・コンフリクト補助・変更破棄）
+
+/// 2-way（2 行目開始）と diff3（8 行目開始）の 2 つのマージコンフリクトを含む 15 行のファイル
+fn conflict_sample(eol: &str) -> String {
+    let rows = [
+        "header",
+        "<<<<<<< HEAD",
+        "current one",
+        "=======",
+        "incoming one",
+        ">>>>>>> feature",
+        "middle",
+        "<<<<<<< HEAD",
+        "current two",
+        "||||||| base",
+        "base two",
+        "=======",
+        "incoming two",
+        ">>>>>>> feature",
+        "footer",
+    ];
+    let mut s = rows.join(eol);
+    s.push_str(eol);
+    s
+}
+
+/// `conflict_sample` の 1 つ目のコンフリクトを「現在の変更を採用」で解決した結果
+fn conflict_after_first_current(eol: &str) -> String {
+    let rows = [
+        "header",
+        "current one",
+        "middle",
+        "<<<<<<< HEAD",
+        "current two",
+        "||||||| base",
+        "base two",
+        "=======",
+        "incoming two",
+        ">>>>>>> feature",
+        "footer",
+    ];
+    let mut s = rows.join(eol);
+    s.push_str(eol);
+    s
+}
+
+/// `conflict_sample` の 1 つ目のコンフリクトを「取り込む変更を採用」で解決した結果
+fn conflict_after_first_incoming(eol: &str) -> String {
+    let rows = [
+        "header",
+        "incoming one",
+        "middle",
+        "<<<<<<< HEAD",
+        "current two",
+        "||||||| base",
+        "base two",
+        "=======",
+        "incoming two",
+        ">>>>>>> feature",
+        "footer",
+    ];
+    let mut s = rows.join(eol);
+    s.push_str(eol);
+    s
+}
+
+/// `conflict_sample` の 2 つ目（diff3）を「両方の変更を採用」で解決した結果（共通祖先 `base two` は除外）
+fn conflict_after_second_both(eol: &str) -> String {
+    let rows = [
+        "header",
+        "<<<<<<< HEAD",
+        "current one",
+        "=======",
+        "incoming one",
+        ">>>>>>> feature",
+        "middle",
+        "current two",
+        "incoming two",
+        "footer",
+    ];
+    let mut s = rows.join(eol);
+    s.push_str(eol);
+    s
+}
+
+/// `conflict_sample` の 1 つ目を取り込み・2 つ目を両方で解決した結果
+fn conflict_after_both_resolved(eol: &str) -> String {
+    let rows = [
+        "header",
+        "incoming one",
+        "middle",
+        "current two",
+        "incoming two",
+        "footer",
+    ];
+    let mut s = rows.join(eol);
+    s.push_str(eol);
+    s
+}
+
+/// E375：追跡済み変更ファイルで Ctrl+Shift+D → 仮想差分タブが開き、表示名・読み取り専用・ハンク数・追加/削除行背景色を確認
+fn e375(g: &G) -> R {
+    let d = hunk_repo(g, "e375")?;
+    let ed = g.launch(&d, &[])?;
+    wait_git(&ed, "repository with changes", UPD_MS, |b| {
+        b.active && b.dirty_count >= 1
+    })?;
+    open_file(&ed, &d.join("hunks.txt"))?;
+    focus_editor(&ed)?;
+    ctrl_shift_d(&ed)?;
+    let (f, ms) = wait_git(&ed, "diff tab opened", WAIT_MS, |b| {
+        b.active_is_diff && b.diff_hunk_count >= 1
+    })?;
+    let b = gi(&f)?.clone();
+    ensure(
+        b.active_is_diff && b.diff_hunk_count == 3 && !b.diff_truncated,
+        || format!("unexpected diff probe: {}", b.brief()),
+    )?;
+    ensure(
+        f.doc_name().contains("（差分）")
+            && f.active_tab().is_some_and(|t| t.name.contains("（差分）"))
+            && f.ro()
+            && !f.dirty(),
+        || format!("diff tab metadata wrong: {}", f.brief()),
+    )?;
+    let th = &LIGHT;
+    let add_px = wait_editor_bg(&ed, "diff_add_bg", diff_add_bg(th), 1_500)?;
+    let del_px = wait_editor_bg(&ed, "diff_del_bg", diff_del_bg(th), 1_500)?;
+    let hunk_px = wait_editor_bg(&ed, "diff_hunk_bg", diff_hunk_bg(th), 1_500)?;
+    if let Ok((shot, _)) = ed.capture() {
+        ed.save_shot("E375", &shot);
+    }
+    ed.finish();
+    Ok(format!(
+        "diff tab opened in {ms:.0} ms (hunks {}, ro true, dirty false, name has （差分）); bg pixels: add {add_px}, del {del_px}, hunk {hunk_px}",
+        b.diff_hunk_count
+    ))
+}
+
+/// E376：同一ファイルの差分タブ重複防止・最新化、差分タブ内のハンク循環移動（Alt+F5 / Shift+Alt+F5）、Ctrl+S 無害、Ctrl+W 確認なしクローズ
+fn e376(g: &G) -> R {
+    let d = hunk_repo(g, "e376")?;
+    let ed = g.launch(&d, &[])?;
+    wait_git(&ed, "repository with changes", UPD_MS, |b| {
+        b.active && b.dirty_count >= 1
+    })?;
+    open_file(&ed, &d.join("hunks.txt"))?;
+    focus_editor(&ed)?;
+    ctrl_shift_d(&ed)?;
+    let (f1, _) = wait_git(&ed, "first diff tab opened", WAIT_MS, |b| {
+        b.active_is_diff && b.diff_hunk_count >= 2
+    })?;
+    let tabs_after_first = f1.tabs.len();
+    let diff_id = f1.active;
+    let hash1 = f1.p.hash;
+    // 元ファイルに戻って 1 行目を編集・保存し、再度 Ctrl+Shift+D → 重複タブを作らず既存差分タブを最新化
+    ed.click_tab_named("hunks.txt", input::Button::Left)?;
+    ed.wait("switched back to source tab", WAIT_MS, |f| {
+        f.is_active("hunks.txt")
+    })?;
+    ctrl_home(&ed)?;
+    ed.fg()?;
+    input::type_text("mod ");
+    ed.wait("source dirty", WAIT_MS, |f| f.dirty())?;
+    input::chord(Mods::CTRL, VK_S);
+    ed.wait("source saved", WAIT_MS, |f| !f.dirty() && !f.busy())?;
+    ctrl_shift_d(&ed)?;
+    let f2 = ed.wait("diff tab reused and refreshed", WAIT_MS, |f| {
+        f.git
+            .as_ref()
+            .is_some_and(|b| b.active_is_diff && b.diff_hunk_count >= 2)
+            && f.p.hash != hash1
+    })?;
+    let hunk_n = gi(&f2)?.diff_hunk_count as usize;
+    ensure(
+        f2.tabs.len() == tabs_after_first && f2.active == diff_id,
+        || {
+            format!(
+                "diff tab duplicated or id changed: tabs {} -> {}, active {:?} -> {:?}",
+                tabs_after_first,
+                f2.tabs.len(),
+                diff_id,
+                f2.active
+            )
+        },
+    )?;
+    // 差分タブ内で Alt+F5 / Shift+Alt+F5 によるハンク循環移動
+    ctrl_home(&ed)?;
+    let mut visited = Vec::with_capacity(hunk_n);
+    let mut prev = 1u64;
+    for _ in 0..hunk_n {
+        alt_f5(&ed, false)?;
+        let f = ed.wait("next diff hunk", UPD_MS, |f| f.p.line != prev)?;
+        visited.push(f.p.line);
+        prev = f.p.line;
+    }
+    ensure(
+        visited.len() == hunk_n && visited.windows(2).all(|w| w[0] < w[1]),
+        || format!("hunk lines not strictly increasing: {visited:?}"),
+    )?;
+    // 末尾ハンクから Alt+F5 で先頭ハンクへ循環
+    alt_f5(&ed, false)?;
+    wait_line(&ed, visited[0])?;
+    // 先頭ハンクから Shift+Alt+F5 で末尾ハンクへ逆循環、さらにもう 1 つ前へ
+    alt_f5(&ed, true)?;
+    wait_line(&ed, visited[hunk_n - 1])?;
+    alt_f5(&ed, true)?;
+    wait_line(&ed, visited[hunk_n - 2])?;
+    // Ctrl+S で保存ダイアログが出ない
+    ed.fg()?;
+    input::chord(Mods::CTRL, VK_S);
+    sleep(Duration::from_millis(400));
+    no_dialog(&ed)?;
+    ensure(dialog::file_dialog(&ed.ide).is_none(), || {
+        "Ctrl+S on a diff tab opened a file dialog".to_string()
+    })?;
+    // Ctrl+W で確認ダイアログなしに即座に閉じる
+    ed.fg()?;
+    input::chord(Mods::CTRL, VK_W);
+    let f3 = ed.wait("diff tab closed without confirmation", WAIT_MS, |f| {
+        f.tabs.len() == tabs_after_first - 1
+            && f.dialog.is_none()
+            && f.git.as_ref().is_some_and(|b| !b.active_is_diff)
+    })?;
+    no_dialog(&ed)?;
+    ed.finish();
+    Ok(format!(
+        "reused diff tab (tabs stayed {tabs_after_first}, hash refreshed); hunk cycle {visited:?} wrapped fwd/back; Ctrl+S no dialog; Ctrl+W closed cleanly (tabs -> {})",
+        f3.tabs.len()
+    ))
+}
+
+/// E377：未保存編集ありで I-406 付き差分表示、変更なし I-405・未追跡 I-413・非 Git I-404・git.status=false I-403
+fn e377(g: &G) -> R {
+    let e = g.env;
+    let d = e.std_repo("e377")?;
+    put(&d, "a.txt", &format!("{}changed\n", lines("a", 10)))?;
+    put(&d, "u.txt", "untracked\n")?;
+    let plain = e.dir("e377-plain");
+    put(&plain, "p.txt", "plain\n")?;
+    // (1) Git リポジトリ内：未保存編集あり（I-406）、変更なし（I-405）、未追跡（I-413）
+    {
+        let ed = g.launch(&d, &[])?;
+        wait_git(&ed, "repo active", UPD_MS, |b| {
+            b.active && b.dirty_count == 2
+        })?;
+        // 未保存編集ありの追跡済み変更ファイル → 差分タブが開きつつ I-406
+        open_file(&ed, &d.join("a.txt"))?;
+        ctrl_home(&ed)?;
+        ed.fg()?;
+        input::type_text("unsaved ");
+        ed.wait("a.txt dirty", WAIT_MS, |f| f.dirty())?;
+        ctrl_shift_d(&ed)?;
+        ed.wait("diff tab opened with I-406", WAIT_MS, |f| {
+            f.git
+                .as_ref()
+                .is_some_and(|b| b.active_is_diff && b.diff_hunk_count >= 1)
+                && f.notice.as_deref() == Some("I-406")
+        })?;
+        // 差分タブを閉じて次へ
+        ed.fg()?;
+        input::chord(Mods::CTRL, VK_W);
+        wait_git(&ed, "diff tab closed", WAIT_MS, |b| !b.active_is_diff)?;
+        // 変更なし追跡済みファイル → I-405、差分タブ開かず
+        let f_clean = open_file(&ed, &d.join("b.txt"))?;
+        let n_clean = f_clean.tabs.len();
+        ctrl_shift_d(&ed)?;
+        wait_notice(&ed, "I-405")?;
+        let after_clean = ed.full()?;
+        ensure(
+            after_clean.tabs.len() == n_clean && !gi(&after_clean)?.active_is_diff,
+            || format!("I-405 opened a tab: {}", after_clean.brief()),
+        )?;
+        // 未追跡ファイル → I-413、差分タブ開かず
+        let f_untr = open_file(&ed, &d.join("u.txt"))?;
+        let n_untr = f_untr.tabs.len();
+        ctrl_shift_d(&ed)?;
+        wait_notice(&ed, "I-413")?;
+        let after_untr = ed.full()?;
+        ensure(
+            after_untr.tabs.len() == n_untr && !gi(&after_untr)?.active_is_diff,
+            || format!("I-413 opened a tab: {}", after_untr.brief()),
+        )?;
+        ed.finish();
+    }
+    // (2) 非 Git フォルダ → I-404、差分タブ開かず
+    {
+        let ed = g.launch(&plain, &[])?;
+        sleep(Duration::from_millis(800));
+        let f0 = open_file(&ed, &plain.join("p.txt"))?;
+        let n0 = f0.tabs.len();
+        ctrl_shift_d(&ed)?;
+        wait_notice(&ed, "I-404")?;
+        let after = ed.full()?;
+        ensure(
+            after.tabs.len() == n0 && !gi(&after)?.active_is_diff,
+            || format!("I-404 opened a tab: {}", after.brief()),
+        )?;
+        ed.finish();
+    }
+    // (3) git.status = false → I-403、差分タブ開かず・runner_calls 0
+    {
+        let area = DataArea::new()?;
+        SettingsFile::in_dir(&area.path().join(APP_DIR)).write(b"[git]\nstatus = false\n")?;
+        let ed = g.launch(&d, &[area.env()])?;
+        sleep(Duration::from_millis(800));
+        let f0 = open_file(&ed, &d.join("a.txt"))?;
+        let n0 = f0.tabs.len();
+        ctrl_shift_d(&ed)?;
+        wait_notice(&ed, "I-403")?;
+        let after = ed.full()?;
+        let b = gi(&after)?;
+        ensure(
+            after.tabs.len() == n0 && !b.active_is_diff && b.runner_calls == 0,
+            || format!("I-403 unexpected state: {}", b.brief()),
+        )?;
+        ed.finish();
+    }
+    Ok("unsaved modified -> diff tab + I-406; clean -> I-405; untracked -> I-413; non-git -> I-404; git.status=false -> I-403 (all without extra diff tab)".into())
+}
+
+/// E378：バイナリ変更ファイルで I-407（差分タブ開かず）、ワークスペース切替で開いていた差分タブ自動クローズ
+fn e378(g: &G) -> R {
+    let e = g.env;
+    let d = e.std_repo("e378")?;
+    // `.gitattributes` で `*.binfake binary` を指定した UTF-8 テキストファイルならエディタで開けつつ
+    // 実 git diff は `Binary files ... differ` を返す → parse_unified_diff が Binary → I-407
+    put(&d, ".gitattributes", "*.binfake binary\n")?;
+    put(&d, "data.binfake", "version 1\n")?;
+    e.git(&d, &["add", ".gitattributes", "data.binfake"])?;
+    e.git(&d, &["commit", "-q", "-m", "add binfake"])?;
+    put(&d, "data.binfake", "version 2\n")?;
+    put(&d, "a.txt", &format!("{}changed\n", lines("a", 10)))?;
+    let other = e.dir("e378-other");
+    put(&other, "other.txt", "other\n")?;
+
+    let ed = g.launch(&d, &[])?;
+    wait_git(&ed, "repo active with 2 changes", UPD_MS, |b| {
+        b.active && b.dirty_count == 2
+    })?;
+    let f_bin = open_file(&ed, &d.join("data.binfake"))?;
+    let n_bin = f_bin.tabs.len();
+    ctrl_shift_d(&ed)?;
+    wait_notice(&ed, "I-407")?;
+    let after_bin = ed.full()?;
+    ensure(
+        after_bin.tabs.len() == n_bin && !gi(&after_bin)?.active_is_diff,
+        || format!("I-407 opened a diff tab: {}", after_bin.brief()),
+    )?;
+    // 通常ファイルの差分タブを開いた状態で別フォルダへワークスペース切替 → 差分タブが自動で閉じる
+    open_file(&ed, &d.join("a.txt"))?;
+    ctrl_shift_d(&ed)?;
+    let (f_diff, _) = wait_git(&ed, "a.txt diff tab opened", WAIT_MS, |b| {
+        b.active_is_diff && b.diff_hunk_count >= 1
+    })?;
+    ensure(
+        f_diff.tabs.iter().any(|t| t.name.contains("（差分）")),
+        || f_diff.tabs_brief(),
+    )?;
+    focus_tree(&ed)?;
+    input::open_folder_keys();
+    dialog::pick_folder(&ed.ide, &other)?;
+    let f_sw = ed.wait("workspace switched and diff tabs closed", WAIT_MS, |f| {
+        f.tree
+            .as_ref()
+            .is_some_and(|t| t.row("other.txt").is_some())
+            && f.git
+                .as_ref()
+                .is_some_and(|b| !b.active_is_diff && !b.active)
+            && !f.tabs.iter().any(|t| t.name.contains("（差分）"))
+    })?;
+    no_dialog(&ed)?;
+    let diff_tabs_left = f_sw
+        .tabs
+        .iter()
+        .filter(|t| t.name.contains("（差分）"))
+        .count();
+    ed.finish();
+    Ok(format!(
+        "binary modified file -> I-407 (no diff tab); workspace switch auto-closed diff tabs (remaining {diff_tabs_left})"
+    ))
+}
+
+/// E379：標準 2-way と diff3 の 2 コンフリクトを検出し、マーカー・現在側・取り込み側・共通祖先側の背景色を描画
+fn e379(g: &G) -> R {
+    let d = g.env.std_repo("e379")?;
+    put(&d, "conflict.txt", &conflict_sample("\n"))?;
+    let ed = g.launch(&d, &[])?;
+    wait_git(&ed, "repo active", UPD_MS, |b| b.active)?;
+    open_file(&ed, &d.join("conflict.txt"))?;
+    let (_, ms) = wait_git(&ed, "2 conflicts detected", UPD_MS, |b| {
+        b.active_conflict_count == 2
+    })?;
+    let th = &LIGHT;
+    let marker_px = wait_editor_bg(&ed, "conflict_marker_bg", conflict_marker_bg(th), 1_500)?;
+    let cur_px = wait_editor_bg(&ed, "conflict_current_bg", conflict_current_bg(th), 1_500)?;
+    let inc_px = wait_editor_bg(&ed, "conflict_incoming_bg", conflict_incoming_bg(th), 1_500)?;
+    let base_px = wait_editor_bg(&ed, "conflict_base_bg", conflict_base_bg(th), 1_500)?;
+    if let Ok((shot, _)) = ed.capture() {
+        ed.save_shot("E379", &shot);
+    }
+    ed.finish();
+    Ok(format!(
+        "2 conflicts (2-way + diff3) detected in {ms:.0} ms; bg pixels: marker {marker_px}, current {cur_px}, incoming {inc_px}, base {base_px}"
+    ))
+}
+
+/// E380：Alt+F7 / Shift+Alt+F7 によるコンフリクト先頭行への循環移動、0 件ファイルでの I-408
+fn e380(g: &G) -> R {
+    let d = g.env.std_repo("e380")?;
+    put(&d, "conflict.txt", &conflict_sample("\n"))?;
+    let ed = g.launch(&d, &[])?;
+    wait_git(&ed, "repo active", UPD_MS, |b| b.active)?;
+    open_file(&ed, &d.join("conflict.txt"))?;
+    wait_git(&ed, "2 conflicts", UPD_MS, |b| b.active_conflict_count == 2)?;
+    ctrl_home(&ed)?;
+    let fwd = [2u64, 8, 2];
+    for want in fwd {
+        alt_f7(&ed, false)?;
+        wait_line(&ed, want)?;
+    }
+    let back = [8u64, 2, 8];
+    for want in back {
+        alt_f7(&ed, true)?;
+        wait_line(&ed, want)?;
+    }
+    // コンフリクト 0 件ファイル：カーソル不変・I-408
+    open_file(&ed, &d.join("b.txt"))?;
+    wait_git(&ed, "0 conflicts", UPD_MS, |b| b.active_conflict_count == 0)?;
+    ctrl_home(&ed)?;
+    input::repeat(VK_DOWN, 2);
+    wait_line(&ed, 3)?;
+    for (i, dir_back) in [false, true].into_iter().enumerate() {
+        if i > 0 {
+            wait_notice_clear(&ed)?;
+        }
+        alt_f7(&ed, dir_back)?;
+        wait_notice(&ed, "I-408")?;
+        let f = ed.full()?;
+        ensure(f.p.line == 3, || {
+            format!(
+                "cursor moved to line {} on 0-conflict file (back {dir_back})",
+                f.p.line
+            )
+        })?;
+    }
+    ed.finish();
+    Ok(format!(
+        "Alt+F7 visited {fwd:?}, Shift+Alt+F7 visited {back:?}; 0-conflict file kept cursor on line 3 with I-408 (fwd & back)"
+    ))
+}
+
+/// E381：コンフリクト内で［現在の変更を採用(1)］→ 現在側のみ残り件数 1 減・未保存化、Ctrl+Z 1 回で完全復元
+fn e381(g: &G) -> R {
+    let d = g.env.std_repo("e381")?;
+    let orig = conflict_sample("\n");
+    let expected = conflict_after_first_current("\n");
+    put(&d, "conflict.txt", &orig)?;
+    let ed = g.launch(&d, &[])?;
+    wait_git(&ed, "repo active", UPD_MS, |b| b.active)?;
+    let f0 = open_file(&ed, &d.join("conflict.txt"))?;
+    wait_git(&ed, "2 conflicts", UPD_MS, |b| b.active_conflict_count == 2)?;
+    let orig_hash = f0.p.hash;
+    let orig_lines = f0.p.lines;
+    ctrl_home(&ed)?;
+    alt_f7(&ed, false)?;
+    wait_line(&ed, 2)?;
+    git_menu(&ed, VK_1)?;
+    let f1 = ed.wait("conflict 1 resolved (current)", WAIT_MS, |f| {
+        f.git.as_ref().is_some_and(|b| b.active_conflict_count == 1) && f.dirty()
+    })?;
+    ensure(
+        f1.p.hash == fnv1a(expected.as_bytes()) && f1.p.lines == orig_lines - 4,
+        || {
+            format!(
+                "resolved content mismatch: lines {} (want {}), hash {:016x} (want {:016x})",
+                f1.p.lines,
+                orig_lines - 4,
+                f1.p.hash,
+                fnv1a(expected.as_bytes())
+            )
+        },
+    )?;
+    // Ctrl+Z 1 回でコンフリクトとマーカーが完全復元
+    ed.fg()?;
+    input::chord(Mods::CTRL, VK_Z);
+    let f2 = ed.wait("Ctrl+Z restored conflict", WAIT_MS, |f| {
+        f.git.as_ref().is_some_and(|b| b.active_conflict_count == 2) && f.p.hash == orig_hash
+    })?;
+    ensure(!f2.dirty() && f2.p.lines == orig_lines, || f2.brief())?;
+    ed.finish();
+    Ok(format!(
+        "Accept Current reduced conflicts 2 -> 1 (lines {orig_lines} -> {}, dirty true); single Ctrl+Z restored 2 conflicts and original hash",
+        f1.p.lines
+    ))
+}
+
+/// E382：CRLF の diff3 含むコンフリクトで［取り込む変更を採用(2)］・［両方の変更を採用(3)］、CRLF 維持、Ctrl+Z 1 回復元、保存内容確認
+fn e382(g: &G) -> R {
+    let d = g.env.std_repo("e382")?;
+    let orig = conflict_sample("\r\n");
+    let after_inc = conflict_after_first_incoming("\r\n");
+    let after_both = conflict_after_second_both("\r\n");
+    let final_want = conflict_after_both_resolved("\r\n");
+    put(&d, "conflict_crlf.txt", &orig)?;
+    let ed = g.launch(&d, &[])?;
+    wait_git(&ed, "repo active", UPD_MS, |b| b.active)?;
+    let f0 = open_file(&ed, &d.join("conflict_crlf.txt"))?;
+    wait_git(&ed, "2 conflicts", UPD_MS, |b| b.active_conflict_count == 2)?;
+    ensure(f0.eol() == "CRLF", || {
+        format!("expected CRLF, got {:?}", f0.eol())
+    })?;
+    let orig_hash = f0.p.hash;
+    // (1) Block 1 で［取り込む変更を採用(2)］→ CRLF 維持 → Ctrl+Z 1 回復元
+    ctrl_home(&ed)?;
+    alt_f7(&ed, false)?;
+    wait_line(&ed, 2)?;
+    git_menu(&ed, VK_2)?;
+    let f_inc = ed.wait("block 1 accept incoming", WAIT_MS, |f| {
+        f.git.as_ref().is_some_and(|b| b.active_conflict_count == 1) && f.dirty()
+    })?;
+    ensure(
+        f_inc.eol() == "CRLF" && f_inc.p.hash == fnv1a(after_inc.as_bytes()),
+        || {
+            format!(
+                "accept incoming mismatch: eol {:?}, hash {:016x} (want {:016x})",
+                f_inc.eol(),
+                f_inc.p.hash,
+                fnv1a(after_inc.as_bytes())
+            )
+        },
+    )?;
+    ed.fg()?;
+    input::chord(Mods::CTRL, VK_Z);
+    ed.wait("undo incoming", WAIT_MS, |f| {
+        f.git.as_ref().is_some_and(|b| b.active_conflict_count == 2)
+            && f.p.hash == orig_hash
+            && !f.dirty()
+    })?;
+    // (2) Block 2（diff3）で［両方の変更を採用(3)］→ base 除外＋CRLF 維持 → Ctrl+Z 1 回復元
+    ctrl_home(&ed)?;
+    alt_f7(&ed, false)?;
+    wait_line(&ed, 2)?;
+    alt_f7(&ed, false)?;
+    wait_line(&ed, 8)?;
+    git_menu(&ed, VK_3)?;
+    let f_both = ed.wait("block 2 diff3 accept both", WAIT_MS, |f| {
+        f.git.as_ref().is_some_and(|b| b.active_conflict_count == 1) && f.dirty()
+    })?;
+    ensure(
+        f_both.eol() == "CRLF" && f_both.p.hash == fnv1a(after_both.as_bytes()),
+        || {
+            format!(
+                "accept both (diff3) mismatch: eol {:?}, hash {:016x} (want {:016x})",
+                f_both.eol(),
+                f_both.p.hash,
+                fnv1a(after_both.as_bytes())
+            )
+        },
+    )?;
+    ed.fg()?;
+    input::chord(Mods::CTRL, VK_Z);
+    ed.wait("undo both", WAIT_MS, |f| {
+        f.git.as_ref().is_some_and(|b| b.active_conflict_count == 2)
+            && f.p.hash == orig_hash
+            && !f.dirty()
+    })?;
+    // (3) 2 つとも解決して保存し、ディスクの CRLF 内容が完全に一致することを検証
+    ctrl_home(&ed)?;
+    alt_f7(&ed, false)?;
+    wait_line(&ed, 2)?;
+    git_menu(&ed, VK_2)?;
+    ed.wait("block 1 resolved", WAIT_MS, |f| {
+        f.git.as_ref().is_some_and(|b| b.active_conflict_count == 1)
+    })?;
+    alt_f7(&ed, false)?;
+    wait_line(&ed, 4)?;
+    git_menu(&ed, VK_3)?;
+    ed.wait("block 2 resolved", WAIT_MS, |f| {
+        f.git.as_ref().is_some_and(|b| b.active_conflict_count == 0) && f.dirty()
+    })?;
+    ed.fg()?;
+    input::chord(Mods::CTRL, VK_S);
+    let f_saved = ed.wait("resolved file saved", WAIT_MS, |f| !f.dirty() && !f.busy())?;
+    ensure(f_saved.eol() == "CRLF", || {
+        format!("saved eol {:?}", f_saved.eol())
+    })?;
+    let on_disk =
+        fs::read(d.join("conflict_crlf.txt")).map_err(|e| format!("read saved file: {e}"))?;
+    ensure(on_disk == final_want.as_bytes(), || {
+        format!(
+            "saved disk bytes mismatch ({} bytes vs expected {} bytes)",
+            on_disk.len(),
+            final_want.len()
+        )
+    })?;
+    ed.finish();
+    Ok("Accept Incoming (2-way) & Accept Both (diff3, base dropped) preserved CRLF, each undone in 1 Ctrl+Z; saved disk bytes match exact CRLF output".into())
+}
+
+/// E383：コンフリクト外での解決は I-409、読み取り専用タブ（仮想差分タブ）での解決は I-006（ともに本文不変）
+fn e383(g: &G) -> R {
+    let d = g.env.std_repo("e383")?;
+    put(&d, "a.txt", &format!("{}changed\n", lines("a", 10)))?;
+    put(&d, "conflict.txt", &conflict_sample("\n"))?;
+    let ed = g.launch(&d, &[])?;
+    wait_git(&ed, "repo active", UPD_MS, |b| {
+        b.active && b.dirty_count >= 1
+    })?;
+    // コンフリクト外の 1 行目で［現在の変更を採用(1)］→ I-409、本文不変
+    open_file(&ed, &d.join("conflict.txt"))?;
+    wait_git(&ed, "2 conflicts", UPD_MS, |b| b.active_conflict_count == 2)?;
+    ctrl_home(&ed)?;
+    let hash_before = ed.full()?.p.hash;
+    git_menu(&ed, VK_1)?;
+    wait_notice(&ed, "I-409")?;
+    let after1 = ed.full()?;
+    ensure(
+        after1.p.hash == hash_before && !after1.dirty() && gi(&after1)?.active_conflict_count == 2,
+        || format!("outside conflict changed content: {}", after1.brief()),
+    )?;
+    // 読み取り専用の仮想差分タブ上で［現在の変更を採用(1)］→ I-006、本文不変
+    open_file(&ed, &d.join("a.txt"))?;
+    ctrl_shift_d(&ed)?;
+    let (f_diff, _) = wait_git(&ed, "diff tab opened", WAIT_MS, |b| {
+        b.active_is_diff && b.diff_hunk_count >= 1
+    })?;
+    ensure(f_diff.ro(), || f_diff.brief())?;
+    let diff_hash = f_diff.p.hash;
+    git_menu(&ed, VK_1)?;
+    wait_notice(&ed, "I-006")?;
+    let after2 = ed.full()?;
+    ensure(
+        after2.p.hash == diff_hash && !after2.dirty() && gi(&after2)?.active_is_diff,
+        || format!("read-only diff tab changed: {}", after2.brief()),
+    )?;
+    ed.finish();
+    Ok("outside conflict -> I-409 (unchanged, 2 conflicts remain); read-only diff tab -> I-006 (unchanged)".into())
+}
+
+/// E384：追跡済み変更ファイルで［このファイルの変更を破棄(X)...］→ C-011 が出て Esc でキャンセル（ディスク・タブ不変）
+fn e384(g: &G) -> R {
+    let d = g.env.std_repo("e384")?;
+    let modified_text = format!("{}modified\n", lines("a", 10));
+    put(&d, "a.txt", &modified_text)?;
+    let ed = g.launch(&d, &[])?;
+    wait_git(&ed, "repo active with 1 change", UPD_MS, |b| {
+        b.active && b.dirty_count == 1
+    })?;
+    open_file(&ed, &d.join("a.txt"))?;
+    wait_git(&ed, "hunk ready", UPD_MS, |b| b.hunks >= 1)?;
+    let tab_hash = ed.full()?.p.hash;
+    let d0 = gb(&ed)?.discard_completed_count;
+    git_menu(&ed, VK_X)?;
+    dialog::answer(&ed.win, &ed.ide, "C-011", dialog::Answer::Esc)?;
+    sleep(Duration::from_millis(400));
+    no_dialog(&ed)?;
+    let after = ed.full()?;
+    let b = gi(&after)?;
+    let on_disk = fs::read_to_string(d.join("a.txt")).map_err(|e| format!("read a.txt: {e}"))?;
+    ensure(
+        on_disk == modified_text
+            && after.p.hash == tab_hash
+            && !after.dirty()
+            && b.discard_completed_count == d0
+            && b.dirty_count == 1,
+        || format!("cancel changed state: {} / {}", after.brief(), b.brief()),
+    )?;
+    ed.finish();
+    Ok("C-011 appeared and Esc cancelled cleanly; disk file, tab hash, dirty_count=1 and discard_completed_count=0 unchanged".into())
+}
+
+/// E385：追跡済み変更ファイル（未保存編集あり＋差分タブ開いた状態）で C-011 承認（Alt+D）→ HEAD 復元・C-010 不出・差分タブ自動クローズ・I-411・終了後残存子プロセス 0
+fn e385(g: &G) -> R {
+    let d = g.env.std_repo("e385")?;
+    let head_text = lines("a", 10);
+    let disk_mod = format!("{head_text}disk change\n");
+    put(&d, "a.txt", &disk_mod)?;
+    let mut ed = g.launch(&d, &[])?;
+    wait_git(&ed, "repo active with 1 change", UPD_MS, |b| {
+        b.active && b.dirty_count == 1
+    })?;
+    open_file(&ed, &d.join("a.txt"))?;
+    wait_git(&ed, "hunk ready", UPD_MS, |b| b.hunks >= 1)?;
+    // 該当ファイルの差分タブも開いた状態にする
+    ctrl_shift_d(&ed)?;
+    wait_git(&ed, "diff tab opened", WAIT_MS, |b| {
+        b.active_is_diff && b.diff_hunk_count >= 1
+    })?;
+    ed.click_tab_named("a.txt", input::Button::Left)?;
+    ed.wait("a.txt active", WAIT_MS, |f| f.is_active("a.txt"))?;
+    // 未保存編集を追加
+    ctrl_home(&ed)?;
+    ed.fg()?;
+    input::type_text("unsaved ");
+    let f_dirty = ed.wait("a.txt dirty", WAIT_MS, |f| f.dirty())?;
+    ensure(
+        f_dirty.tabs.iter().any(|t| t.name.contains("（差分）")),
+        || f_dirty.tabs_brief(),
+    )?;
+    // 変更破棄 → C-011 で Alt+D 承認
+    git_menu(&ed, VK_X)?;
+    confirm_c011(&ed)?;
+    let f1 = ed.wait("discard completed with I-411", WAIT_MS, |f| {
+        f.notice.as_deref() == Some("I-411")
+            && f.git
+                .as_ref()
+                .is_some_and(|b| b.discard_completed_count == 1)
+            && !f.dirty()
+            && !f.tabs.iter().any(|t| t.name.contains("（差分）"))
+    })?;
+    let head_hash = fnv1a(head_text.as_bytes());
+    ensure(f1.p.hash == head_hash, || {
+        format!(
+            "tab content did not revert to HEAD (hash {:016x}, want {:016x})",
+            f1.p.hash, head_hash
+        )
+    })?;
+    let on_disk = fs::read_to_string(d.join("a.txt")).map_err(|e| format!("read a.txt: {e}"))?;
+    ensure(on_disk == head_text, || {
+        format!("disk file did not revert to HEAD ({} bytes)", on_disk.len())
+    })?;
+    let (_, ms_clear) = wait_git(&ed, "status and gutter cleared", UPD_MS, |b| {
+        b.active
+            && b.dirty_count == 0
+            && b.status_text == "main"
+            && b.hunks == 0
+            && b.discard_completed_count == 1
+    })?;
+    // 外部変更競合バー（C-010）が出ない
+    ed.never("external conflict bar C-010 appeared", QUIET_MS, |f| {
+        f.conflict_bar.is_some_and(|c| c.visible)
+    })?;
+    no_dialog(&ed)?;
+    // IDE 終了後に残存子プロセス 0
+    let pid = ed.ide.pid;
+    let closed = dialog::close_ide(&mut ed.ide, &ed.win);
+    sleep(Duration::from_millis(ORPHAN_MS));
+    let alive = proc::list_processes().iter().any(|(p, _, _)| *p == pid);
+    let left: Vec<String> = descendants_of(pid)
+        .into_iter()
+        .map(|(p, n)| format!("{n}({p})"))
+        .collect();
+    ensure(closed && !alive && left.is_empty(), || {
+        format!("closed {closed}, ide alive {alive}, leftover children {left:?}")
+    })?;
+    Ok(format!(
+        "discard_completed_count 1, disk & tab reverted to HEAD (dirty cleared), diff tab auto-closed, I-411 shown, no C-010, status/gutter cleared in {ms_clear:.0} ms; 0 leftover children after exit"
+    ))
+}
+
+/// E386：未追跡・変更なし・実マージ競合ファイルでの破棄はダイアログなし I-410、ダークテーマ追従、ターミナル専用ウィンドウ非波及
+fn e386(g: &G) -> R {
+    let e = g.env;
+    let d = e.std_repo("e386")?;
+    // 実マージ競合（c.txt）を用意
+    put(&d, "c.txt", &lines("c", 6))?;
+    e.git(&d, &["add", "c.txt"])?;
+    e.git(&d, &["commit", "-q", "-m", "add c"])?;
+    e.git(&d, &["checkout", "-q", "-b", "other"])?;
+    put(&d, "c.txt", &lines("c", 6).replace("c 03", "c 03 other"))?;
+    e.git(&d, &["commit", "-q", "-a", "-m", "other"])?;
+    e.git(&d, &["checkout", "-q", "main"])?;
+    put(&d, "c.txt", &lines("c", 6).replace("c 03", "c 03 main"))?;
+    e.git(&d, &["commit", "-q", "-a", "-m", "main"])?;
+    let (code, _) = e.git_raw(&d, &["merge", "other"])?;
+    ensure(code == 1, || {
+        format!("fixture: merge exit {code}, want 1 (conflict)")
+    })?;
+    // 未追跡（u.txt）と追加・削除両方が出る変更済み（a.txt）を追加（b.txt は変更なし）
+    put(&d, "u.txt", "untracked\n")?;
+    put(&d, "a.txt", &lines("a", 10).replace("a 03", "a 03 changed"))?;
+
+    // (1) 未追跡・変更なし・競合ファイルで破棄 → ダイアログなし I-410 ＋ (2) ダークテーマ追従
+    let area = DataArea::new()?;
+    let ed = g.launch(&d, &[area.env()])?;
+    wait_git(&ed, "merge repo active", UPD_MS, |b| {
+        b.active && b.operation == "merge" && b.dirty_count >= 2
+    })?;
+    for (idx, name) in ["u.txt", "b.txt", "c.txt"].into_iter().enumerate() {
+        if idx > 0 {
+            wait_notice_clear(&ed)?;
+        }
+        open_file(&ed, &d.join(name))?;
+        git_menu(&ed, VK_X)?;
+        wait_notice(&ed, "I-410")?;
+        no_dialog(&ed)?;
+        let b = gb(&ed)?;
+        ensure(b.discard_completed_count == 0, || {
+            format!("{name} should not be discarded: {}", b.brief())
+        })?;
+    }
+    // c.txt（実マージ競合ファイル）が開いている状態でダークテーマへ切替 → ダークのコンフリクト強調色
+    wait_git(&ed, "c.txt conflict detected", UPD_MS, |b| {
+        b.active_conflict_count == 1
+    })?;
+    set_theme(&ed, "ダーク")?;
+    ed.wait("dark theme applied", WAIT_MS, |f| {
+        f.settings.as_ref().is_some_and(|s| s.dark)
+    })?;
+    sleep(Duration::from_millis(300));
+    let dk_marker = wait_editor_bg(
+        &ed,
+        "dark conflict_marker_bg",
+        conflict_marker_bg(&DARK),
+        2_000,
+    )?;
+    let dk_cur = wait_editor_bg(
+        &ed,
+        "dark conflict_current_bg",
+        conflict_current_bg(&DARK),
+        2_000,
+    )?;
+    let dk_inc = wait_editor_bg(
+        &ed,
+        "dark conflict_incoming_bg",
+        conflict_incoming_bg(&DARK),
+        2_000,
+    )?;
+    // ダークテーマのまま a.txt の差分タブを開く → ダークの差分背景色
+    open_file(&ed, &d.join("a.txt"))?;
+    ctrl_shift_d(&ed)?;
+    wait_git(&ed, "dark diff tab opened", WAIT_MS, |b| {
+        b.active_is_diff && b.diff_hunk_count >= 1
+    })?;
+    let dk_add = wait_editor_bg(&ed, "dark diff_add_bg", diff_add_bg(&DARK), 2_000)?;
+    let dk_del = wait_editor_bg(&ed, "dark diff_del_bg", diff_del_bg(&DARK), 2_000)?;
+    if let Ok((shot, _)) = ed.capture() {
+        ed.save_shot("E386-dark", &shot);
+    }
+    ed.finish();
+
+    // (3) ターミナル専用ウィンドウに［Git(G)］メニューおよび Git ショートカットが波及しない
+    let ds = d.to_string_lossy().into_owned();
+    let base = e.ide_env();
+    let mut env: Vec<(&str, &str)> = vec![(THEME_ENV, "light")];
+    env.extend(base.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let ide = proc::launch_term_window(g.exe, &ds, &env)?;
+    let tw = term_ed(ide, g.shots)?;
+    tw.wait("terminal window answers", WAIT_MS, |f| f.git.is_some())?;
+    tw.fg()?;
+    if alt_g_is_free() {
+        input::chord(Mods::ALT, VK_G);
+    } else {
+        input::tap(VK_MENU);
+        sleep(Duration::from_millis(80));
+        input::tap(VK_G);
+    }
+    let git_popup_opened = tw.wait_popup(true, 400);
+    input::tap(VK_ESCAPE);
+    sleep(Duration::from_millis(100));
+    input::chord(Mods::CTRL_SHIFT, VK_D);
+    input::chord(Mods::ALT, VK_F7);
+    sleep(Duration::from_millis(500));
+    let tb = gb(&tw)?;
+    let kids: Vec<u32> = descendants_of(tw.ide.pid).iter().map(|x| x.0).collect();
+    let mut tw = tw;
+    let closed = dialog::close_ide(&mut tw.ide, &tw.win);
+    for pid in kids {
+        let _ = crate::e2e_term::kill_pid(pid);
+    }
+    ensure(
+        !git_popup_opened
+            && tb.runner_calls == 0
+            && !tb.active
+            && !tb.active_is_diff
+            && tb.active_conflict_count == 0
+            && tb.status_text.is_empty(),
+        || {
+            format!(
+                "terminal window leaked Git (popup {git_popup_opened}): {}",
+                tb.brief()
+            )
+        },
+    )?;
+    Ok(format!(
+        "untracked/clean/conflict discard -> I-410 (no dialog); dark theme pixels: conflict ({dk_marker}/{dk_cur}/{dk_inc}), diff ({dk_add}/{dk_del}); terminal-only window has no Git menu (closed {closed})"
+    ))
+}
+
+// ---------------------------------------------------------------------------------------------
 // 実行
 
 fn git_available() -> bool {
@@ -1187,7 +2198,7 @@ pub fn run(exe: &Path, shots: Option<&Path>) -> Result<Vec<Step>, String> {
         env: &env,
     };
     type F = fn(&G) -> R;
-    let table: [(&'static str, F); 16] = [
+    let table: [(&'static str, F); 28] = [
         ("E359", e359),
         ("E360", e360),
         ("E361", e361),
@@ -1204,6 +2215,18 @@ pub fn run(exe: &Path, shots: Option<&Path>) -> Result<Vec<Step>, String> {
         ("E372", e372),
         ("E373", e373),
         ("E374", e374),
+        ("E375", e375),
+        ("E376", e376),
+        ("E377", e377),
+        ("E378", e378),
+        ("E379", e379),
+        ("E380", e380),
+        ("E381", e381),
+        ("E382", e382),
+        ("E383", e383),
+        ("E384", e384),
+        ("E385", e385),
+        ("E386", e386),
     ];
     let mut out = Vec::new();
     let only = std::env::var("ULIDE_E2E_GIT_ONLY").unwrap_or_default(); // 手元の調整用（カンマ区切りの ID）
@@ -1228,8 +2251,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn steps_are_e359_to_e374_in_order() {
-        assert_eq!(STEP_IDS.len(), 16);
+    fn steps_are_e359_to_e386_in_order() {
+        assert_eq!(STEP_IDS.len(), 28);
         for (i, id) in STEP_IDS.iter().enumerate() {
             assert_eq!(*id, format!("E{}", 359 + i));
         }
@@ -1248,6 +2271,77 @@ mod tests {
         assert_eq!(conflict(&DARK), 0xF14C4C);
         assert_eq!(th_ignored(&LIGHT), 0x8A8A8A);
         assert_eq!(th_ignored(&DARK), 0x858585);
+        // 単位 #22：差分・コンフリクト強調背景色（crates/ui/src/theme.rs と一致）
+        assert_eq!(diff_add_bg(&LIGHT), 0xE6FFEC);
+        assert_eq!(diff_del_bg(&LIGHT), 0xFFEBE9);
+        assert_eq!(diff_hunk_bg(&LIGHT), 0xDDF4FF);
+        assert_eq!(conflict_current_bg(&LIGHT), 0xDFF6DD);
+        assert_eq!(conflict_incoming_bg(&LIGHT), 0xDEECF9);
+        assert_eq!(conflict_base_bg(&LIGHT), 0xF3F2F1);
+        assert_eq!(conflict_marker_bg(&LIGHT), 0xFFF4CE);
+        assert_eq!(diff_add_bg(&DARK), 0x1E3A2A);
+        assert_eq!(diff_del_bg(&DARK), 0x3F1F22);
+        assert_eq!(diff_hunk_bg(&DARK), 0x1C3144);
+        assert_eq!(conflict_current_bg(&DARK), 0x1F3B2D);
+        assert_eq!(conflict_incoming_bg(&DARK), 0x1D324A);
+        assert_eq!(conflict_base_bg(&DARK), 0x2D2D30);
+        assert_eq!(conflict_marker_bg(&DARK), 0x433519);
+    }
+
+    #[test]
+    fn conflict_fixtures_preserve_eol_and_expected_resolutions() {
+        let lf = conflict_sample("\n");
+        let l: Vec<&str> = lf.lines().collect();
+        assert_eq!(l.len(), 15);
+        assert_eq!(l[1], "<<<<<<< HEAD");
+        assert_eq!(l[7], "<<<<<<< HEAD");
+        assert_eq!(l[9], "||||||| base");
+        let crlf = conflict_sample("\r\n");
+        assert!(crlf.ends_with("\r\n"));
+        assert!(!crlf.replace("\r\n", "").contains('\n'));
+        let inc = conflict_after_first_incoming("\r\n");
+        assert!(inc.contains("incoming one\r\nmiddle\r\n"));
+        let both = conflict_after_second_both("\r\n");
+        assert!(both.contains("current two\r\nincoming two\r\nfooter\r\n"));
+        assert!(!both.contains("base two"));
+        let done = conflict_after_both_resolved("\r\n");
+        assert!(
+            !done.contains("<<<<<<<") && !done.contains("=======") && !done.contains(">>>>>>>")
+        );
+        assert_eq!(done.matches("\r\n").count(), 6);
+    }
+
+    #[test]
+    fn binfake_gitattributes_produces_binary_diff_with_utf8_content() {
+        if !git_available() {
+            return;
+        }
+        let env = GEnv::new().unwrap();
+        let d = env.std_repo("unit-binfake").unwrap();
+        put(&d, ".gitattributes", "*.binfake binary\n").unwrap();
+        put(&d, "data.binfake", "version 1\n").unwrap();
+        env.git(&d, &["add", ".gitattributes", "data.binfake"])
+            .unwrap();
+        env.git(&d, &["commit", "-q", "-m", "binfake"]).unwrap();
+        put(&d, "data.binfake", "version 2\n").unwrap();
+        let out = env
+            .git(
+                &d,
+                &[
+                    "diff",
+                    "--unified=3",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "HEAD",
+                    "--",
+                    "data.binfake",
+                ],
+            )
+            .unwrap();
+        assert!(
+            out.contains("Binary files") && out.contains("differ"),
+            "unexpected git diff output: {out:?}"
+        );
     }
 
     #[test]

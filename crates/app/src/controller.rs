@@ -21,13 +21,14 @@ use std::time::{Duration, Instant};
 use ulide_core::close_flow::{Answer, Step, TabCloseFlow};
 use ulide_core::editor::Selection;
 use ulide_core::errlog::{ErrLog, Level, Record};
-use ulide_core::fileio::{SaveDecision, SaveTarget, plan_save};
+use ulide_core::fileio::{Loaded, SaveDecision, SaveTarget, plan_save};
+use ulide_core::git::{ConflictChoice, UnifiedDiff, jump_line_list, resolve_conflict_edit};
 use ulide_core::settings::{LoadResult, Notice as SettingsNotice, Settings};
-use ulide_core::tabs::{TabId, TabView, Tabs};
+use ulide_core::tabs::{Tab, TabId, TabView, Tabs};
 use ulide_core::{CoreError, EditCmd, EditOutcome, EditRejected, EditorState, Eol};
 use ulide_platform::clock::{Clock, UtcClock};
 use ulide_platform::fs::{FsOps, Paths, Recycle};
-use ulide_platform::git::{GitRunner, NoGitRunner};
+use ulide_platform::git::{GitError, GitRunner, NoGitRunner};
 use ulide_platform::launch::WindowLauncher;
 use ulide_platform::pty::Pty;
 use ulide_platform::ui::{
@@ -38,7 +39,7 @@ use ulide_platform::ui::{
     WindowHandler,
 };
 use ulide_platform::{ErrorKind, PlatformError};
-use ulide_ui::editor_view::{ImeAction, TIMER_SYNTAX, notify_highlighter};
+use ulide_ui::editor_view::{GitEditorOverlay, ImeAction, TIMER_SYNTAX, notify_highlighter};
 use ulide_ui::messages::{self, BTN_DISCARD_CLOSE, BTN_SAVE_CLOSE, ConfirmId, FileOp};
 use ulide_ui::overlays::FIND_TIMER;
 use ulide_ui::overlays::find_bar::{FindBar, FindMode};
@@ -53,7 +54,8 @@ use crate::file_flow::{
 };
 use crate::find_flow::{self, FindJob, FindMemory};
 use crate::git_flow::{
-    GIT_DEBOUNCE_MS, GitFlow, GitStatusUpdate, RefreshAction, TIMER_GIT_REFRESH,
+    DiscardOutcome, DiscardPlan, GIT_DEBOUNCE_MS, GitFlow, GitStatusUpdate, RefreshAction,
+    TIMER_GIT_REFRESH, UnifiedOutcome, UnifiedPlan,
 };
 use crate::goto_flow;
 use crate::recovery_flow::{Out, RECOVERY_TAG, RecoveryFlow, TIMER_SNAPSHOT};
@@ -533,6 +535,56 @@ impl AppHandler {
             .set_git_watch(active, external_git_dir, root, &*st.paths);
     }
 
+    /// 閉じた仮想差分タブに紐づくキャッシュ・IME 所有権・レイアウトキャッシュを清掃する（単位 #22）。
+    fn cleanup_closed_diff_tab(&mut self, id: TabId, win: &dyn Window) {
+        if self.state.view.ime_owner() == Some(id) {
+            win.ime().complete();
+            self.state.view.ime_owner_closed(id);
+            self.state.ime_orphan = true;
+        }
+        self.state.git.on_tab_closed(id);
+        self.state.perf_hashes.get_mut().remove(&id);
+        self.state.external.close_tab(id);
+        win.shaper()
+            .forget_owner(ulide_platform::ui::layout_owner::text_owner(id.0));
+    }
+
+    /// Git 関連の情報通知を 5 秒間ステータスバーへ表示する。
+    fn show_git_notice(&mut self, win: &dyn Window, id: &'static str, text: &str) {
+        self.state.shell.show_notice_timed(
+            win,
+            Notice {
+                id,
+                text: text.to_owned(),
+                warning: false,
+            },
+            NOTICE_MS,
+        );
+    }
+
+    /// 指定タブのマージコンフリクトキャッシュを同期し、アクティブタブに変化があれば再描画を要求する。
+    fn sync_conflicts_for(&mut self, id: TabId, win: &dyn Window) {
+        if self.state.shell.term_only() {
+            return;
+        }
+        let enabled = self.state.settings.git_status;
+        let changed = self
+            .state
+            .tabs
+            .get(id)
+            .is_some_and(|tab| self.state.git.sync_conflicts_for_tab(enabled, tab));
+        if changed && self.state.tabs.active_id() == Some(id) {
+            win.invalidate(Some(self.state.shell.current_layout().editor));
+        }
+    }
+
+    /// アクティブタブのマージコンフリクトキャッシュを同期する。
+    fn sync_active_conflicts(&mut self, win: &dyn Window) {
+        if let Some(id) = self.state.tabs.active_id() {
+            self.sync_conflicts_for(id, win);
+        }
+    }
+
     /// ワークスペース切替・喪失・`git.status` 設定変更時に Git 状態と監視をリセットし、必要なら初回取得を依頼する。
     pub(crate) fn on_workspace_changed(&mut self, win: &dyn Window) {
         if self.state.shell.term_only() {
@@ -541,12 +593,17 @@ impl AppHandler {
         if self.state.git.disarm_debounce() {
             win.kill_timer(TIMER_GIT_REFRESH);
         }
+        let prev_active = self.state.tabs.active_id();
+        let closed_diffs = self.state.tabs.close_all_diffs();
+        let active_diff_closed = prev_active.is_some_and(|id| closed_diffs.contains(&id));
+        for &id in &closed_diffs {
+            self.cleanup_closed_diff_tab(id, win);
+        }
         let had_status = self.state.git.status().is_some();
-        let had_active_hunks = self
-            .state
-            .tabs
-            .active_id()
-            .is_some_and(|id| !self.state.git.hunks_for(id).is_empty());
+        let had_active_overlay = self.state.tabs.active_id().is_some_and(|id| {
+            !self.state.git.hunks_for(id).is_empty()
+                || !self.state.git.conflicts_for_tab(id).is_empty()
+        });
         if let Some(r) = self.state.shell.set_status_git(StatusGit::default()) {
             win.invalidate(Some(r));
         }
@@ -565,8 +622,16 @@ impl AppHandler {
         if had_status && let Some(r) = self.state.shell.tree_rect() {
             win.invalidate(Some(r));
         }
-        if had_active_hunks {
-            win.invalidate(Some(self.state.shell.current_layout().editor));
+        if active_diff_closed {
+            self.after_active_changed_inner(win, false);
+        } else {
+            if !closed_diffs.is_empty() {
+                self.tabs_changed(win);
+            }
+            self.sync_active_conflicts(win);
+            if had_active_overlay {
+                win.invalidate(Some(self.state.shell.current_layout().editor));
+            }
         }
         if let Some(req) = req {
             self.submit_git(win, req.into_job());
@@ -732,6 +797,7 @@ impl AppHandler {
     }
 
     /// 次／前の変更箇所へカーソルを移動する（0 件なら I-402 を 5 秒表示：FR-012）。
+    /// 仮想差分タブ上ではハンクヘッダ行（`@@ ... @@`）を循環移動する（単位 #22）。
     fn jump_git_change(&mut self, next: bool, win: &dyn Window) {
         if self.state.shell.term_only() {
             return;
@@ -739,9 +805,13 @@ impl AppHandler {
         let Some(tab) = self.state.tabs.active() else {
             return;
         };
-        let id = tab.id;
         let cur_line = tab.editor.buffer.line_of(tab.editor.sel.head);
-        match self.state.git.jump_change(id, cur_line, next) {
+        let target = if let Some(diff) = &tab.diff_view {
+            jump_line_list(&diff.hunk_lines, cur_line, next)
+        } else {
+            self.state.git.jump_change(tab.id, cur_line, next)
+        };
+        match target {
             Some(line) => {
                 if self.state.shell.focus() != Area::Editor {
                     self.state.shell.set_focus(Area::Editor);
@@ -751,15 +821,251 @@ impl AppHandler {
                 self.edit(EditCmd::GotoLine { line, col: Some(0) }, win);
                 win.invalidate(Some(self.state.shell.current_layout().editor));
             }
-            None => self.state.shell.show_notice_timed(
-                win,
-                Notice {
-                    id: messages::NOTICE_I402,
-                    text: messages::I402_TEXT.to_owned(),
-                    warning: false,
-                },
-                NOTICE_MS,
-            ),
+            None => self.show_git_notice(win, messages::NOTICE_I402, messages::I402_TEXT),
+        }
+    }
+
+    /// アクティブファイルの HEAD とのユニファイド差分を仮想差分タブで表示する（Ctrl+Shift+D：単位 #22）。
+    fn show_git_diff(&mut self, win: &dyn Window) {
+        if self.state.shell.term_only() {
+            return;
+        }
+        let Some(tab) = self.state.tabs.active() else {
+            return;
+        };
+        let plan = self.state.git.plan_unified_diff(
+            self.state.settings.git_status,
+            tab,
+            &*self.state.paths,
+        );
+        match plan {
+            UnifiedPlan::Dispatch(job) => self.submit_git(win, job),
+            UnifiedPlan::Notice(id, text) => self.show_git_notice(win, id, text),
+        }
+    }
+
+    fn on_git_diff_unified_done(
+        &mut self,
+        win: &dyn Window,
+        (req, repo_gen): (u64, u64),
+        source_path: PathBuf,
+        repo_rel: String,
+        warn_unsaved: bool,
+        result: Result<UnifiedDiff, GitError>,
+    ) {
+        let Some(outcome) = self.state.git.on_unified_diff_done(
+            req,
+            repo_gen,
+            source_path,
+            repo_rel,
+            warn_unsaved,
+            result,
+        ) else {
+            return;
+        };
+        match outcome {
+            UnifiedOutcome::OpenDiff {
+                source_path,
+                repo_rel,
+                text,
+                line_kinds,
+                hunk_lines,
+                truncated,
+                warn_unsaved,
+            } => {
+                self.save_active_view();
+                let id = self.state.tabs.open_or_update_diff(
+                    source_path,
+                    repo_rel,
+                    &text,
+                    line_kinds,
+                    hunk_lines,
+                    truncated,
+                );
+                win.shaper()
+                    .forget_owner(ulide_platform::ui::layout_owner::text_owner(id.0));
+                if self.state.shell.focus() != Area::Editor {
+                    self.state.shell.set_focus(Area::Editor);
+                    win.invalidate(None);
+                    tree_ops::check_blur(self, win);
+                }
+                self.after_active_changed_inner(win, false);
+                if warn_unsaved {
+                    self.show_git_notice(win, messages::NOTICE_I406, messages::I406_TEXT);
+                }
+            }
+            UnifiedOutcome::Notice(id, text) => self.show_git_notice(win, id, text),
+        }
+    }
+
+    /// 次／前のマージコンフリクト箇所へ移動する（Alt+F7 / Shift+Alt+F7：単位 #22）。
+    fn jump_git_conflict(&mut self, next: bool, win: &dyn Window) {
+        if self.state.shell.term_only() {
+            return;
+        }
+        if !self.state.settings.git_status {
+            self.show_git_notice(win, messages::NOTICE_I403, messages::I403_TEXT);
+            return;
+        }
+        let Some(tab) = self.state.tabs.active() else {
+            return;
+        };
+        let id = tab.id;
+        let cur_line = tab.editor.buffer.line_of(tab.editor.sel.head);
+        if self.state.git.sync_conflicts_for_tab(true, tab) {
+            win.invalidate(Some(self.state.shell.current_layout().editor));
+        }
+        match self.state.git.jump_conflict(id, cur_line, next) {
+            Some(line) => {
+                if self.state.shell.focus() != Area::Editor {
+                    self.state.shell.set_focus(Area::Editor);
+                    win.invalidate(None);
+                    tree_ops::check_blur(self, win);
+                }
+                self.edit(EditCmd::GotoLine { line, col: Some(0) }, win);
+                win.invalidate(Some(self.state.shell.current_layout().editor));
+            }
+            None => self.show_git_notice(win, messages::NOTICE_I408, messages::I408_TEXT),
+        }
+    }
+
+    /// カーソル位置のマージコンフリクトを 1 操作で簡易解決する（自動保存はしない：単位 #22）。
+    fn resolve_git_conflict(&mut self, choice: ConflictChoice, win: &dyn Window) {
+        if self.state.shell.term_only() {
+            return;
+        }
+        if !self.state.settings.git_status {
+            self.show_git_notice(win, messages::NOTICE_I403, messages::I403_TEXT);
+            return;
+        }
+        let Some(tab) = self.state.tabs.active() else {
+            return;
+        };
+        if tab.editor.read_only {
+            self.notify_read_only(win);
+            return;
+        }
+        let id = tab.id;
+        let cur_line = tab.editor.buffer.line_of(tab.editor.sel.head);
+        if self.state.git.sync_conflicts_for_tab(true, tab) {
+            win.invalidate(Some(self.state.shell.current_layout().editor));
+        }
+        let Some(block) = self.state.git.conflict_at(id, cur_line) else {
+            self.show_git_notice(win, messages::NOTICE_I409, messages::I409_TEXT);
+            return;
+        };
+        let (start, end, replacement) = resolve_conflict_edit(&tab.editor.buffer, &block, choice);
+        if self.state.shell.focus() != Area::Editor {
+            self.state.shell.set_focus(Area::Editor);
+            win.invalidate(None);
+            tree_ops::check_blur(self, win);
+        }
+        self.edit_tab_inner(id, win, true, true, |v, e, _| {
+            v.edit_with(e, win, |e| {
+                e.apply_replace_range(start, end, &replacement, Instant::now())
+            })
+        });
+    }
+
+    /// アクティブファイルの変更破棄を確認ダイアログ（C-011）付きで開始する（単位 #22）。
+    fn discard_git_file(&mut self, win: &dyn Window) {
+        if self.state.shell.term_only() || self.has_dialog(messages::GIT_DISCARD_CONFIRM_TAG) {
+            return;
+        }
+        let Some(tab) = self.state.tabs.active() else {
+            return;
+        };
+        match self
+            .state
+            .git
+            .plan_discard(self.state.settings.git_status, tab, &*self.state.paths)
+        {
+            DiscardPlan::Confirm(target) => {
+                let spec = messages::c011_task(&target.file_name, target.dirty);
+                let req = DialogRequest::Task {
+                    spec,
+                    tag: messages::GIT_DISCARD_CONFIRM_TAG,
+                };
+                self.request_dialog(win, req, Some("C-011"), None, &target.file_name);
+            }
+            DiscardPlan::Notice(id, text) => self.show_git_notice(win, id, text),
+            DiscardPlan::Busy => {}
+        }
+    }
+
+    fn on_git_discard_done(
+        &mut self,
+        win: &dyn Window,
+        req: u64,
+        repo_gen: u64,
+        tab_id: TabId,
+        path: PathBuf,
+        result: Result<Box<Loaded>, GitError>,
+    ) {
+        let Some(outcome) = self
+            .state
+            .git
+            .on_discard_done(req, repo_gen, tab_id, path, result)
+        else {
+            return;
+        };
+        match outcome {
+            DiscardOutcome::Succeeded {
+                tab_id,
+                path,
+                file_name,
+                loaded,
+            } => {
+                let target_matches = self
+                    .state
+                    .tabs
+                    .get(tab_id)
+                    .is_some_and(|t| t.path.as_deref() == Some(path.as_path()));
+                let target_active = target_matches && self.state.tabs.active_id() == Some(tab_id);
+                if target_matches {
+                    if target_active {
+                        self.save_active_view();
+                    }
+                    if self.state.tabs.reload(tab_id, *loaded).is_some() {
+                        self.state.git.invalidate_tab(tab_id);
+                        self.state.external.close_tab(tab_id);
+                        win.shaper()
+                            .forget_owner(ulide_platform::ui::layout_owner::text_owner(tab_id.0));
+                        let out = self.state.recovery.on_saved(tab_id, &self.state.tabs);
+                        self.apply_recovery(out, win);
+                        if target_active {
+                            self.after_active_changed_inner(win, false);
+                            self.state.view.set_highlighter_changed(win);
+                        } else {
+                            self.sync_conflicts_for(tab_id, win);
+                        }
+                    }
+                }
+
+                let diff_was_active = self
+                    .state
+                    .tabs
+                    .find_diff_by_source(&path)
+                    .is_some_and(|id| self.state.tabs.active_id() == Some(id));
+                if let Some(diff_id) = self.state.tabs.close_diff_for_source(&path) {
+                    self.cleanup_closed_diff_tab(diff_id, win);
+                    if diff_was_active {
+                        self.after_active_changed_inner(win, false);
+                    }
+                }
+
+                self.tabs_changed(win);
+                self.sync_status(win);
+                self.show_git_notice(win, messages::NOTICE_I411, &messages::i411(&file_name));
+                self.dispatch_git_refresh(win, false);
+            }
+            DiscardOutcome::Failed { file_name } => {
+                let req = DialogRequest::Task {
+                    spec: messages::e403_task(&file_name),
+                    tag: messages::GIT_DISCARD_ERROR_TAG,
+                };
+                self.request_dialog(win, req, Some("E-403"), None, &file_name);
+            }
         }
     }
 
@@ -817,6 +1123,7 @@ impl AppHandler {
         CommandContext {
             has_tabs: !t.is_empty(),
             active_read_only: t.active().is_some_and(|a| a.editor.read_only),
+            active_is_diff: t.active().is_some_and(|a| a.is_diff_view()),
             tab_count: t.len(),
             workspace_open: self.state.ws.workspace.is_some(),
             tree_selection: workspace_flow::tree_selection(self),
@@ -967,7 +1274,11 @@ impl AppHandler {
     pub(crate) fn edit(&mut self, cmd: EditCmd, win: &dyn Window) {
         if let Some(id) = self.state.tabs.active_id() {
             let notify = !matches!(cmd, EditCmd::ReplaceRanges { .. });
-            self.edit_tab_with(id, win, notify, |v, e, _| {
+            let full_conflict_sync = matches!(
+                cmd,
+                EditCmd::Undo | EditCmd::Redo | EditCmd::ReplaceRanges { .. }
+            );
+            self.edit_tab_inner(id, win, notify, full_conflict_sync, |v, e, _| {
                 v.apply(e, cmd, win, Instant::now())
             });
         }
@@ -980,12 +1291,19 @@ impl AppHandler {
     where
         F: FnOnce(&mut EditorView, &mut EditorState, bool) -> Result<EditOutcome, EditRejected>,
     {
-        self.edit_tab_with(id, win, true, f);
+        self.edit_tab_inner(id, win, true, false, f);
     }
 
     /// `edit_tab`。`notify_ro` が false なら読み取り専用の拒否で I-006 を出さない。
-    fn edit_tab_with<F>(&mut self, id: TabId, win: &dyn Window, notify_ro: bool, f: F)
-    where
+    /// `full_conflict_sync` が true ならコンフリクトキャッシュを全同期する（Undo / Redo / 置換 / 簡易解決）。
+    fn edit_tab_inner<F>(
+        &mut self,
+        id: TabId,
+        win: &dyn Window,
+        notify_ro: bool,
+        full_conflict_sync: bool,
+        f: F,
+    ) where
         F: FnOnce(&mut EditorView, &mut EditorState, bool) -> Result<EditOutcome, EditRejected>,
     {
         let st = &mut self.state;
@@ -997,7 +1315,8 @@ impl AppHandler {
         let before_line = tab.editor.buffer.line_of(tab.editor.sel.range().start);
         let key = (tab.editor.undo.state_id(), tab.editor.buffer.revision());
         let res = f(&mut st.view, &mut tab.editor, active);
-        let mut git_shifted = false;
+        let mut git_overlay_changed = false;
+        let git_enabled = !st.shell.term_only() && st.settings.git_status;
         // 構文ハイライトを追従させる（アクティブなら表示の無効化も。そうでなければキャッシュだけ）
         if let Ok(out) = &res {
             if active {
@@ -1012,12 +1331,33 @@ impl AppHandler {
                     .changed
                     .as_ref()
                     .map_or_else(|| before_line.min(after_line), |r| r.start);
-                git_shifted = st.git.on_tab_edited(id, edit_line, out.lines_delta);
+                git_overlay_changed |= st.git.on_tab_edited(id, edit_line, out.lines_delta);
+            }
+            if out.text_changed {
+                let multi_line_in_place = out
+                    .changed
+                    .as_ref()
+                    .is_some_and(|r| out.lines_delta == 0 && r.end > r.start.saturating_add(1));
+                if full_conflict_sync || out.changed.is_none() || multi_line_in_place {
+                    git_overlay_changed |= st.git.sync_conflicts_for_tab(git_enabled, tab);
+                } else {
+                    let after_line = tab.editor.buffer.line_of(tab.editor.sel.range().start);
+                    let edit_line = out
+                        .changed
+                        .as_ref()
+                        .map_or_else(|| before_line.min(after_line), |r| r.start);
+                    git_overlay_changed |= st.git.on_tab_edited_conflicts(
+                        git_enabled,
+                        tab,
+                        edit_line,
+                        out.lines_delta,
+                    );
+                }
             }
         }
         let after = (tab.editor.undo.state_id(), tab.editor.buffer.revision());
         let dirty_flipped = tab.is_dirty() != was_dirty;
-        if git_shifted && active {
+        if git_overlay_changed && active {
             win.invalidate(Some(st.shell.current_layout().editor));
         }
         match res {
@@ -1143,21 +1483,39 @@ impl AppHandler {
                 }
             }
             Command::FileSave => {
-                if let Some(id) = active {
+                if let Some(id) = active
+                    && !self.state.tabs.get(id).is_some_and(Tab::is_diff_view)
+                {
                     self.flow_in(FlowIn::CmdSave(id, AfterSave::Nothing), win);
                 }
             }
             Command::FileSaveAs => {
-                if let Some(id) = active {
+                if let Some(id) = active
+                    && !self.state.tabs.get(id).is_some_and(Tab::is_diff_view)
+                {
                     self.flow_in(FlowIn::CmdSaveAs(id, AfterSave::Nothing), win);
                 }
             }
             // タブの右クリックメニュー：対象のタブを保存する（アクティブは変えない：FR-023）
             Command::TabSaveId(id) => {
-                self.flow_in(FlowIn::CmdSave(TabId(id), AfterSave::Nothing), win);
+                if !self
+                    .state
+                    .tabs
+                    .get(TabId(id))
+                    .is_some_and(Tab::is_diff_view)
+                {
+                    self.flow_in(FlowIn::CmdSave(TabId(id), AfterSave::Nothing), win);
+                }
             }
             Command::TabSaveAsId(id) => {
-                self.flow_in(FlowIn::CmdSaveAs(TabId(id), AfterSave::Nothing), win);
+                if !self
+                    .state
+                    .tabs
+                    .get(TabId(id))
+                    .is_some_and(Tab::is_diff_view)
+                {
+                    self.flow_in(FlowIn::CmdSaveAs(TabId(id), AfterSave::Nothing), win);
+                }
             }
             Command::TabClose => {
                 if let Some(id) = active {
@@ -1289,10 +1647,17 @@ impl AppHandler {
             Command::TerminalPaste => terminal_flow::paste_clipboard(&mut self.state, win),
             // 新しいターミナルウィンドウ：依頼を 1 回出すだけ（パネル・フォーカス・タブは変えない：020）
             Command::TerminalNewWindow => terminal_flow::new_window(&mut self.state, win),
-            // Git の状態表示（単位 #21）
+            // Git の状態表示・差分ビュー・コンフリクト補助・変更破棄（単位 #21・#22）
             Command::GitRefresh => self.dispatch_git_refresh(win, true),
             Command::GitNextChange => self.jump_git_change(true, win),
             Command::GitPrevChange => self.jump_git_change(false, win),
+            Command::GitShowDiff => self.show_git_diff(win),
+            Command::GitNextConflict => self.jump_git_conflict(true, win),
+            Command::GitPrevConflict => self.jump_git_conflict(false, win),
+            Command::GitAcceptCurrent => self.resolve_git_conflict(ConflictChoice::Current, win),
+            Command::GitAcceptIncoming => self.resolve_git_conflict(ConflictChoice::Incoming, win),
+            Command::GitAcceptBoth => self.resolve_git_conflict(ConflictChoice::Both, win),
+            Command::GitDiscardFile => self.discard_git_file(win),
             _ => {}
         }
         self.close_term_window_if_empty(win);
@@ -1361,6 +1726,10 @@ impl AppHandler {
     /// 内容全体は走査しない（見えている行のレイアウトだけ：T059）。無効化は全体ではなく、エディタ領域・
     /// タブバー（ツールチップを含む）・ステータスバーだけ。タブが 0 個なら読み込む表示は無い（空状態）。
     fn after_active_changed(&mut self, win: &dyn Window) {
+        self.after_active_changed_inner(win, true);
+    }
+
+    fn after_active_changed_inner(&mut self, win: &dyn Window, request_diff: bool) {
         let st = &mut self.state;
         // 変換中なら確定を依頼する（後回し。確定文字列は持ち主のタブへ届く：R-08）
         if st.view.is_composing() {
@@ -1377,7 +1746,10 @@ impl AppHandler {
         self.sync_status(win);
         // 新しいタブで検索し直し・置換の可否を写す。タブが無くなったらバーを閉じる（F14・F15）
         find_flow::sync(self, win);
-        self.request_active_git_diff(win);
+        self.sync_active_conflicts(win);
+        if request_diff {
+            self.request_active_git_diff(win);
+        }
     }
 
     // ---- タブを閉じる（単位 #4） -------------------------------------------------------------
@@ -1648,6 +2020,9 @@ impl AppHandler {
                     self.apply_recovery(out, win);
                     let had_hunks = !self.state.git.hunks_for(tab).is_empty();
                     self.state.git.invalidate_tab(tab);
+                    if self.state.tabs.active_id() == Some(tab) {
+                        self.sync_conflicts_for(tab, win);
+                    }
                     if had_hunks && save_as && self.state.tabs.active_id() == Some(tab) {
                         win.invalidate(Some(self.state.shell.current_layout().editor));
                     }
@@ -1952,16 +2327,29 @@ impl WindowHandler for AppHandler {
         // 専用ウィンドウにエディタは無いので、本文も案内も描かない（020）
         if st.term_cwd.is_none() {
             st.shell.paint_editor_base(r, dirty);
+            let git_enabled = st.settings.git_status;
             match st.tabs.active_mut() {
                 Some(tab) => {
-                    let git_hunks = st.git.hunks_for(tab.id);
-                    st.view.paint_with_git(
+                    let overlay = GitEditorOverlay {
+                        hunks: if git_enabled {
+                            st.git.hunks_for(tab.id)
+                        } else {
+                            &[]
+                        },
+                        diff_lines: tab.diff_view.as_ref().map(|d| d.line_kinds.as_slice()),
+                        conflicts: if git_enabled {
+                            st.git.conflicts_for_tab(tab.id)
+                        } else {
+                            &[]
+                        },
+                    };
+                    st.view.paint_with_git_overlay(
                         r,
                         win.shaper(),
                         &tab.editor,
                         &mut tab.highlighter,
                         st.find.as_ref().and_then(FindBar::highlights),
-                        git_hunks,
+                        overlay,
                         theme,
                         dirty,
                         focused,
@@ -2540,12 +2928,12 @@ impl WindowHandler for AppHandler {
 
     fn probe_git(&self) -> Option<GitProbe> {
         if self.state.shell.term_only() {
-            return Some(self.state.git.probe(false, None));
+            return Some(self.state.git.probe_for_tab(false, None));
         }
         Some(
             self.state
                 .git
-                .probe(self.state.settings.git_status, self.state.tabs.active_id()),
+                .probe_for_tab(self.state.settings.git_status, self.state.tabs.active()),
         )
     }
 
@@ -2726,6 +3114,23 @@ impl WindowHandler for AppHandler {
     fn dialog_done(&mut self, win: &dyn Window, tag: u32, result: DialogResult) {
         if let Some(i) = self.state.dialogs.iter().position(|p| p.tag == tag) {
             self.state.dialogs.remove(i);
+        }
+        // Git 変更破棄の確認・エラーダイアログ（単位 #22：tag 22・23）
+        if tag == messages::GIT_DISCARD_CONFIRM_TAG {
+            match result {
+                DialogResult::Button(messages::BTN_GIT_DISCARD) => {
+                    if let Some(job) = self.state.git.confirm_discard() {
+                        self.submit_git(win, job);
+                    }
+                }
+                _ => self.state.git.cancel_discard(),
+            }
+            self.sync_ime(win);
+            return;
+        }
+        if tag == messages::GIT_DISCARD_ERROR_TAG {
+            self.sync_ime(win);
+            return;
         }
         // 終了の確認（単位 #14：tag 19・20）
         if exit_flow::dialog_done(self, win, tag, &result) {
@@ -3119,6 +3524,10 @@ impl AppHandler {
                             effective_changes,
                             all,
                         );
+                        let ids: Vec<TabId> = ids
+                            .into_iter()
+                            .filter(|&tab_id| !self.state.git.is_discarding(tab_id))
+                            .collect();
                         let effects = self.state.external.fs_tabs(&self.state.tabs, ids);
                         self.apply_external(win, effects);
                         if workspace && matches!(event, WatchEvent::Changed { .. }) {
@@ -3211,6 +3620,34 @@ impl AppHandler {
                 ..
             } => {
                 self.on_git_diff_done(win, repo_gen, TabId(tab), doc_rev, hunks, runner_calls);
+                return;
+            }
+            Notify::GitDiffUnified {
+                req,
+                repo_gen,
+                source_path,
+                repo_rel,
+                warn_unsaved,
+                result,
+            } => {
+                self.on_git_diff_unified_done(
+                    win,
+                    (req, repo_gen),
+                    source_path,
+                    repo_rel,
+                    warn_unsaved,
+                    result,
+                );
+                return;
+            }
+            Notify::GitDiscard {
+                req,
+                repo_gen,
+                tab_id,
+                path,
+                result,
+            } => {
+                self.on_git_discard_done(win, req, repo_gen, TabId(tab_id), path, result);
                 return;
             }
             n => n,

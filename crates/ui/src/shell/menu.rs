@@ -780,7 +780,7 @@ mod tests {
             (0x57, 2, 4),
             (0x56, 3, 8),
             (0x54, 4, 6),
-            (0x47, 5, 4),
+            (0x47, 5, 13),
         ] {
             let mut s = shell();
             let r = down(&mut s, v, "A");
@@ -898,13 +898,13 @@ mod tests {
         down(&mut s, 0x54, "A"); // Alt+T（index 4）
         let r = s.on_menu_result(MenuOutcome::MoveRight, &CX);
         assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 5 });
-        assert_eq!(r.open_menu.expect("次のポップアップ").items.len(), 4);
+        assert_eq!(r.open_menu.expect("次のポップアップ").items.len(), 13);
         let r = s.on_menu_result(MenuOutcome::MoveRight, &CX);
         assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 0 });
         assert_eq!(r.open_menu.expect("次のポップアップ").items.len(), 13);
         let r = s.on_menu_result(MenuOutcome::MoveLeft, &CX);
         assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 5 });
-        assert_eq!(r.open_menu.expect("前のポップアップ").items.len(), 4);
+        assert_eq!(r.open_menu.expect("前のポップアップ").items.len(), 13);
         let r = s.on_menu_result(MenuOutcome::MoveLeft, &CX);
         assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 4 });
         assert_eq!(r.open_menu.expect("前のポップアップ").items.len(), 6);
@@ -1274,5 +1274,83 @@ mod tests {
                 (6, true)
             ]
         );
+    }
+
+    #[test]
+    fn git_menu_popup_preserves_numeric_access_keys_and_dispatches_all_ten_commands() {
+        let cx = CommandContext {
+            workspace_open: true,
+            ..CX
+        };
+        let mut s = shell();
+        let m = s.open_menu_at(5, &cx).expect("Git ポップアップ");
+        assert_eq!(m.items.len(), 13);
+        let accesses: Vec<Option<char>> = m
+            .items
+            .iter()
+            .filter_map(|e| match e {
+                PopupEntry::Item { access, .. } => Some(*access),
+                PopupEntry::Separator => None,
+            })
+            .collect();
+        assert_eq!(
+            accesses,
+            [
+                Some('R'),
+                Some('D'),
+                Some('N'),
+                Some('P'),
+                Some('C'),
+                Some('V'),
+                Some('1'),
+                Some('2'),
+                Some('3'),
+                Some('X'),
+            ]
+        );
+        assert!(accesses.iter().flatten().all(|c| c.is_ascii_alphanumeric()));
+
+        let want = [
+            (1, Command::GitRefresh),
+            (2, Command::GitShowDiff),
+            (3, Command::GitNextChange),
+            (4, Command::GitPrevChange),
+            (5, Command::GitNextConflict),
+            (6, Command::GitPrevConflict),
+            (7, Command::GitAcceptCurrent),
+            (8, Command::GitAcceptIncoming),
+            (9, Command::GitAcceptBoth),
+            (10, Command::GitDiscardFile),
+        ];
+        for (id, cmd) in want {
+            let mut s = shell();
+            let r = s.on_key_down(&ke(0x47, "A"), &cx);
+            assert!(r.open_menu.is_some());
+            let out = s.on_menu_result(MenuOutcome::Selected(id), &cx);
+            assert_eq!(out.commands, vec![cmd], "id={id}");
+            assert_eq!(s.menu_bar_state(), MenuBarState::Inactive);
+        }
+    }
+
+    #[test]
+    fn diff_tab_disables_file_save_and_save_as_in_file_menu() {
+        let cx = CommandContext {
+            active_is_diff: true,
+            ..CX
+        };
+        let mut s = shell();
+        let m = s.open_menu_at(0, &cx).expect("ファイルポップアップ");
+        let enabled_for = |target: u32| -> bool {
+            m.items
+                .iter()
+                .find_map(|e| match e {
+                    PopupEntry::Item { id, enabled, .. } if *id == target => Some(*enabled),
+                    _ => None,
+                })
+                .expect("項目あり")
+        };
+        // ファイルメニューのコマンド項目：5=保存、6=名前を付けて保存
+        assert!(!enabled_for(5));
+        assert!(!enabled_for(6));
     }
 }

@@ -25,7 +25,9 @@ use crate::overlays::FindHighlights;
 use crate::theme::Theme;
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
-use ulide_core::git::{DiffHunk, HunkKind};
+use ulide_core::git::{
+    ConflictBlock, ConflictRowKind, DiffHunk, DiffLineKind, HunkKind, conflict_row_kind,
+};
 use ulide_core::search::MatchRange;
 use ulide_core::syntax::{Budget, Highlighter, Settle, Span};
 use ulide_core::tabs::{TabId, TabView};
@@ -379,6 +381,14 @@ fn paint_underlines(
             one(cl.range.start, cl.range.end, cl.target);
         }
     }
+}
+
+/// エディタ描画へ渡す Git オーバーレイ情報（単位 #21・#22、contracts/ui-app.md §3）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GitEditorOverlay<'a> {
+    pub hunks: &'a [DiffHunk],
+    pub diff_lines: Option<&'a [DiffLineKind]>,
+    pub conflicts: &'a [ConflictBlock],
 }
 
 /// エディタの表示状態（M-030、data-model §6）。
@@ -1834,24 +1844,7 @@ impl EditorView {
 
     /// 表示領域のうち `dirty` に交差する行だけを描く（Git ガター差分付き：単位 #21、contracts/ui-app.md §3.3）。
     ///
-    /// 行ごとの順序：現在行の背景（ガター＋本文）→ 検索の一致の背景 → 選択 → 本文（`draw_shaped`）→
-    /// 現在の一致の枠 →（横スクロール時のガター塗り直し）→ 行番号 → Git ガター差分印 → キャレット
-    /// （`focused` のときだけ。点滅なし）。最後にスクロールバー（溝 `chrome_bg`、つまみ `line_number`、
-    /// 検索の一致の目印）。背景（`theme.bg`）は `Shell::paint_editor_base` が塗る。
-    ///
-    /// 構文ハイライト：`hl` が Rust のときだけ、1 回の描画で 1 つの予算（4 ms）を使って行ごとに
-    /// `spans` → [`color_runs`] → `draw_shaped(.., theme.fg, runs)`。予算切れの行はプレーンで描いて
-    /// `syntax_pending` に足す（続きの予約は [`EditorView::schedule_syntax`]）。選択の上でも `runs` は同じ。
-    /// 変換中の行は `runs` なし。`Plain` は構文の処理を一切しない。
-    ///
-    /// 検索の強調（`find`：R-09）：一致の背景は `theme.find_match_bg`（行の背景との平均）の `fill_rect`
-    /// （本文より前）、現在の一致は `focus_border` 1 DIP の枠（本文より後）。一致は昇順なので
-    /// `partition_point` で行の分だけを探し、長い行は窓（`Want::X`）の中だけ描く。変換中の行は強調しない。
-    /// 縦スクロールバーの溝には、2 DIP の帯ごとに一致があれば左端に 2×2 DIP の目印を描く（`focus_border`）。
-    /// `find` が `None` か一致が空なら、命令列は強調のない描画と同じ。
-    ///
-    /// Git ガター差分（`git_hunks`：`start` 昇順・非重複）：ガター幅は変えず、表示行だけを描画する（CON-004）。
-    /// `git_hunks` が空なら、命令列は差分なしの描画と同じ。
+    /// 仮想差分タブやコンフリクト強調も描く場合は [`EditorView::paint_with_git_overlay`] を使う。
     #[allow(clippy::too_many_arguments)]
     pub fn paint_with_git(
         &mut self,
@@ -1861,6 +1854,57 @@ impl EditorView {
         hl: &mut Highlighter,
         find: Option<FindHighlights<'_>>,
         git_hunks: &[DiffHunk],
+        theme: &Theme,
+        dirty: RectDip,
+        focused: bool,
+    ) {
+        self.paint_with_git_overlay(
+            r,
+            shaper,
+            ed,
+            hl,
+            find,
+            GitEditorOverlay {
+                hunks: git_hunks,
+                ..Default::default()
+            },
+            theme,
+            dirty,
+            focused,
+        );
+    }
+
+    /// 表示領域のうち `dirty` に交差する行だけを描く（Git ガター差分・仮想差分タブ・コンフリクト強調付き：
+    /// 単位 #21・#22、contracts/ui-app.md §3）。
+    ///
+    /// 行ごとの順序：行背景（差分タブ／コンフリクト背景または現在行の背景。ガター＋本文）→ 検索の一致の背景 →
+    /// 選択 → 本文（`draw_shaped`）→ 現在の一致の枠 →（横スクロール時のガター塗り直し）→ 行番号 →
+    /// Git ガター差分印（仮想差分タブでは非表示）→ キャレット（`focused` のときだけ。点滅なし）。
+    /// 最後にスクロールバー（溝 `chrome_bg`、つまみ `line_number`、検索の一致の目印）。
+    /// 背景（`theme.bg`）は `Shell::paint_editor_base` が塗る。
+    ///
+    /// 構文ハイライト：仮想差分タブでなく `hl` が Rust のときだけ、1 回の描画で 1 つの予算（4 ms）を使って
+    /// 行ごとに `spans` → [`color_runs`] → `draw_shaped(.., theme.fg, runs)`。予算切れの行はプレーンで描いて
+    /// `syntax_pending` に足す（続きの予約は [`EditorView::schedule_syntax`]）。選択の上でも `runs` は同じ。
+    /// 変換中の行は `runs` なし。`Plain` は構文の処理を一切しない。
+    ///
+    /// 検索の強調（`find`：R-09）：一致の背景は `theme.find_match_bg`（行の背景との平均）の `fill_rect`
+    /// （本文より前）、現在の一致は `focus_border` 1 DIP の枠（本文より後）。一致は昇順なので
+    /// `partition_point` で行の分だけを探し、長い行は窓（`Want::X`）の中だけ描く。変換中の行は強調しない。
+    /// 縦スクロールバーの溝には、2 DIP の帯ごとに一致があれば左端に 2×2 DIP の目印を描く（`focus_border`）。
+    /// `find` が `None` か一致が空なら、命令列は強調のない描画と同じ。
+    ///
+    /// Git オーバーレイ（`overlay`）：表示行範囲のみを評価・描画する（CON-004）。すべて空なら命令列は
+    /// 通常描画と同じ。
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_with_git_overlay(
+        &mut self,
+        r: &mut dyn Renderer,
+        shaper: &dyn TextShaper,
+        ed: &EditorState,
+        hl: &mut Highlighter,
+        find: Option<FindHighlights<'_>>,
+        overlay: GitEditorOverlay<'_>,
         theme: &Theme,
         dirty: RectDip,
         focused: bool,
@@ -1907,9 +1951,15 @@ impl EditorView {
             .ime
             .as_ref()
             .filter(|i| i.shown(tab) && i.shaped.is_some());
-        // 構文ハイライトの予算は 1 回の描画で 1 つ（Plain は何もしない）
-        let mut budget = hl.is_rust().then(|| self.syntax_budget(SYNTAX_BUDGET_MS));
-        let mut hunk_cursor = git_hunks.partition_point(|h| hunk_before_line(h, top));
+        // 構文ハイライトの予算は 1 回の描画で 1 つ（仮想差分タブ・Plain は何もしない）
+        let mut budget = (overlay.diff_lines.is_none() && hl.is_rust())
+            .then(|| self.syntax_budget(SYNTAX_BUDGET_MS));
+        let show_gutter_hunks = overlay.diff_lines.is_none() && !overlay.hunks.is_empty();
+        let mut hunk_cursor = if show_gutter_hunks {
+            overlay.hunks.partition_point(|h| hunk_before_line(h, top))
+        } else {
+            0
+        };
         let cache = self.cache.get_mut();
         for row in 0..vis {
             let line = top + row;
@@ -1931,8 +1981,13 @@ impl EditorView {
                 continue;
             }
             let is_cur = line == head_line;
-            let row_bg = if is_cur { theme.current_line } else { theme.bg };
-            if is_cur {
+            let special_bg = overlay_row_bg(overlay, line, theme);
+            let (row_bg, fill_row_bg) = match special_bg {
+                Some(bg) => (bg, true),
+                None if is_cur => (theme.current_line, true),
+                None => (theme.bg, false),
+            };
+            if fill_row_bg {
                 r.fill_rect(
                     RectDip {
                         x: rect.x,
@@ -1940,7 +1995,7 @@ impl EditorView {
                         w: g.text.right() - rect.x,
                         h: m.line_h,
                     },
-                    theme.current_line,
+                    row_bg,
                 );
             }
             let e = cache.entry(&ctx, line, Want::X(x_off, x_off + g.text.w));
@@ -2025,13 +2080,14 @@ impl EditorView {
                         });
                     }
                 }
+                let text_fg = diff_line_fg(overlay, line, theme);
                 r.draw_shaped(
                     &e.shaped,
                     PointDip {
                         x: ox + e.left_x(),
                         y,
                     },
-                    theme.fg,
+                    text_fg,
                     runs,
                 );
             }
@@ -2076,8 +2132,8 @@ impl EditorView {
                 theme.line_number
             };
             r.draw_shaped(&nl, PointDip { x: nx, y }, nc, &[]);
-            if !git_hunks.is_empty() {
-                let markers = line_git_markers(git_hunks, &mut hunk_cursor, line);
+            if show_gutter_hunks {
+                let markers = line_git_markers(overlay.hunks, &mut hunk_cursor, line);
                 paint_git_gutter(r, &g, y, m.line_h, markers, theme);
             }
             if focused && is_cur {
@@ -2260,6 +2316,40 @@ fn paint_git_gutter(
                 theme.git_deleted,
             );
         }
+    }
+}
+
+fn overlay_row_bg(overlay: GitEditorOverlay<'_>, line: usize, theme: &Theme) -> Option<Color> {
+    if let Some(kinds) = overlay.diff_lines {
+        match kinds.get(line).copied() {
+            Some(DiffLineKind::Added) => Some(theme.git_diff_add_bg),
+            Some(DiffLineKind::Deleted) => Some(theme.git_diff_del_bg),
+            Some(DiffLineKind::Hunk) => Some(theme.git_diff_hunk_bg),
+            Some(DiffLineKind::Context | DiffLineKind::Header) | None => None,
+        }
+    } else if !overlay.conflicts.is_empty() {
+        match conflict_row_kind(overlay.conflicts, line) {
+            Some(ConflictRowKind::Marker) => Some(theme.git_conflict_marker_bg),
+            Some(ConflictRowKind::Current) => Some(theme.git_conflict_current_bg),
+            Some(ConflictRowKind::Base) => Some(theme.git_conflict_base_bg),
+            Some(ConflictRowKind::Incoming) => Some(theme.git_conflict_incoming_bg),
+            None => None,
+        }
+    } else {
+        None
+    }
+}
+
+fn diff_line_fg(overlay: GitEditorOverlay<'_>, line: usize, theme: &Theme) -> Color {
+    match overlay
+        .diff_lines
+        .and_then(|kinds| kinds.get(line).copied())
+    {
+        Some(DiffLineKind::Added) => theme.git_added,
+        Some(DiffLineKind::Deleted) => theme.git_deleted,
+        Some(DiffLineKind::Hunk) => theme.git_gutter_modified,
+        Some(DiffLineKind::Header) => theme.git_ignored,
+        Some(DiffLineKind::Context) | None => theme.fg,
     }
 }
 

@@ -414,10 +414,10 @@ pub(crate) struct Unit8Probe<'a> {
     pub marks: [i64; MARK_KINDS],
 }
 
-/// 単位 #21：Git 状態表示の要約（契約 perf-cli.md §1。パス・内容は含めない：原則 V）。
+/// 単位 #21・#22：Git 状態表示の要約（契約 perf-cli.md §1。パス・内容は含めない：原則 V）。
 fn git_json_field(g: &ulide_platform::ui::GitProbe) -> String {
     format!(
-        ",\"git\":{{\"enabled\":{},\"active\":{},\"branch\":{},\"detached\":{},\"initial\":{},\"operation\":{},\"dirty_count\":{},\"ahead\":{},\"behind\":{},\"status_text\":{},\"tree_marked\":{},\"hunks\":{},\"hunk_added\":{},\"hunk_modified\":{},\"hunk_deleted\":{},\"refreshes\":{},\"diff_runs\":{},\"runner_calls\":{}}}",
+        ",\"git\":{{\"enabled\":{},\"active\":{},\"branch\":{},\"detached\":{},\"initial\":{},\"operation\":{},\"dirty_count\":{},\"ahead\":{},\"behind\":{},\"status_text\":{},\"tree_marked\":{},\"hunks\":{},\"hunk_added\":{},\"hunk_modified\":{},\"hunk_deleted\":{},\"refreshes\":{},\"diff_runs\":{},\"runner_calls\":{},\"active_is_diff\":{},\"diff_hunk_count\":{},\"diff_truncated\":{},\"active_conflict_count\":{},\"discard_completed_count\":{}}}",
         g.enabled,
         g.active,
         json_str(&g.branch),
@@ -436,6 +436,11 @@ fn git_json_field(g: &ulide_platform::ui::GitProbe) -> String {
         g.refreshes,
         g.diff_runs,
         g.runner_calls,
+        g.active_is_diff,
+        g.diff_hunk_count,
+        g.diff_truncated,
+        g.active_conflict_count,
+        g.discard_completed_count,
     )
 }
 
@@ -2019,7 +2024,7 @@ mod tests {
     }
 
     #[test]
-    fn git_field_is_omitted_when_none_and_emits_all_18_escaped_fields_when_some() {
+    fn git_field_is_omitted_when_none_and_emits_all_23_escaped_fields_when_some() {
         let none = probe_json_full(&probe(), None, None, None, 0, &Unit8Probe::default());
         assert!(!none.contains("\"git\""), "{none}");
 
@@ -2042,6 +2047,11 @@ mod tests {
             refreshes: 10,
             diff_runs: 11,
             runner_calls: 12,
+            active_is_diff: true,
+            diff_hunk_count: 6,
+            diff_truncated: true,
+            active_conflict_count: 2,
+            discard_completed_count: 7,
         };
         let u = Unit8Probe {
             git: Some(&g),
@@ -2055,7 +2065,9 @@ mod tests {
             "\"dirty_count\":3,\"ahead\":1,\"behind\":2,",
             "\"status_text\":\"feat/\\\"日本語\\\" *3 ↑1 ↓2\\t\",",
             "\"tree_marked\":4,\"hunks\":5,\"hunk_added\":2,\"hunk_modified\":2,\"hunk_deleted\":1,",
-            "\"refreshes\":10,\"diff_runs\":11,\"runner_calls\":12}"
+            "\"refreshes\":10,\"diff_runs\":11,\"runner_calls\":12,",
+            "\"active_is_diff\":true,\"diff_hunk_count\":6,\"diff_truncated\":true,",
+            "\"active_conflict_count\":2,\"discard_completed_count\":7}"
         );
         assert_eq!(git_json_field(&g), expected);
         assert!(j.contains(expected), "{j}");

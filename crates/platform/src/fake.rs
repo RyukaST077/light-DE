@@ -3197,6 +3197,8 @@ mod launcher_tests {
 type FakeGitHandler =
     dyn Fn(&Path, &GitOp, Duration, &AtomicBool) -> Result<GitOutput, GitError> + Send + Sync;
 
+type FakeDiscardHook = dyn Fn(&Path, &str) + Send + Sync;
+
 struct FakeGitRunnerState {
     calls: Vec<(PathBuf, GitOp)>,
     rev_parse: Result<GitOutput, GitError>,
@@ -3205,6 +3207,11 @@ struct FakeGitRunnerState {
     status_by_cwd: HashMap<PathBuf, Result<GitOutput, GitError>>,
     diffs: HashMap<String, Result<GitOutput, GitError>>,
     default_diff: Result<GitOutput, GitError>,
+    unified_diffs: HashMap<String, Result<GitOutput, GitError>>,
+    default_unified_diff: Result<GitOutput, GitError>,
+    discards: HashMap<String, Result<GitOutput, GitError>>,
+    default_discard: Result<GitOutput, GitError>,
+    discard_hook: Option<Arc<FakeDiscardHook>>,
     handler: Option<Arc<FakeGitHandler>>,
 }
 
@@ -3223,6 +3230,11 @@ impl Default for FakeGitRunnerState {
             status_by_cwd: HashMap::new(),
             diffs: HashMap::new(),
             default_diff: Ok(GitOutput::ok(Vec::new())),
+            unified_diffs: HashMap::new(),
+            default_unified_diff: Ok(GitOutput::ok(Vec::new())),
+            discards: HashMap::new(),
+            default_discard: Ok(GitOutput::ok(Vec::new())),
+            discard_hook: None,
             handler: None,
         }
     }
@@ -3293,6 +3305,44 @@ impl FakeGitRunner {
         self.st().default_diff = res;
     }
 
+    /// 特定の `repo_rel` に対する `GitOp::DiffUnifiedHead` 応答を設定する（単位 #22）。
+    pub fn set_unified_diff(&self, repo_rel: impl Into<String>, res: Result<GitOutput, GitError>) {
+        self.st().unified_diffs.insert(repo_rel.into(), res);
+    }
+
+    /// 個別未登録のパスに対する `GitOp::DiffUnifiedHead` の既定応答を設定する（単位 #22）。
+    pub fn set_default_unified_diff(&self, res: Result<GitOutput, GitError>) {
+        self.st().default_unified_diff = res;
+    }
+
+    /// 特定の `repo_rel` に対する `GitOp::DiscardFile` 応答を設定する（単位 #22）。
+    pub fn set_discard_result(
+        &self,
+        repo_rel: impl Into<String>,
+        res: Result<GitOutput, GitError>,
+    ) {
+        self.st().discards.insert(repo_rel.into(), res);
+    }
+
+    /// 個別未登録のパスに対する `GitOp::DiscardFile` の既定応答を設定する（単位 #22）。
+    pub fn set_default_discard_result(&self, res: Result<GitOutput, GitError>) {
+        self.st().default_discard = res;
+    }
+
+    /// `GitOp::DiscardFile` が成功（`exit_code == 0`）したときに呼ばれる副作用フックを設定する（単位 #22）。
+    /// フックは内部ロックを外した状態で呼ばれるため、テスト内で `FakeFs` や `FakeGitRunner` を安全に更新できる。
+    pub fn set_discard_hook<F>(&self, hook: F)
+    where
+        F: Fn(&Path, &str) + Send + Sync + 'static,
+    {
+        self.st().discard_hook = Some(Arc::new(hook));
+    }
+
+    /// `GitOp::DiscardFile` の副作用フックを解除する（単位 #22）。
+    pub fn clear_discard_hook(&self) {
+        self.st().discard_hook = None;
+    }
+
     /// すべての操作を `Err(GitError::NotInstalled)` に設定する（個別登録・ハンドラも解除）。
     pub fn set_not_installed(&self) {
         let mut st = self.st();
@@ -3302,6 +3352,11 @@ impl FakeGitRunner {
         st.status_by_cwd.clear();
         st.diffs.clear();
         st.default_diff = Err(GitError::NotInstalled);
+        st.unified_diffs.clear();
+        st.default_unified_diff = Err(GitError::NotInstalled);
+        st.discards.clear();
+        st.default_discard = Err(GitError::NotInstalled);
+        st.discard_hook = None;
         st.handler = None;
     }
 
@@ -3329,37 +3384,66 @@ impl GitRunner for FakeGitRunner {
         timeout: Duration,
         cancel: &AtomicBool,
     ) -> Result<GitOutput, GitError> {
-        let (handler, preset) = {
+        let (handler, preset, discard_hook) = {
             let mut st = self.st();
             st.calls.push((cwd.to_path_buf(), op.clone()));
             if let Some(h) = st.handler.clone() {
-                (Some(h), None)
+                (Some(h), None, None)
             } else if cancel.load(Ordering::Relaxed) {
-                (None, Some(Err(GitError::Cancelled)))
+                (None, Some(Err(GitError::Cancelled)), None)
             } else {
-                let res = match op {
-                    GitOp::RevParse => st
-                        .rev_parse_by_cwd
-                        .get(cwd)
-                        .cloned()
-                        .unwrap_or_else(|| st.rev_parse.clone()),
-                    GitOp::Status => st
-                        .status_by_cwd
-                        .get(cwd)
-                        .cloned()
-                        .unwrap_or_else(|| st.status.clone()),
-                    GitOp::DiffHead { repo_rel } => st
-                        .diffs
-                        .get(repo_rel)
-                        .cloned()
-                        .unwrap_or_else(|| st.default_diff.clone()),
+                let (res, hook) = match op {
+                    GitOp::RevParse => (
+                        st.rev_parse_by_cwd
+                            .get(cwd)
+                            .cloned()
+                            .unwrap_or_else(|| st.rev_parse.clone()),
+                        None,
+                    ),
+                    GitOp::Status => (
+                        st.status_by_cwd
+                            .get(cwd)
+                            .cloned()
+                            .unwrap_or_else(|| st.status.clone()),
+                        None,
+                    ),
+                    GitOp::DiffHead { repo_rel } => (
+                        st.diffs
+                            .get(repo_rel)
+                            .cloned()
+                            .unwrap_or_else(|| st.default_diff.clone()),
+                        None,
+                    ),
+                    GitOp::DiffUnifiedHead { repo_rel } => (
+                        st.unified_diffs
+                            .get(repo_rel)
+                            .cloned()
+                            .unwrap_or_else(|| st.default_unified_diff.clone()),
+                        None,
+                    ),
+                    GitOp::DiscardFile { repo_rel } => {
+                        let res = st
+                            .discards
+                            .get(repo_rel)
+                            .cloned()
+                            .unwrap_or_else(|| st.default_discard.clone());
+                        let hook = if res.as_ref().is_ok_and(|o| o.exit_code == 0) {
+                            st.discard_hook.clone()
+                        } else {
+                            None
+                        };
+                        (res, hook)
+                    }
                 };
-                (None, Some(res))
+                (None, Some(res), hook)
             }
         };
         if let Some(h) = handler {
             h(cwd, op, timeout, cancel)
         } else {
+            if let (Some(hook), GitOp::DiscardFile { repo_rel }) = (discard_hook, op) {
+                hook(cwd, repo_rel);
+            }
             preset.unwrap_or(Err(GitError::NotInstalled))
         }
     }
@@ -3565,5 +3649,192 @@ mod git_tests {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<FakeGitRunner>();
         let _: &dyn GitRunner = &async_runner;
+    }
+
+    #[test]
+    fn fake_git_runner_supports_unified_diff_and_discard_with_hook() {
+        let runner = FakeGitRunner::new();
+        let cancel = AtomicBool::new(false);
+        let timeout = Duration::from_secs(5);
+        let repo = PathBuf::from(r"C:\repo");
+
+        // 既定応答は空の正常終了
+        assert_eq!(
+            runner
+                .run(
+                    &repo,
+                    &GitOp::DiffUnifiedHead {
+                        repo_rel: "src/lib.rs".to_owned(),
+                    },
+                    timeout,
+                    &cancel
+                )
+                .unwrap(),
+            GitOutput::ok(Vec::new())
+        );
+        assert_eq!(
+            runner
+                .run(
+                    &repo,
+                    &GitOp::DiscardFile {
+                        repo_rel: "src/lib.rs".to_owned(),
+                    },
+                    timeout,
+                    &cancel
+                )
+                .unwrap(),
+            GitOutput::ok(Vec::new())
+        );
+
+        // 個別・既定応答の設定
+        runner.set_unified_diff("a.rs", Ok(GitOutput::ok(b"@@ -1,2 +1,2 @@\n-old\n+new\n")));
+        runner.set_default_unified_diff(Ok(GitOutput::ok(b"default-unified")));
+        assert_eq!(
+            runner
+                .run(
+                    &repo,
+                    &GitOp::DiffUnifiedHead {
+                        repo_rel: "a.rs".to_owned(),
+                    },
+                    timeout,
+                    &cancel
+                )
+                .unwrap()
+                .stdout,
+            b"@@ -1,2 +1,2 @@\n-old\n+new\n"
+        );
+        assert_eq!(
+            runner
+                .run(
+                    &repo,
+                    &GitOp::DiffUnifiedHead {
+                        repo_rel: "b.rs".to_owned(),
+                    },
+                    timeout,
+                    &cancel
+                )
+                .unwrap()
+                .stdout,
+            b"default-unified"
+        );
+
+        // 副作用フック：成功時のみロック外で発火し、フック内から runner の更新が可能（デッドロックしない）
+        let restored = Arc::new(Mutex::new(Vec::<(PathBuf, String)>::new()));
+        let restored_c = Arc::clone(&restored);
+        let runner_in_hook = runner.clone();
+        runner.set_discard_hook(move |cwd, repo_rel| {
+            restored_c
+                .lock()
+                .unwrap()
+                .push((cwd.to_path_buf(), repo_rel.to_owned()));
+            runner_in_hook.set_status(Ok(GitOutput::ok(b"# branch.head main\0")));
+        });
+        runner.set_discard_result(
+            "fail.rs",
+            Ok(GitOutput {
+                exit_code: 1,
+                stdout: Vec::new(),
+                truncated: false,
+            }),
+        );
+        runner.set_discard_result("err.rs", Err(GitError::Failed(1)));
+
+        assert_eq!(
+            runner
+                .run(
+                    &repo,
+                    &GitOp::DiscardFile {
+                        repo_rel: "a.rs".to_owned(),
+                    },
+                    timeout,
+                    &cancel
+                )
+                .unwrap()
+                .exit_code,
+            0
+        );
+        assert_eq!(
+            *restored.lock().unwrap(),
+            vec![(repo.clone(), "a.rs".to_owned())]
+        );
+        assert_eq!(
+            runner
+                .run(&repo, &GitOp::Status, timeout, &cancel)
+                .unwrap()
+                .stdout,
+            b"# branch.head main\0"
+        );
+
+        // 非 0 終了・エラー時はフックが発火しない
+        assert_eq!(
+            runner
+                .run(
+                    &repo,
+                    &GitOp::DiscardFile {
+                        repo_rel: "fail.rs".to_owned(),
+                    },
+                    timeout,
+                    &cancel
+                )
+                .unwrap()
+                .exit_code,
+            1
+        );
+        assert_eq!(
+            runner.run(
+                &repo,
+                &GitOp::DiscardFile {
+                    repo_rel: "err.rs".to_owned(),
+                },
+                timeout,
+                &cancel
+            ),
+            Err(GitError::Failed(1))
+        );
+        assert_eq!(restored.lock().unwrap().len(), 1);
+
+        // フック解除後は発火しない
+        runner.clear_discard_hook();
+        runner.set_default_discard_result(Ok(GitOutput::ok(b"ok")));
+        assert_eq!(
+            runner
+                .run(
+                    &repo,
+                    &GitOp::DiscardFile {
+                        repo_rel: "c.rs".to_owned(),
+                    },
+                    timeout,
+                    &cancel
+                )
+                .unwrap()
+                .stdout,
+            b"ok"
+        );
+        assert_eq!(restored.lock().unwrap().len(), 1);
+
+        // set_not_installed は新規バリアントにも効く
+        runner.set_not_installed();
+        assert_eq!(
+            runner.run(
+                &repo,
+                &GitOp::DiffUnifiedHead {
+                    repo_rel: "a.rs".to_owned(),
+                },
+                timeout,
+                &cancel
+            ),
+            Err(GitError::NotInstalled)
+        );
+        assert_eq!(
+            runner.run(
+                &repo,
+                &GitOp::DiscardFile {
+                    repo_rel: "a.rs".to_owned(),
+                },
+                timeout,
+                &cancel
+            ),
+            Err(GitError::NotInstalled)
+        );
     }
 }

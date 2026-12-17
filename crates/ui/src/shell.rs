@@ -3405,7 +3405,7 @@ mod tests {
         assert!(r.handled && r.repaint);
         assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 5 });
         let m = r.open_menu.expect("Git メニュー");
-        assert_eq!(m.items.len(), 4);
+        assert_eq!(m.items.len(), 13);
         assert_eq!(m.anchor.x, s.menu_title_ranges()[5].0);
         // 項目 1（状態の更新）：workspace_open なら実行、未選択なら無効で実行しない
         let out = s.on_menu_result(MenuOutcome::Selected(1), &ws);
@@ -3416,8 +3416,18 @@ mod tests {
         let out = s.on_menu_result(MenuOutcome::Selected(1), &CX);
         assert!(out.commands.is_empty(), "ワークスペース未選択では無効");
 
-        // 項目 2・3（次／前の変更箇所へ移動）
-        for (id, cmd) in [(2, Command::GitNextChange), (3, Command::GitPrevChange)] {
+        // 項目 2〜10（差分表示・変更箇所移動・コンフリクト操作・変更破棄）
+        for (id, cmd) in [
+            (2, Command::GitShowDiff),
+            (3, Command::GitNextChange),
+            (4, Command::GitPrevChange),
+            (5, Command::GitNextConflict),
+            (6, Command::GitPrevConflict),
+            (7, Command::GitAcceptCurrent),
+            (8, Command::GitAcceptIncoming),
+            (9, Command::GitAcceptBoth),
+            (10, Command::GitDiscardFile),
+        ] {
             s.on_key_down(&key(0x47, "A"), &CX);
             let out = s.on_menu_result(MenuOutcome::Selected(id), &CX);
             assert_eq!(out.commands, vec![cmd], "id={id}");

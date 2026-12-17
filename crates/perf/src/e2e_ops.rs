@@ -79,14 +79,20 @@ pub struct ThreadCounts {
     scan: u32,
     /// 単位 #10 の監視のスレッド（`ulide-fswatch`。ワークスペースか外のタブがあるときだけ 1 つ）
     pub watch: u32,
+    /// 単位 #21 の Git ワーカーのスレッド（`ulide-worker-git`。遅延起動で最大 1 つ）
+    pub git: u32,
     /// 単位 #12 のターミナルのスレッド（`ulide-pty-`。ターミナルが動いている間だけ 2 つ）
     pub pty: u32,
 }
 
 impl ThreadCounts {
-    /// アプリのスレッドは io・scan の 1 つずつと、あれば監視の 1 つだけ
+    /// アプリのスレッドは io・scan の 1 つずつと、あれば監視・Git の各 1 つまで
     pub fn stable_workers(self) -> bool {
-        self.io == 1 && self.scan == 1 && self.watch <= 1 && self.app == 2 + self.watch
+        self.io == 1
+            && self.scan == 1
+            && self.watch <= 1
+            && self.git <= 1
+            && self.app == 2 + self.watch + self.git
     }
 }
 
@@ -120,6 +126,7 @@ pub fn thread_counts(pid: u32) -> Option<ThreadCounts> {
                             counts.io += u32::from(name == b"ulide-worker-io".map(u16::from));
                             counts.scan += u32::from(name == b"ulide-worker-scan".map(u16::from));
                             counts.watch += u32::from(name == b"ulide-fswatch".map(u16::from));
+                            counts.git += u32::from(name == b"ulide-worker-git".map(u16::from));
                             counts.pty +=
                                 u32::from(name.starts_with(&b"ulide-pty-".map(u16::from)));
                             let _ = LocalFree(Some(HLOCAL(description.0.cast())));
@@ -2362,6 +2369,7 @@ mod tests {
             io: 1,
             scan: 1,
             watch: 0,
+            git: 0,
             pty: 0,
         };
         assert!(
@@ -2394,6 +2402,24 @@ mod tests {
             !ThreadCounts {
                 app: 4,
                 watch: 2,
+                ..before
+            }
+            .stable_workers()
+        );
+        // 単位 #21：Git レーン（ulide-worker-git）1 つは安定（io・scan・watch・git で 4）。2 つは漏れ
+        let with_git = ThreadCounts {
+            app: 4,
+            watch: 1,
+            git: 1,
+            ..before
+        };
+        assert!(with_git.stable_workers());
+        assert!(threads_verdict(with_git, with_git).is_ok());
+        assert!(
+            !ThreadCounts {
+                app: 5,
+                watch: 1,
+                git: 2,
                 ..before
             }
             .stable_workers()

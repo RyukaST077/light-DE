@@ -1114,7 +1114,7 @@ pub trait WindowHandler {
     }
 }
 
-/// 測定時だけ：Git 状態表示の要約（単位 #21。パス・ファイル内容は含めない：原則 V）。
+/// 測定時だけ：Git 状態表示の要約（単位 #21・#22。パス・ファイル内容は含めない：原則 V）。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GitProbe {
     pub enabled: bool,
@@ -1136,6 +1136,16 @@ pub struct GitProbe {
     pub refreshes: u64,
     pub diff_runs: u64,
     pub runner_calls: u64,
+    /// アクティブタブが仮想差分タブか（単位 #22）
+    pub active_is_diff: bool,
+    /// 仮想差分タブのハンク数（単位 #22）
+    pub diff_hunk_count: usize,
+    /// 仮想差分タブの出力がサイズ上限で切り詰められたか（単位 #22）
+    pub diff_truncated: bool,
+    /// アクティブタブ内のマージコンフリクト件数（単位 #22）
+    pub active_conflict_count: usize,
+    /// 変更破棄の完了累計回数（単位 #22）
+    pub discard_completed_count: u64,
 }
 
 /// 測定時だけ：ターミナルの要約（単位 #12。内容・パスは出さない：FR-040）。
@@ -1476,5 +1486,10 @@ mod tests {
         assert!(!probe.active);
         assert!(probe.branch.is_empty());
         assert_eq!(probe.runner_calls, 0);
+        assert!(!probe.active_is_diff);
+        assert_eq!(probe.diff_hunk_count, 0);
+        assert!(!probe.diff_truncated);
+        assert_eq!(probe.active_conflict_count, 0);
+        assert_eq!(probe.discard_completed_count, 0);
     }
 }

@@ -1016,6 +1016,80 @@ pub const I403_TEXT: &str = "設定（git.status）で Git の状態表示が無
 pub const NOTICE_I404: &str = "I-404";
 pub const I404_TEXT: &str = "開いているフォルダは Git リポジトリではありません。";
 
+// ---------------------------------------------------------------------------
+// 単位 #22：Git の差分ビュー・コンフリクト補助・変更破棄（contracts/ui-app.md §2、C-011・E-403・I-405〜I-413）。
+
+/// 変更破棄の確認・失敗ダイアログの tag（既存の tag と重ならない値：022）。
+pub const GIT_DISCARD_CONFIRM_TAG: u32 = 22;
+pub const GIT_DISCARD_ERROR_TAG: u32 = 23;
+
+/// C-011 のボタン：「変更を破棄(&D)」（既定はキャンセル 103）。
+pub const BTN_GIT_DISCARD: u32 = 151;
+pub const BTN_GIT_DISCARD_LABEL: &str = "変更を破棄(&D)";
+
+/// C-011 の補足（未保存編集が無いとき／有るとき）。
+pub const C011_SUB: &str = "変更は HEAD の状態に戻り、元に戻せません。";
+pub const C011_SUB_DIRTY: &str = "保存されていない編集も失われます。";
+
+/// C-011（変更破棄の確認）：警告アイコン、［変更を破棄(D)］［キャンセル］、既定・Esc＝キャンセル。
+pub fn c011_task(name: &str, dirty: bool) -> TaskSpec {
+    let content = if dirty {
+        format!("{C011_SUB}\n{C011_SUB_DIRTY}")
+    } else {
+        C011_SUB.to_string()
+    };
+    TaskSpec {
+        icon: TaskIcon::Warning,
+        title: PRODUCT_NAME.to_string(),
+        main: format!("「{}」の変更を破棄しますか？", escape_display(name)),
+        content,
+        expanded: None,
+        buttons: vec![
+            (BTN_GIT_DISCARD, BTN_GIT_DISCARD_LABEL.to_string()),
+            (BTN_CANCEL, BTN_CANCEL_LABEL.to_string()),
+        ],
+        default: BTN_CANCEL,
+        on_cancel: Some(BTN_CANCEL),
+    }
+}
+
+/// E-403（変更破棄の失敗）：エラーアイコン、［OK］のみ。
+pub fn e403_task(name: &str) -> TaskSpec {
+    ok_error_task(
+        format!("「{}」の変更を破棄できませんでした。", escape_display(name)),
+        "Git の実行に失敗したか、タイムアウトしました。ファイルの状態を確認してください。"
+            .to_string(),
+        Some("コード: E-403".to_string()),
+    )
+}
+
+/// 通知の ID：I-405〜I-413（probe の `notice`）。
+pub const NOTICE_I405: &str = "I-405";
+pub const I405_TEXT: &str = "このファイルに HEAD との差分はありません。";
+pub const NOTICE_I406: &str = "I-406";
+pub const I406_TEXT: &str =
+    "保存済みの内容と HEAD の差分を表示しています（未保存の変更は含まれません）。";
+pub const NOTICE_I407: &str = "I-407";
+pub const I407_TEXT: &str = "バイナリファイルまたは大容量ファイルのため差分を表示できません。";
+pub const NOTICE_I408: &str = "I-408";
+pub const I408_TEXT: &str = "このファイルにコンフリクトはありません。";
+pub const NOTICE_I409: &str = "I-409";
+pub const I409_TEXT: &str = "コンフリクト箇所の中にカーソルを置いてから実行してください。";
+pub const NOTICE_I410: &str = "I-410";
+pub const I410_TEXT: &str =
+    "このファイルは変更破棄の対象外です（HEAD に存在する追跡済み変更ファイルのみ破棄できます）。";
+pub const NOTICE_I411: &str = "I-411";
+pub const NOTICE_I412: &str = "I-412";
+pub const I412_TEXT: &str = "差分を取得できませんでした（タイムアウトまたはエラー）。";
+pub const NOTICE_I413: &str = "I-413";
+pub const I413_TEXT: &str =
+    "このファイルは差分表示の対象外です（Git 管理下の追跡済みファイルを開いてください）。";
+
+/// I-411：「「{name}」の変更を破棄しました。」
+pub fn i411(name: &str) -> String {
+    format!("「{}」の変更を破棄しました。", escape_display(name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1959,6 +2033,133 @@ mod tests {
         assert_eq!(
             I404_TEXT,
             "開いているフォルダは Git リポジトリではありません。"
+        );
+    }
+
+    #[test]
+    fn c011_discard_confirm_defaults_to_cancel_and_handles_dirty() {
+        let clean = c011_task("main.rs", false);
+        assert_eq!(clean.icon, TaskIcon::Warning);
+        assert_eq!(clean.title, PRODUCT_NAME);
+        assert_eq!(clean.main, "「main.rs」の変更を破棄しますか？");
+        assert_eq!(clean.content, "変更は HEAD の状態に戻り、元に戻せません。");
+        assert_eq!(clean.expanded, None);
+        assert_eq!(
+            clean.buttons,
+            vec![
+                (BTN_GIT_DISCARD, "変更を破棄(&D)".to_string()),
+                (BTN_CANCEL, "キャンセル".to_string()),
+            ]
+        );
+        assert_eq!(clean.default, BTN_CANCEL);
+        assert_eq!(clean.on_cancel, Some(BTN_CANCEL));
+
+        let dirty = c011_task("main.rs", true);
+        assert_eq!(dirty.icon, TaskIcon::Warning);
+        assert_eq!(dirty.main, "「main.rs」の変更を破棄しますか？");
+        assert_eq!(
+            dirty.content,
+            "変更は HEAD の状態に戻り、元に戻せません。\n保存されていない編集も失われます。"
+        );
+        assert_eq!(dirty.default, BTN_CANCEL);
+        assert_eq!(dirty.on_cancel, Some(BTN_CANCEL));
+
+        // 制御文字・BiDi はエスケープする（原則 V）。
+        let evil = c011_task("a\u{202E}b.rs", false);
+        assert!(!evil.main.contains('\u{202E}'));
+        assert!(evil.main.contains(r"a\u{202E}b.rs"));
+    }
+
+    #[test]
+    fn e403_discard_error_layout() {
+        let t = e403_task("main.rs");
+        assert_eq!(t.icon, TaskIcon::Error);
+        assert_eq!(t.title, PRODUCT_NAME);
+        assert_eq!(t.main, "「main.rs」の変更を破棄できませんでした。");
+        assert_eq!(
+            t.content,
+            "Git の実行に失敗したか、タイムアウトしました。ファイルの状態を確認してください。"
+        );
+        assert_eq!(t.expanded.as_deref(), Some("コード: E-403"));
+        assert_eq!(t.buttons, vec![(BTN_OK, "OK".to_string())]);
+        assert_eq!((t.default, t.on_cancel), (BTN_OK, Some(BTN_OK)));
+
+        let evil = e403_task("a\u{202E}b.rs");
+        assert!(!evil.main.contains('\u{202E}'));
+        assert!(evil.main.contains(r"a\u{202E}b.rs"));
+    }
+
+    #[test]
+    fn git_unit22_notices_and_ids_match_design() {
+        assert_eq!((GIT_DISCARD_CONFIRM_TAG, GIT_DISCARD_ERROR_TAG), (22, 23));
+        assert_eq!(BTN_GIT_DISCARD, 151);
+        assert_eq!(BTN_GIT_DISCARD_LABEL, "変更を破棄(&D)");
+
+        let existing_buttons = [
+            BTN_SAVE_CLOSE,
+            BTN_DISCARD_CLOSE,
+            BTN_CANCEL,
+            BTN_OVERWRITE,
+            BTN_OK,
+            BTN_RECYCLE,
+            BTN_DELETE_PERMANENT,
+            BTN_RESTORE,
+            BTN_DISCARD_RESTORE,
+            BTN_TERM_CLOSE,
+            BTN_SAVE_EXIT,
+            BTN_DISCARD_EXIT,
+            BTN_EXIT,
+        ];
+        assert!(!existing_buttons.contains(&BTN_GIT_DISCARD));
+
+        let existing_tags = [
+            TERM_CLOSE_TAG,
+            TERM_ERROR_TAG,
+            SETTINGS_TAG,
+            EXIT_UNSAVED_TAG,
+            EXIT_RUNNING_TAG,
+            LAUNCH_ERROR_TAG,
+        ];
+        assert!(!existing_tags.contains(&GIT_DISCARD_CONFIRM_TAG));
+        assert!(!existing_tags.contains(&GIT_DISCARD_ERROR_TAG));
+        assert_ne!(GIT_DISCARD_CONFIRM_TAG, GIT_DISCARD_ERROR_TAG);
+
+        assert_eq!(NOTICE_I405, "I-405");
+        assert_eq!(I405_TEXT, "このファイルに HEAD との差分はありません。");
+        assert_eq!(NOTICE_I406, "I-406");
+        assert_eq!(
+            I406_TEXT,
+            "保存済みの内容と HEAD の差分を表示しています（未保存の変更は含まれません）。"
+        );
+        assert_eq!(NOTICE_I407, "I-407");
+        assert_eq!(
+            I407_TEXT,
+            "バイナリファイルまたは大容量ファイルのため差分を表示できません。"
+        );
+        assert_eq!(NOTICE_I408, "I-408");
+        assert_eq!(I408_TEXT, "このファイルにコンフリクトはありません。");
+        assert_eq!(NOTICE_I409, "I-409");
+        assert_eq!(
+            I409_TEXT,
+            "コンフリクト箇所の中にカーソルを置いてから実行してください。"
+        );
+        assert_eq!(NOTICE_I410, "I-410");
+        assert_eq!(
+            I410_TEXT,
+            "このファイルは変更破棄の対象外です（HEAD に存在する追跡済み変更ファイルのみ破棄できます）。"
+        );
+        assert_eq!(NOTICE_I411, "I-411");
+        assert_eq!(i411("main.rs"), "「main.rs」の変更を破棄しました。");
+        assert!(!i411("a\u{202E}b.rs").contains('\u{202E}'));
+        assert_eq!(NOTICE_I412, "I-412");
+        assert_eq!(
+            I412_TEXT,
+            "差分を取得できませんでした（タイムアウトまたはエラー）。"
+        );
+        assert_eq!(NOTICE_I413, "I-413");
+        assert_eq!(
+            I413_TEXT,
+            "このファイルは差分表示の対象外です（Git 管理下の追跡済みファイルを開いてください）。"
         );
     }
 }

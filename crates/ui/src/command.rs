@@ -32,6 +32,8 @@ pub struct CommandContext {
     pub tree_selection_is_file: bool,
     pub active_conflict: bool,
     pub conflict_busy: bool,
+    /// アクティブタブが仮想差分タブ（022）。保存・名前を付けて保存を無効にする。
+    pub active_is_diff: bool,
 }
 
 /// 単位 #9 のツリーの操作（作成・名前変更・削除・開く・パスのコピー）が app に配線済みか。
@@ -54,6 +56,7 @@ impl CommandContext {
             tree_selection_is_file: false,
             active_conflict: false,
             conflict_busy: false,
+            active_is_diff: false,
         }
     }
 }
@@ -134,11 +137,25 @@ pub enum Command {
     GitNextChange,
     /// 前の変更箇所（差分ハンク）へ移動する（Shift+Alt+F5：021）。
     GitPrevChange,
+    /// アクティブファイルの HEAD との差分を仮想差分タブで表示する（Ctrl+Shift+D：022）。
+    GitShowDiff,
+    /// 次のコンフリクト箇所へ移動する（Alt+F7：022）。
+    GitNextConflict,
+    /// 前のコンフリクト箇所へ移動する（Shift+Alt+F7：022）。
+    GitPrevConflict,
+    /// カーソル位置のコンフリクトで現在の変更を採用する（022）。
+    GitAcceptCurrent,
+    /// カーソル位置のコンフリクトで取り込む変更を採用する（022）。
+    GitAcceptIncoming,
+    /// カーソル位置のコンフリクトで両方の変更を採用する（022）。
+    GitAcceptBoth,
+    /// アクティブファイルの変更を破棄して HEAD に戻す（022）。
+    GitDiscardFile,
 }
 
 impl Command {
     /// 全列挙子（`ViewResizePanel`・`Tab*Id` は引数 0 の代表）。表駆動テスト・メニュー定義用。
-    pub const ALL: [Command; 53] = [
+    pub const ALL: [Command; 60] = [
         Command::FileNew,
         Command::FileOpen,
         Command::FileOpenFolder,
@@ -192,6 +209,13 @@ impl Command {
         Command::GitRefresh,
         Command::GitNextChange,
         Command::GitPrevChange,
+        Command::GitShowDiff,
+        Command::GitNextConflict,
+        Command::GitPrevConflict,
+        Command::GitAcceptCurrent,
+        Command::GitAcceptIncoming,
+        Command::GitAcceptBoth,
+        Command::GitDiscardFile,
     ];
 
     /// 内部コマンド名（07 共通 §5。ログ・テスト表示用）。
@@ -250,6 +274,13 @@ impl Command {
             Command::GitRefresh => "git.refresh",
             Command::GitNextChange => "git.next_change",
             Command::GitPrevChange => "git.prev_change",
+            Command::GitShowDiff => "git.show_diff",
+            Command::GitNextConflict => "git.next_conflict",
+            Command::GitPrevConflict => "git.prev_conflict",
+            Command::GitAcceptCurrent => "git.accept_current",
+            Command::GitAcceptIncoming => "git.accept_incoming",
+            Command::GitAcceptBoth => "git.accept_both",
+            Command::GitDiscardFile => "git.discard_file",
         }
     }
 
@@ -310,6 +341,13 @@ impl Command {
                 | Command::GitRefresh
                 | Command::GitNextChange
                 | Command::GitPrevChange
+                | Command::GitShowDiff
+                | Command::GitNextConflict
+                | Command::GitPrevConflict
+                | Command::GitAcceptCurrent
+                | Command::GitAcceptIncoming
+                | Command::GitAcceptBoth
+                | Command::GitDiscardFile
         ) || (TREE_OPS_WIRED
             && matches!(
                 self,
@@ -328,13 +366,13 @@ impl Command {
             return false;
         }
         match self {
-            Command::FileSave => cx.has_tabs && !cx.active_read_only,
+            Command::FileSave => cx.has_tabs && !cx.active_read_only && !cx.active_is_diff,
+            Command::FileSaveAs => cx.has_tabs && !cx.active_is_diff,
             Command::ConflictKeep | Command::ConflictReload => {
                 cx.active_conflict && !cx.conflict_busy
             }
             Command::TabNext | Command::TabPrev => cx.tab_count >= 2,
-            Command::FileSaveAs
-            | Command::TabClose
+            Command::TabClose
             | Command::TabActivate(_)
             | Command::TabCloseId(_)
             | Command::TabSaveId(_)
@@ -367,7 +405,15 @@ impl Command {
             Command::TerminalCopy => cx.terminal_running,
             Command::TerminalPaste => cx.terminal_running && !cx.terminal_exited,
             Command::GitRefresh => cx.workspace_open,
-            Command::GitNextChange | Command::GitPrevChange => cx.has_tabs,
+            Command::GitNextChange
+            | Command::GitPrevChange
+            | Command::GitShowDiff
+            | Command::GitNextConflict
+            | Command::GitPrevConflict
+            | Command::GitAcceptCurrent
+            | Command::GitAcceptIncoming
+            | Command::GitAcceptBoth
+            | Command::GitDiscardFile => cx.has_tabs,
             _ => true,
         }
     }
@@ -436,6 +482,13 @@ mod tests {
                 Command::TerminalNewWindow,
                 Command::GitNextChange,
                 Command::GitPrevChange,
+                Command::GitShowDiff,
+                Command::GitNextConflict,
+                Command::GitPrevConflict,
+                Command::GitAcceptCurrent,
+                Command::GitAcceptIncoming,
+                Command::GitAcceptBoth,
+                Command::GitDiscardFile,
             ]
         );
         assert!(enabled.iter().all(Command::is_available));
@@ -611,7 +664,7 @@ mod tests {
 
     #[test]
     fn cm09_all_commands_have_unique_names() {
-        assert_eq!(Command::ALL.len(), 53);
+        assert_eq!(Command::ALL.len(), 60);
         let mut names: Vec<&str> = Command::ALL.iter().map(Command::name).collect();
         names.sort_unstable();
         names.dedup();
@@ -708,22 +761,31 @@ mod tests {
 
     #[test]
     fn git_commands_follow_workspace_and_tab_state() {
-        // 021（contracts/ui-app.md §1）：GitRefresh はワークスペース有無、Next/Prev はタブ有無。
+        // 021・022（contracts/ui-app.md §1）：GitRefresh はワークスペース有無、それ以外の Git コマンドはタブ有無。
+        let git_tab_cmds = [
+            (Command::GitNextChange, "git.next_change"),
+            (Command::GitPrevChange, "git.prev_change"),
+            (Command::GitShowDiff, "git.show_diff"),
+            (Command::GitNextConflict, "git.next_conflict"),
+            (Command::GitPrevConflict, "git.prev_conflict"),
+            (Command::GitAcceptCurrent, "git.accept_current"),
+            (Command::GitAcceptIncoming, "git.accept_incoming"),
+            (Command::GitAcceptBoth, "git.accept_both"),
+            (Command::GitDiscardFile, "git.discard_file"),
+        ];
         assert_eq!(Command::GitRefresh.name(), "git.refresh");
-        assert_eq!(Command::GitNextChange.name(), "git.next_change");
-        assert_eq!(Command::GitPrevChange.name(), "git.prev_change");
-        for c in [
-            Command::GitRefresh,
-            Command::GitNextChange,
-            Command::GitPrevChange,
-        ] {
-            assert!(c.is_available(), "{}", c.name());
-            assert!(Command::ALL.contains(&c), "{}", c.name());
+        assert!(Command::GitRefresh.is_available());
+        assert!(Command::ALL.contains(&Command::GitRefresh));
+        for (c, name) in git_tab_cmds {
+            assert_eq!(c.name(), name);
+            assert!(c.is_available(), "{name}");
+            assert!(Command::ALL.contains(&c), "{name}");
         }
         let base = CommandContext::for_this_unit(); // has_tabs = true, workspace_open = false
         assert!(!Command::GitRefresh.is_enabled(&base));
-        assert!(Command::GitNextChange.is_enabled(&base));
-        assert!(Command::GitPrevChange.is_enabled(&base));
+        for (c, name) in git_tab_cmds {
+            assert!(c.is_enabled(&base), "{name}");
+        }
 
         let ws_only = CommandContext {
             has_tabs: false,
@@ -732,8 +794,9 @@ mod tests {
             ..base
         };
         assert!(Command::GitRefresh.is_enabled(&ws_only));
-        assert!(!Command::GitNextChange.is_enabled(&ws_only));
-        assert!(!Command::GitPrevChange.is_enabled(&ws_only));
+        for (c, name) in git_tab_cmds {
+            assert!(!c.is_enabled(&ws_only), "{name}");
+        }
 
         let ws_ro_tab = CommandContext {
             workspace_open: true,
@@ -741,8 +804,23 @@ mod tests {
             ..base
         };
         assert!(Command::GitRefresh.is_enabled(&ws_ro_tab));
-        assert!(Command::GitNextChange.is_enabled(&ws_ro_tab));
-        assert!(Command::GitPrevChange.is_enabled(&ws_ro_tab));
+        for (c, name) in git_tab_cmds {
+            assert!(c.is_enabled(&ws_ro_tab), "{name}");
+        }
+    }
+
+    #[test]
+    fn diff_tab_disables_save_and_save_as() {
+        // 022（contracts/ui-app.md §1）：仮想差分タブでは保存・名前を付けて保存を無効にする。
+        let cx = CommandContext {
+            active_is_diff: true,
+            ..CommandContext::for_this_unit()
+        };
+        assert!(!Command::FileSave.is_enabled(&cx));
+        assert!(!Command::FileSaveAs.is_enabled(&cx));
+        assert!(Command::EditCopy.is_enabled(&cx));
+        assert!(Command::GitNextChange.is_enabled(&cx));
+        assert!(Command::GitShowDiff.is_enabled(&cx));
     }
 
     #[test]
@@ -760,6 +838,7 @@ mod tests {
             tree_selection_is_file: true,
             active_conflict: true,
             conflict_busy: false,
+            active_is_diff: false,
         };
         for c in Command::ALL {
             assert_eq!(c.is_enabled(&cx), c.is_available(), "{}", c.name());

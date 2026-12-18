@@ -414,10 +414,10 @@ pub(crate) struct Unit8Probe<'a> {
     pub marks: [i64; MARK_KINDS],
 }
 
-/// 単位 #21・#22・#23：Git 状態表示の要約（契約 perf-cli.md §1。パス・内容・コミット本文は含めない：原則 V）。
+/// 単位 #21・#22・#23・#24：Git 状態表示の要約（契約 perf-cli.md §1。パス・内容・コミット本文・Stash 本文・認証情報は含めない：原則 V）。
 fn git_json_field(g: &ulide_platform::ui::GitProbe) -> String {
     format!(
-        ",\"git\":{{\"enabled\":{},\"active\":{},\"branch\":{},\"detached\":{},\"initial\":{},\"operation\":{},\"dirty_count\":{},\"ahead\":{},\"behind\":{},\"status_text\":{},\"tree_marked\":{},\"hunks\":{},\"hunk_added\":{},\"hunk_modified\":{},\"hunk_deleted\":{},\"refreshes\":{},\"diff_runs\":{},\"runner_calls\":{},\"active_is_diff\":{},\"diff_hunk_count\":{},\"diff_truncated\":{},\"active_conflict_count\":{},\"discard_completed_count\":{},\"sidebar_sc\":{},\"sc_focused\":{},\"sc_input_focused\":{},\"staged_count\":{},\"unstaged_count\":{},\"conflict_count\":{},\"commit_chars\":{},\"commits_completed\":{},\"stage_ops_completed\":{},\"branch_switches_completed\":{},\"branch_picker_open\":{},\"branch_picker_count\":{},\"branch_picker_can_create\":{},\"branch_picker_invalid\":{},\"status_git_rect\":[{:.2},{:.2},{:.2},{:.2}]}}",
+        ",\"git\":{{\"enabled\":{},\"active\":{},\"branch\":{},\"detached\":{},\"initial\":{},\"operation\":{},\"dirty_count\":{},\"ahead\":{},\"behind\":{},\"status_text\":{},\"tree_marked\":{},\"hunks\":{},\"hunk_added\":{},\"hunk_modified\":{},\"hunk_deleted\":{},\"refreshes\":{},\"diff_runs\":{},\"runner_calls\":{},\"active_is_diff\":{},\"diff_hunk_count\":{},\"diff_truncated\":{},\"active_conflict_count\":{},\"discard_completed_count\":{},\"sidebar_sc\":{},\"sc_focused\":{},\"sc_input_focused\":{},\"staged_count\":{},\"unstaged_count\":{},\"conflict_count\":{},\"commit_chars\":{},\"commits_completed\":{},\"stage_ops_completed\":{},\"branch_switches_completed\":{},\"branch_picker_open\":{},\"branch_picker_count\":{},\"branch_picker_can_create\":{},\"branch_picker_invalid\":{},\"status_git_rect\":[{:.2},{:.2},{:.2},{:.2}],\"remote_ops_completed\":{},\"remote_busy\":{},\"stash_ops_completed\":{},\"stash_picker_open\":{},\"stash_picker_count\":{},\"stash_picker_can_save\":{},\"history_opens_completed\":{},\"active_git_view\":{}}}",
         g.enabled,
         g.active,
         json_str(&g.branch),
@@ -459,6 +459,18 @@ fn git_json_field(g: &ulide_platform::ui::GitProbe) -> String {
         g.status_git_rect.1,
         g.status_git_rect.2,
         g.status_git_rect.3,
+        g.remote_ops_completed,
+        g.remote_busy,
+        g.stash_ops_completed,
+        g.stash_picker_open,
+        g.stash_picker_count,
+        g.stash_picker_can_save,
+        g.history_opens_completed,
+        json_str(if g.active_git_view.is_empty() {
+            "none"
+        } else {
+            g.active_git_view
+        }),
     )
 }
 
@@ -2042,7 +2054,7 @@ mod tests {
     }
 
     #[test]
-    fn git_field_is_omitted_when_none_and_emits_all_38_escaped_fields_when_some() {
+    fn git_field_is_omitted_when_none_and_emits_all_46_escaped_fields_when_some() {
         let none = probe_json_full(&probe(), None, None, None, 0, &Unit8Probe::default());
         assert!(!none.contains("\"git\""), "{none}");
 
@@ -2085,6 +2097,14 @@ mod tests {
             branch_picker_can_create: true,
             branch_picker_invalid: false,
             status_git_rect: (12.5, 576.0, 120.25, 24.0),
+            remote_ops_completed: 3,
+            remote_busy: true,
+            stash_ops_completed: 4,
+            stash_picker_open: true,
+            stash_picker_count: 2,
+            stash_picker_can_save: true,
+            history_opens_completed: 6,
+            active_git_view: "commit_diff",
         };
         let u = Unit8Probe {
             git: Some(&g),
@@ -2106,7 +2126,10 @@ mod tests {
             "\"commit_chars\":14,\"commits_completed\":4,\"stage_ops_completed\":9,",
             "\"branch_switches_completed\":2,\"branch_picker_open\":true,",
             "\"branch_picker_count\":5,\"branch_picker_can_create\":true,",
-            "\"branch_picker_invalid\":false,\"status_git_rect\":[12.50,576.00,120.25,24.00]}"
+            "\"branch_picker_invalid\":false,\"status_git_rect\":[12.50,576.00,120.25,24.00],",
+            "\"remote_ops_completed\":3,\"remote_busy\":true,\"stash_ops_completed\":4,",
+            "\"stash_picker_open\":true,\"stash_picker_count\":2,\"stash_picker_can_save\":true,",
+            "\"history_opens_completed\":6,\"active_git_view\":\"commit_diff\"}"
         );
         assert_eq!(git_json_field(&g), expected);
         assert!(j.contains(expected), "{j}");
@@ -2114,6 +2137,13 @@ mod tests {
             "{expected},\"marks\":{{\"tree\":0,\"index\":0,\"cands\":0,\"treeop\":0}}}}"
         )));
         assert!(!j.contains(['\n', '\t']));
+
+        // 空の active_git_view は JSON 出力時に "none" へ正規化される
+        let empty_view = ulide_platform::ui::GitProbe {
+            active_git_view: "",
+            ..ulide_platform::ui::GitProbe::default()
+        };
+        assert!(git_json_field(&empty_view).ends_with("\"active_git_view\":\"none\"}"));
     }
 
     #[test]

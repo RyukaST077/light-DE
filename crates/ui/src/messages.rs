@@ -1219,6 +1219,120 @@ pub fn bp_create_label(name: &str) -> String {
     )
 }
 
+// ---------------------------------------------------------------------------
+// 単位 #24：Git リモート同期・Stash・ファイル履歴・Blame（contracts/ui-app.md §3、
+// C-012・E-407・E-408・I-423〜I-435）。どの関数もファイル内容や資格情報を受け取らない（原則 V）。
+// 表示文字列は `escape_display` で無害化する。
+
+/// リモート操作・Stash 確認／失敗ダイアログの tag（既存の tag と重ならない値：024）。
+pub const GIT_REMOTE_ERROR_TAG: u32 = 27;
+pub const GIT_STASH_CONFIRM_TAG: u32 = 28;
+pub const GIT_STASH_ERROR_TAG: u32 = 29;
+
+/// C-012（Stash 削除確認）のボタン ID・ラベル（既存の ID と重ならない値）。
+pub const BTN_GIT_STASH_DROP: u32 = 152;
+pub const BTN_GIT_STASH_DROP_LABEL: &str = "削除する(&D)";
+
+/// C-012（Stash 削除確認：警告アイコン、［削除する(&D)］［キャンセル］、既定・Esc＝キャンセル）。
+pub fn c012_stash_drop_task(stash_ref: &str, message: &str) -> TaskSpec {
+    let content = if message.is_empty() {
+        "この操作は元に戻せません。".to_string()
+    } else {
+        format!("この操作は元に戻せません。\n{}", escape_display(message))
+    };
+    TaskSpec {
+        icon: TaskIcon::Warning,
+        title: PRODUCT_NAME.to_string(),
+        main: format!("「{}」を削除しますか？", escape_display(stash_ref)),
+        content,
+        expanded: None,
+        buttons: vec![
+            (BTN_GIT_STASH_DROP, BTN_GIT_STASH_DROP_LABEL.to_string()),
+            (BTN_CANCEL, BTN_CANCEL_LABEL.to_string()),
+        ],
+        default: BTN_CANCEL,
+        on_cancel: Some(BTN_CANCEL),
+    }
+}
+
+/// E-407（リモート操作失敗：SCR-018、エラーアイコン、［OK］のみ）。
+pub fn e407_remote_task(op_label: &str, cause: &str) -> TaskSpec {
+    ok_error_task(
+        format!("リモート{op_label}に失敗しました。"),
+        cause.to_string(),
+        Some("コード: E-407".to_string()),
+    )
+}
+
+/// E-408（Stash 操作失敗：SCR-018、エラーアイコン、［OK］のみ）。
+pub fn e408_stash_task(cause: &str) -> TaskSpec {
+    ok_error_task(
+        "Stash 操作に失敗しました。".to_string(),
+        cause.to_string(),
+        Some("コード: E-408".to_string()),
+    )
+}
+
+/// リモート・Stash 操作の失敗原因文。
+pub const GIT_ERR_NO_UPSTREAM: &str = "現在のブランチに上流ブランチが設定されていません。ターミナルで上流ブランチを設定してから実行してください。";
+pub const GIT_ERR_NO_REMOTE: &str = "リモートリポジトリが設定されていません。";
+pub const GIT_ERR_DIVERGED: &str = "ローカルとリモートが分岐しているため早送りプルできません。ターミナルでマージまたはリベースしてください。";
+pub const GIT_ERR_NON_FAST_FORWARD: &str =
+    "リモートに新しい変更があるためプッシュできません。先にプルしてから再実行してください。";
+pub const GIT_ERR_AUTH_FAILED: &str =
+    "リモートの認証に失敗しました。ターミナルで認証設定（資格情報・SSH 鍵）を確認してください。";
+pub const GIT_ERR_NETWORK: &str =
+    "リモートリポジトリへ接続できませんでした。ネットワーク接続とリモート設定を確認してください。";
+pub const GIT_ERR_NOTHING_TO_STASH: &str = "退避できる変更がありません。";
+pub const GIT_ERR_STASH_CONFLICT: &str =
+    "作業ツリーの変更と競合したため Stash を適用できませんでした。";
+
+/// 通知の ID：I-423〜I-435（probe の `notice`）。
+pub const NOTICE_I423: &str = "I-423";
+pub const I423_FETCHING: &str = "リモートからフェッチしています…";
+pub const I423_PULLING: &str = "リモートからプルしています…";
+pub const I423_PUSHING: &str = "リモートへプッシュしています…";
+pub const NOTICE_I424: &str = "I-424";
+pub const I424_TEXT: &str = "リモートからフェッチしました。";
+pub const NOTICE_I425: &str = "I-425";
+pub const I425_TEXT: &str = "リモートからプルしました。";
+pub const NOTICE_I426: &str = "I-426";
+pub const I426_TEXT: &str = "リモートへプッシュしました。";
+pub const NOTICE_I427: &str = "I-427";
+pub const I427_TEXT: &str =
+    "切り離された HEAD 状態ではプル／プッシュできません。ブランチに切り替えてください。";
+pub const NOTICE_I428: &str = "I-428";
+pub const I428_TEXT: &str = "コミットが存在しないためプッシュできません。";
+pub const NOTICE_I429: &str = "I-429";
+pub const I429_TEXT: &str = "現在の変更を Stash に保存しました。";
+pub const NOTICE_I430: &str = "I-430";
+pub const I430_TEXT: &str = "Stash を適用しました。";
+pub const NOTICE_I431: &str = "I-431";
+pub const I431_TEXT: &str = "Stash をポップしました。";
+pub const NOTICE_I432: &str = "I-432";
+pub const I432_TEXT: &str = "Stash を削除しました。";
+pub const NOTICE_I433: &str = "I-433";
+pub const I433_TEXT: &str =
+    "このファイルの履歴はありません（コミット済みの追跡ファイルを開いてください）。";
+pub const NOTICE_I434: &str = "I-434";
+pub const I434_TEXT: &str =
+    "このファイルの Blame を表示できません（コミット済みの追跡ファイルを開いてください）。";
+pub const NOTICE_I435: &str = "I-435";
+pub const I435_TEXT: &str = "この行にはコミット履歴がありません。";
+
+/// Stash 保存／一覧オーバーレイの UI 文言。
+pub const SP_PLACEHOLDER: &str = "Stash を絞り込み、または保存メッセージを入力…";
+pub const SP_LOADING: &str = "Stash 一覧を読み込み中…";
+pub const SP_EMPTY: &str = "保存された Stash はありません";
+pub const SP_NO_MATCH: &str = "一致する Stash はありません";
+pub const SP_SAVE_DEFAULT: &str = "＋ 現在の変更を Stash に保存";
+pub const SP_FOOTER_HINT: &str = "Enter: 適用  Shift+Enter: ポップ  Del: 削除";
+
+/// Stash 保存行のラベル（メッセージ入力時）：「＋ 現在の変更を Stash に保存：「{msg}」」。
+pub fn sp_save_with_msg(msg: &str) -> String {
+    format!("＋ 現在の変更を Stash に保存：「{}」", escape_display(msg))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2459,5 +2573,215 @@ mod tests {
             assert!(!accesses.contains(&access), "重複: {access}");
             accesses.push(access);
         }
+    }
+
+    #[test]
+    fn git_unit24_c012_e407_e408_and_ids_match_design() {
+        assert_eq!(
+            (
+                GIT_REMOTE_ERROR_TAG,
+                GIT_STASH_CONFIRM_TAG,
+                GIT_STASH_ERROR_TAG
+            ),
+            (27, 28, 29)
+        );
+        assert_eq!(BTN_GIT_STASH_DROP, 152);
+        assert_eq!(BTN_GIT_STASH_DROP_LABEL, "削除する(&D)");
+
+        let existing_buttons = [
+            BTN_SAVE_CLOSE,
+            BTN_DISCARD_CLOSE,
+            BTN_CANCEL,
+            BTN_OVERWRITE,
+            BTN_OK,
+            BTN_RECYCLE,
+            BTN_DELETE_PERMANENT,
+            BTN_RESTORE,
+            BTN_DISCARD_RESTORE,
+            BTN_TERM_CLOSE,
+            BTN_SAVE_EXIT,
+            BTN_DISCARD_EXIT,
+            BTN_EXIT,
+            BTN_GIT_DISCARD,
+        ];
+        assert!(!existing_buttons.contains(&BTN_GIT_STASH_DROP));
+
+        let existing_tags = [
+            TERM_CLOSE_TAG,
+            TERM_ERROR_TAG,
+            SETTINGS_TAG,
+            EXIT_UNSAVED_TAG,
+            EXIT_RUNNING_TAG,
+            LAUNCH_ERROR_TAG,
+            GIT_DISCARD_CONFIRM_TAG,
+            GIT_DISCARD_ERROR_TAG,
+            GIT_COMMIT_ERROR_TAG,
+            GIT_BRANCH_ERROR_TAG,
+            GIT_STAGE_ERROR_TAG,
+        ];
+        for tag in [
+            GIT_REMOTE_ERROR_TAG,
+            GIT_STASH_CONFIRM_TAG,
+            GIT_STASH_ERROR_TAG,
+        ] {
+            assert!(!existing_tags.contains(&tag), "tag {tag} collided");
+        }
+
+        // C-012：メッセージあり／空
+        let with_msg = c012_stash_drop_task("stash@{0}", "WIP on main: abc1234");
+        assert_eq!(with_msg.icon, TaskIcon::Warning);
+        assert_eq!(with_msg.title, PRODUCT_NAME);
+        assert_eq!(with_msg.main, "「stash@{0}」を削除しますか？");
+        assert_eq!(
+            with_msg.content,
+            "この操作は元に戻せません。\nWIP on main: abc1234"
+        );
+        assert_eq!(with_msg.expanded, None);
+        assert_eq!(
+            with_msg.buttons,
+            vec![
+                (BTN_GIT_STASH_DROP, "削除する(&D)".to_string()),
+                (BTN_CANCEL, "キャンセル".to_string()),
+            ]
+        );
+        assert_eq!(
+            (with_msg.default, with_msg.on_cancel),
+            (BTN_CANCEL, Some(BTN_CANCEL))
+        );
+
+        let empty_msg = c012_stash_drop_task("stash@{1}", "");
+        assert_eq!(empty_msg.main, "「stash@{1}」を削除しますか？");
+        assert_eq!(empty_msg.content, "この操作は元に戻せません。");
+
+        // E-407 / E-408
+        let remote = e407_remote_task("プッシュ", GIT_ERR_NON_FAST_FORWARD);
+        assert_eq!(remote.icon, TaskIcon::Error);
+        assert_eq!(remote.title, PRODUCT_NAME);
+        assert_eq!(remote.main, "リモートプッシュに失敗しました。");
+        assert_eq!(remote.content, GIT_ERR_NON_FAST_FORWARD);
+        assert_eq!(remote.expanded.as_deref(), Some("コード: E-407"));
+        assert_eq!(remote.buttons, vec![(BTN_OK, "OK".to_string())]);
+        assert_eq!((remote.default, remote.on_cancel), (BTN_OK, Some(BTN_OK)));
+
+        let stash_err = e408_stash_task(GIT_ERR_STASH_CONFLICT);
+        assert_eq!(stash_err.icon, TaskIcon::Error);
+        assert_eq!(stash_err.title, PRODUCT_NAME);
+        assert_eq!(stash_err.main, "Stash 操作に失敗しました。");
+        assert_eq!(stash_err.content, GIT_ERR_STASH_CONFLICT);
+        assert_eq!(stash_err.expanded.as_deref(), Some("コード: E-408"));
+        assert_eq!(stash_err.buttons, vec![(BTN_OK, "OK".to_string())]);
+        assert_eq!(
+            (stash_err.default, stash_err.on_cancel),
+            (BTN_OK, Some(BTN_OK))
+        );
+
+        // 制御文字・BiDi の無害化（原則 V）
+        let evil = "stash\u{202E}bad\nline";
+        let t = c012_stash_drop_task(evil, evil);
+        assert!(!t.main.contains('\u{202E}') && !t.main.contains('\n'));
+        assert!(t.main.contains(r"\u{202E}"));
+        let second_line = t.content.split_once('\n').expect("2 行目").1;
+        assert!(!second_line.contains('\u{202E}') && !second_line.contains('\n'));
+        assert!(second_line.contains(r"\u{202E}"));
+
+        let sp = sp_save_with_msg(evil);
+        assert!(!sp.contains('\u{202E}') && !sp.contains('\n'));
+        assert!(sp.contains(r"\u{202E}"));
+    }
+
+    #[test]
+    fn git_unit24_notices_causes_and_stash_picker_texts_match_design() {
+        assert_eq!(
+            [
+                NOTICE_I423,
+                NOTICE_I424,
+                NOTICE_I425,
+                NOTICE_I426,
+                NOTICE_I427,
+                NOTICE_I428,
+                NOTICE_I429,
+                NOTICE_I430,
+                NOTICE_I431,
+                NOTICE_I432,
+                NOTICE_I433,
+                NOTICE_I434,
+                NOTICE_I435,
+            ],
+            [
+                "I-423", "I-424", "I-425", "I-426", "I-427", "I-428", "I-429", "I-430", "I-431",
+                "I-432", "I-433", "I-434", "I-435",
+            ]
+        );
+        assert_eq!(I423_FETCHING, "リモートからフェッチしています…");
+        assert_eq!(I423_PULLING, "リモートからプルしています…");
+        assert_eq!(I423_PUSHING, "リモートへプッシュしています…");
+        assert_eq!(I424_TEXT, "リモートからフェッチしました。");
+        assert_eq!(I425_TEXT, "リモートからプルしました。");
+        assert_eq!(I426_TEXT, "リモートへプッシュしました。");
+        assert_eq!(
+            I427_TEXT,
+            "切り離された HEAD 状態ではプル／プッシュできません。ブランチに切り替えてください。"
+        );
+        assert_eq!(I428_TEXT, "コミットが存在しないためプッシュできません。");
+        assert_eq!(I429_TEXT, "現在の変更を Stash に保存しました。");
+        assert_eq!(I430_TEXT, "Stash を適用しました。");
+        assert_eq!(I431_TEXT, "Stash をポップしました。");
+        assert_eq!(I432_TEXT, "Stash を削除しました。");
+        assert_eq!(
+            I433_TEXT,
+            "このファイルの履歴はありません（コミット済みの追跡ファイルを開いてください）。"
+        );
+        assert_eq!(
+            I434_TEXT,
+            "このファイルの Blame を表示できません（コミット済みの追跡ファイルを開いてください）。"
+        );
+        assert_eq!(I435_TEXT, "この行にはコミット履歴がありません。");
+
+        assert_eq!(
+            GIT_ERR_NO_UPSTREAM,
+            "現在のブランチに上流ブランチが設定されていません。ターミナルで上流ブランチを設定してから実行してください。"
+        );
+        assert_eq!(
+            GIT_ERR_NO_REMOTE,
+            "リモートリポジトリが設定されていません。"
+        );
+        assert_eq!(
+            GIT_ERR_DIVERGED,
+            "ローカルとリモートが分岐しているため早送りプルできません。ターミナルでマージまたはリベースしてください。"
+        );
+        assert_eq!(
+            GIT_ERR_NON_FAST_FORWARD,
+            "リモートに新しい変更があるためプッシュできません。先にプルしてから再実行してください。"
+        );
+        assert_eq!(
+            GIT_ERR_AUTH_FAILED,
+            "リモートの認証に失敗しました。ターミナルで認証設定（資格情報・SSH 鍵）を確認してください。"
+        );
+        assert_eq!(
+            GIT_ERR_NETWORK,
+            "リモートリポジトリへ接続できませんでした。ネットワーク接続とリモート設定を確認してください。"
+        );
+        assert_eq!(GIT_ERR_NOTHING_TO_STASH, "退避できる変更がありません。");
+        assert_eq!(
+            GIT_ERR_STASH_CONFLICT,
+            "作業ツリーの変更と競合したため Stash を適用できませんでした。"
+        );
+
+        assert_eq!(
+            SP_PLACEHOLDER,
+            "Stash を絞り込み、または保存メッセージを入力…"
+        );
+        assert_eq!(SP_LOADING, "Stash 一覧を読み込み中…");
+        assert_eq!(SP_EMPTY, "保存された Stash はありません");
+        assert_eq!(SP_NO_MATCH, "一致する Stash はありません");
+        assert_eq!(SP_SAVE_DEFAULT, "＋ 現在の変更を Stash に保存");
+        assert_eq!(
+            sp_save_with_msg("wip"),
+            "＋ 現在の変更を Stash に保存：「wip」"
+        );
+        assert_eq!(
+            SP_FOOTER_HINT,
+            "Enter: 適用  Shift+Enter: ポップ  Del: 削除"
+        );
     }
 }

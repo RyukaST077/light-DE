@@ -182,7 +182,7 @@ pub struct Full {
     pub git: Option<GitInfo>,
 }
 
-/// 単位 #21・#22・#23：`git`（contracts/perf-cli.md §1）。パス・内容・コミット本文は持たない（原則 V）
+/// 単位 #21・#22・#23・#24：`git`（contracts/perf-cli.md §1）。パス・内容・コミット本文・Stash 本文・認証情報は持たない（原則 V）
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct GitInfo {
     pub enabled: bool,
@@ -244,12 +244,28 @@ pub struct GitInfo {
     pub branch_picker_invalid: bool,
     /// 単位 #23：ステータスバーの Git ブランチ表示矩形 `[x, y, w, h]`（クライアント DIP）
     pub status_git_rect: RectF,
+    /// 単位 #24：Fetch / Pull / Push 完了累計回数
+    pub remote_ops_completed: u64,
+    /// 単位 #24：リモート同期実行中か
+    pub remote_busy: bool,
+    /// 単位 #24：Stash Push / Apply / Pop / Drop 完了累計回数
+    pub stash_ops_completed: u64,
+    /// 単位 #24：Stash オーバーレイが開いているか
+    pub stash_picker_open: bool,
+    /// 単位 #24：Stash オーバーレイの絞り込み後 Stash 件数
+    pub stash_picker_count: usize,
+    /// 単位 #24：Stash オーバーレイで保存可能か
+    pub stash_picker_can_save: bool,
+    /// 単位 #24：履歴／Blame／コミット差分表示の完了累計回数
+    pub history_opens_completed: u64,
+    /// 単位 #24：アクティブタブの仮想ビュー種別（`"none"|"diff"|"history"|"blame"|"commit_diff"`）
+    pub active_git_view: String,
 }
 
 impl GitInfo {
     pub fn brief(&self) -> String {
         format!(
-            "git enabled {} active {} branch {:?} detached {} initial {} op {} dirty {} ahead {} behind {} text {:?} marked {} hunks {} (+{} ~{} -{}) refreshes {} diffs {} runner_calls {} diff_tab {}({}) trunc {} conflicts {} discards {} sc {}/{}/{} s/u/c {}/{}/{} msg {} commits {} stage_ops {} switches {} picker {}({} create={} invalid={}) rect {:?}",
+            "git enabled {} active {} branch {:?} detached {} initial {} op {} dirty {} ahead {} behind {} text {:?} marked {} hunks {} (+{} ~{} -{}) refreshes {} diffs {} runner_calls {} diff_tab {}({}) trunc {} conflicts {} discards {} sc {}/{}/{} s/u/c {}/{}/{} msg {} commits {} stage_ops {} switches {} picker {}({} create={} invalid={}) rect {:?} remote {} (busy={}) stash {} spicker {}({} save={}) history {} view {}",
             self.enabled,
             self.active,
             self.branch,
@@ -288,6 +304,14 @@ impl GitInfo {
             self.branch_picker_can_create,
             self.branch_picker_invalid,
             self.status_git_rect,
+            self.remote_ops_completed,
+            self.remote_busy,
+            self.stash_ops_completed,
+            self.stash_picker_open,
+            self.stash_picker_count,
+            self.stash_picker_can_save,
+            self.history_opens_completed,
+            self.active_git_view,
         )
     }
 }
@@ -1457,7 +1481,7 @@ fn parse_settings(json: &str) -> Option<SettingsProbe> {
     })
 }
 
-/// `"git":{…}`（無い・null・欠けたキーは None。単位 #22 の 5 項目・単位 #23 の 15 項目は古い IDE 互換のため既定値）
+/// `"git":{…}`（無い・null・欠けたキーは None。単位 #22 の 5 項目・単位 #23 の 15 項目・単位 #24 の 8 項目は古い IDE 互換のため既定値）
 fn parse_git(json: &str) -> Option<GitInfo> {
     let b = object_body(json, "git")?;
     Some(GitInfo {
@@ -1499,6 +1523,14 @@ fn parse_git(json: &str) -> Option<GitInfo> {
         branch_picker_can_create: json_bool(b, "branch_picker_can_create").unwrap_or(false),
         branch_picker_invalid: json_bool(b, "branch_picker_invalid").unwrap_or(false),
         status_git_rect: json_rectf(b, "status_git_rect").unwrap_or_default(),
+        remote_ops_completed: json_u64(b, "remote_ops_completed").unwrap_or(0),
+        remote_busy: json_bool(b, "remote_busy").unwrap_or(false),
+        stash_ops_completed: json_u64(b, "stash_ops_completed").unwrap_or(0),
+        stash_picker_open: json_bool(b, "stash_picker_open").unwrap_or(false),
+        stash_picker_count: json_u64(b, "stash_picker_count").unwrap_or(0) as usize,
+        stash_picker_can_save: json_bool(b, "stash_picker_can_save").unwrap_or(false),
+        history_opens_completed: json_u64(b, "history_opens_completed").unwrap_or(0),
+        active_git_view: json_string(b, "active_git_view").unwrap_or_else(|| "none".to_string()),
     })
 }
 
@@ -2641,10 +2673,52 @@ mod tests {
                 branch_picker_can_create: true,
                 branch_picker_invalid: true,
                 status_git_rect: [12.5, 698.0, 118.25, 22.0],
+                remote_ops_completed: 0,
+                remote_busy: false,
+                stash_ops_completed: 0,
+                stash_picker_open: false,
+                stash_picker_count: 0,
+                stash_picker_can_save: false,
+                history_opens_completed: 0,
+                active_git_view: "none".into(),
             }
         );
-        let brief = g23.brief();
-        assert!(brief.contains("sc true/true/true") && brief.contains("s/u/c 2/3/1"));
+        // 単位 #24 の 8 フィールド付き（全 46 フィールド）
+        let body24 = body23.replace(
+            "\"status_git_rect\":[12.50,698.00,118.25,22.00]}",
+            concat!(
+                "\"status_git_rect\":[12.50,698.00,118.25,22.00],",
+                "\"remote_ops_completed\":3,\"remote_busy\":true,\"stash_ops_completed\":5,",
+                "\"stash_picker_open\":true,\"stash_picker_count\":2,\"stash_picker_can_save\":true,",
+                "\"history_opens_completed\":8,\"active_git_view\":\"history\"}"
+            ),
+        );
+        let g24 = parse_full(&format!("{base},\"git\":{body24}}}"))
+            .expect("parse")
+            .git
+            .expect("git");
+        assert_eq!(
+            (
+                g24.remote_ops_completed,
+                g24.remote_busy,
+                g24.stash_ops_completed,
+                g24.stash_picker_open,
+                g24.stash_picker_count,
+                g24.stash_picker_can_save,
+                g24.history_opens_completed,
+                g24.active_git_view.as_str(),
+            ),
+            (3, true, 5, true, 2, true, 8, "history")
+        );
+        let brief = g24.brief();
+        assert!(
+            brief.contains("sc true/true/true")
+                && brief.contains("s/u/c 2/3/1")
+                && brief.contains("remote 3 (busy=true)")
+                && brief.contains("stash 5 spicker true(2 save=true)")
+                && brief.contains("history 8 view history"),
+            "{brief}"
+        );
         let old = parse_full(&format!("{base}}}")).expect("parse");
         assert!(old.git.is_none());
         let nul = parse_full(&format!("{base},\"git\":null}}")).expect("parse");

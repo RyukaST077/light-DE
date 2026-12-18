@@ -25,8 +25,9 @@ use ulide_core::CoreError;
 use ulide_core::buffer::{BufferSnapshot, Eol};
 use ulide_core::fileio::{self, Loaded, SaveJob};
 use ulide_core::git::{
-    BranchItem, DiffHunk, DiffScope, RepoOperation, RepoStatus, UnifiedDiff, parse_branches,
-    parse_diff_hunks, parse_rev_parse, parse_status, parse_unified_diff,
+    BlameLine, BranchItem, CommitOid, DiffHunk, DiffScope, FileLogEntry, RepoOperation, RepoStatus,
+    StashEntry, UnifiedDiff, parse_blame_porcelain, parse_branches, parse_diff_hunks,
+    parse_file_log, parse_rev_parse, parse_stash_list, parse_status, parse_unified_diff,
 };
 use ulide_core::recovery::store::{
     BatchResult, Candidate, RestoreError, Restored, ScanResult, SnapItem, SnapOutcome, Store,
@@ -50,6 +51,8 @@ const PROGRESS_STEP: u64 = 1024 * 1024;
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
 /// Git コマンド 1 回あたりのタイムアウト（単位 #21：5 秒）。
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// リモート同期コマンド（Fetch / Pull / Push）のタイムアウト（単位 #24：30 秒）。
+pub const GIT_REMOTE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// ジョブを実行するレーン（M-003 §4.1）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,7 +94,7 @@ pub enum GitStatusOutcome {
     Failed,
 }
 
-/// Git 書き込み・ブランチ一覧操作のエラー分類（単位 #23）。
+/// Git 書き込み・ブランチ／Stash 一覧操作のエラー分類（単位 #23・#24）。
 /// 生のコマンド出力を UI へ流さず定型エラーへ写像する。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GitOpErrorKind {
@@ -99,6 +102,14 @@ pub enum GitOpErrorKind {
     CheckoutConflict,
     BranchAlreadyExists,
     IndexLocked,
+    NoUpstream,
+    NoRemote,
+    Diverged,
+    NonFastForward,
+    AuthFailed,
+    NetworkError,
+    NothingToStash,
+    StashConflict,
     TimedOut,
     Cancelled,
     Other,
@@ -116,6 +127,47 @@ pub fn classify_git_error(output: &[u8]) -> GitOpErrorKind {
         || (lower.contains("unable to create") && lower.contains("lock"))
     {
         GitOpErrorKind::IndexLocked
+    } else if lower.contains("no local changes to save") {
+        GitOpErrorKind::NothingToStash
+    } else if lower.contains("no tracking information")
+        || lower.contains("has no upstream branch")
+        || lower.contains("no upstream configured")
+        || lower.contains("specify which branch you want to merge")
+    {
+        GitOpErrorKind::NoUpstream
+    } else if lower.contains("no configured push destination")
+        || lower.contains("no such remote")
+        || lower.contains("does not appear to be a git repository")
+    {
+        GitOpErrorKind::NoRemote
+    } else if lower.contains("not possible to fast-forward") || lower.contains("diverging branches")
+    {
+        GitOpErrorKind::Diverged
+    } else if lower.contains("non-fast-forward")
+        || lower.contains("fetch first")
+        || lower.contains("[rejected]")
+    {
+        GitOpErrorKind::NonFastForward
+    } else if lower.contains("authentication failed")
+        || lower.contains("could not read username")
+        || lower.contains("could not read password")
+        || lower.contains("permission denied (publickey)")
+        || lower.contains("terminal prompts disabled")
+    {
+        GitOpErrorKind::AuthFailed
+    } else if lower.contains("could not resolve host")
+        || lower.contains("failed to connect")
+        || lower.contains("unable to access")
+        || lower.contains("connection timed out")
+        || lower.contains("network is unreachable")
+        || lower.contains("could not read from remote repository")
+    {
+        GitOpErrorKind::NetworkError
+    } else if lower.contains("could not restore untracked")
+        || lower.contains("merge conflict")
+        || lower.contains("conflict (")
+    {
+        GitOpErrorKind::StashConflict
     } else if lower.contains("would be overwritten")
         || lower.contains("local changes to the following files")
         || lower.contains("needs merge")
@@ -129,7 +181,7 @@ pub fn classify_git_error(output: &[u8]) -> GitOpErrorKind {
     }
 }
 
-/// `Job::GitWrite` が実行する書き込み系 Git 操作（単位 #23）。
+/// `Job::GitWrite` が実行する書き込み系 Git 操作（単位 #23・#24）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GitWriteOp {
     StageFile {
@@ -155,9 +207,38 @@ pub enum GitWriteOp {
     CreateBranch {
         name: String,
     },
+    Fetch,
+    Pull,
+    Push,
+    StashPush {
+        message: Option<String>,
+    },
+    StashApply {
+        stash_ref: String,
+    },
+    StashPop {
+        stash_ref: String,
+    },
+    StashDrop {
+        stash_ref: String,
+    },
 }
 
 impl GitWriteOp {
+    /// リモート同期操作（Fetch / Pull / Push）か。
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Self::Fetch | Self::Pull | Self::Push)
+    }
+
+    /// 操作に応じたタイムアウト（リモート同期は 30 秒、ローカル操作は 5 秒）。
+    pub fn timeout(&self) -> Duration {
+        if self.is_remote() {
+            GIT_REMOTE_TIMEOUT
+        } else {
+            GIT_TIMEOUT
+        }
+    }
+
     fn to_git_op(&self) -> GitOp {
         match self {
             GitWriteOp::StageFile { repo_rel } => GitOp::StageFile {
@@ -179,6 +260,21 @@ impl GitWriteOp {
             },
             GitWriteOp::SwitchBranch { name } => GitOp::SwitchBranch { name: name.clone() },
             GitWriteOp::CreateBranch { name } => GitOp::CreateBranch { name: name.clone() },
+            GitWriteOp::Fetch => GitOp::Fetch,
+            GitWriteOp::Pull => GitOp::Pull,
+            GitWriteOp::Push => GitOp::Push,
+            GitWriteOp::StashPush { message } => GitOp::StashPush {
+                message: message.clone(),
+            },
+            GitWriteOp::StashApply { stash_ref } => GitOp::StashApply {
+                stash_ref: stash_ref.clone(),
+            },
+            GitWriteOp::StashPop { stash_ref } => GitOp::StashPop {
+                stash_ref: stash_ref.clone(),
+            },
+            GitWriteOp::StashDrop { stash_ref } => GitOp::StashDrop {
+                stash_ref: stash_ref.clone(),
+            },
         }
     }
 }
@@ -400,6 +496,46 @@ pub enum Job {
         repo_root: PathBuf,
         cancel: Arc<AtomicBool>,
     },
+    /// Stash 一覧取得（`stash list`：`Lane::Git` 固定、単位 #24）。
+    /// 結果は `Notify::GitStashes`。
+    GitListStashes {
+        req: u64,
+        repo_gen: u64,
+        repo_root: PathBuf,
+        cancel: Arc<AtomicBool>,
+    },
+    /// ファイルのコミット履歴取得（`log --follow`：`Lane::Git` 固定、単位 #24）。
+    /// 結果は `Notify::GitFileHistory`。
+    GitFileHistory {
+        req: u64,
+        repo_gen: u64,
+        repo_root: PathBuf,
+        repo_rel: String,
+        source_path: PathBuf,
+        cancel: Arc<AtomicBool>,
+    },
+    /// ファイルの Blame 取得（`blame --porcelain`：`Lane::Git` 固定、単位 #24）。
+    /// 結果は `Notify::GitBlame`。
+    GitBlame {
+        req: u64,
+        repo_gen: u64,
+        repo_root: PathBuf,
+        repo_rel: String,
+        source_path: PathBuf,
+        target_line: usize,
+        cancel: Arc<AtomicBool>,
+    },
+    /// 指定コミットの対象ファイル差分取得（`show`：`Lane::Git` 固定、単位 #24）。
+    /// 結果は `Notify::GitDiffUnified`（`scope: DiffScope::Commit(oid)`、`warn_unsaved: false`）。
+    GitShowCommitDiff {
+        req: u64,
+        repo_gen: u64,
+        repo_root: PathBuf,
+        repo_rel: String,
+        source_path: PathBuf,
+        oid: CommitOid,
+        cancel: Arc<AtomicBool>,
+    },
     Shutdown,
 }
 
@@ -543,6 +679,29 @@ pub enum Notify {
         repo_gen: u64,
         result: Result<Vec<BranchItem>, GitOpErrorKind>,
     },
+    /// Stash 一覧取得の結果（単位 #24）。
+    GitStashes {
+        req: u64,
+        repo_gen: u64,
+        result: Result<Vec<StashEntry>, GitOpErrorKind>,
+    },
+    /// ファイルのコミット履歴取得の結果（単位 #24）。
+    GitFileHistory {
+        req: u64,
+        repo_gen: u64,
+        source_path: PathBuf,
+        repo_rel: String,
+        result: Result<(Vec<FileLogEntry>, bool), GitError>,
+    },
+    /// ファイルの Blame 取得の結果（単位 #24）。
+    GitBlame {
+        req: u64,
+        repo_gen: u64,
+        source_path: PathBuf,
+        repo_rel: String,
+        target_line: usize,
+        result: Result<(Vec<BlameLine>, bool), GitError>,
+    },
 }
 
 /// ワーカーのスレッド 1 本（レーン 1 つ）。
@@ -623,7 +782,11 @@ impl Workers {
             | Job::GitDiffUnified { .. }
             | Job::GitDiscard { .. }
             | Job::GitWrite { .. }
-            | Job::GitListBranches { .. } => Lane::Git,
+            | Job::GitListBranches { .. }
+            | Job::GitListStashes { .. }
+            | Job::GitFileHistory { .. }
+            | Job::GitBlame { .. }
+            | Job::GitShowCommitDiff { .. } => Lane::Git,
             _ => lane,
         };
         let cancel = match &job {
@@ -632,7 +795,11 @@ impl Workers {
             | Job::GitDiffUnified { cancel, .. }
             | Job::GitDiscard { cancel, .. }
             | Job::GitWrite { cancel, .. }
-            | Job::GitListBranches { cancel, .. } => cancel.clone(),
+            | Job::GitListBranches { cancel, .. }
+            | Job::GitListStashes { cancel, .. }
+            | Job::GitFileHistory { cancel, .. }
+            | Job::GitBlame { cancel, .. }
+            | Job::GitShowCommitDiff { cancel, .. } => cancel.clone(),
             _ => Arc::new(AtomicBool::new(false)),
         };
         if let Job::Load { req, .. }
@@ -644,7 +811,11 @@ impl Workers {
         | Job::GitDiffUnified { req, .. }
         | Job::GitDiscard { req, .. }
         | Job::GitWrite { req, .. }
-        | Job::GitListBranches { req, .. } = &job
+        | Job::GitListBranches { req, .. }
+        | Job::GitListStashes { req, .. }
+        | Job::GitFileHistory { req, .. }
+        | Job::GitBlame { req, .. }
+        | Job::GitShowCommitDiff { req, .. } = &job
         {
             self.cancels.insert(*req, cancel.clone());
         }
@@ -706,7 +877,10 @@ impl Workers {
         | Notify::GitDiffUnified { req, .. }
         | Notify::GitDiscard { req, .. }
         | Notify::GitWriteDone { req, .. }
-        | Notify::GitBranches { req, .. } = &n
+        | Notify::GitBranches { req, .. }
+        | Notify::GitStashes { req, .. }
+        | Notify::GitFileHistory { req, .. }
+        | Notify::GitBlame { req, .. } = &n
         {
             self.cancels.remove(req);
         }
@@ -971,6 +1145,55 @@ fn internal_result(job: &Job) -> Option<Notify> {
             repo_gen: *repo_gen,
             result: Err(GitOpErrorKind::Other),
         }),
+        Job::GitListStashes { req, repo_gen, .. } => Some(Notify::GitStashes {
+            req: *req,
+            repo_gen: *repo_gen,
+            result: Err(GitOpErrorKind::Other),
+        }),
+        Job::GitFileHistory {
+            req,
+            repo_gen,
+            source_path,
+            repo_rel,
+            ..
+        } => Some(Notify::GitFileHistory {
+            req: *req,
+            repo_gen: *repo_gen,
+            source_path: source_path.clone(),
+            repo_rel: repo_rel.clone(),
+            result: Err(GitError::Failed(1)),
+        }),
+        Job::GitBlame {
+            req,
+            repo_gen,
+            source_path,
+            repo_rel,
+            target_line,
+            ..
+        } => Some(Notify::GitBlame {
+            req: *req,
+            repo_gen: *repo_gen,
+            source_path: source_path.clone(),
+            repo_rel: repo_rel.clone(),
+            target_line: *target_line,
+            result: Err(GitError::Failed(1)),
+        }),
+        Job::GitShowCommitDiff {
+            req,
+            repo_gen,
+            source_path,
+            repo_rel,
+            oid,
+            ..
+        } => Some(Notify::GitDiffUnified {
+            req: *req,
+            repo_gen: *repo_gen,
+            source_path: source_path.clone(),
+            repo_rel: repo_rel.clone(),
+            scope: DiffScope::Commit(*oid),
+            warn_unsaved: false,
+            result: Err(GitError::Failed(1)),
+        }),
         Job::Shutdown => None,
     }
 }
@@ -1150,6 +1373,10 @@ fn run_job(
         | Job::GitDiscard { .. }
         | Job::GitWrite { .. }
         | Job::GitListBranches { .. }
+        | Job::GitListStashes { .. }
+        | Job::GitFileHistory { .. }
+        | Job::GitBlame { .. }
+        | Job::GitShowCommitDiff { .. }
         | Job::Shutdown => None,
     }
 }
@@ -1273,6 +1500,80 @@ fn run_git_job(job: &Job, fs: &dyn FsOps, git: &Mutex<Arc<dyn GitRunner>>) -> Op
             Some(Notify::GitBranches {
                 req: *req,
                 repo_gen: *repo_gen,
+                result,
+            })
+        }
+        Job::GitListStashes {
+            req,
+            repo_gen,
+            repo_root,
+            cancel,
+        } => {
+            let runner = git.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let result = run_git_list_stashes(runner.as_ref(), repo_root, cancel);
+            Some(Notify::GitStashes {
+                req: *req,
+                repo_gen: *repo_gen,
+                result,
+            })
+        }
+        Job::GitFileHistory {
+            req,
+            repo_gen,
+            repo_root,
+            repo_rel,
+            source_path,
+            cancel,
+        } => {
+            let runner = git.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let result = run_git_file_history(runner.as_ref(), repo_root, repo_rel, cancel);
+            Some(Notify::GitFileHistory {
+                req: *req,
+                repo_gen: *repo_gen,
+                source_path: source_path.clone(),
+                repo_rel: repo_rel.clone(),
+                result,
+            })
+        }
+        Job::GitBlame {
+            req,
+            repo_gen,
+            repo_root,
+            repo_rel,
+            source_path,
+            target_line,
+            cancel,
+        } => {
+            let runner = git.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let result = run_git_blame(runner.as_ref(), repo_root, repo_rel, cancel);
+            Some(Notify::GitBlame {
+                req: *req,
+                repo_gen: *repo_gen,
+                source_path: source_path.clone(),
+                repo_rel: repo_rel.clone(),
+                target_line: *target_line,
+                result,
+            })
+        }
+        Job::GitShowCommitDiff {
+            req,
+            repo_gen,
+            repo_root,
+            repo_rel,
+            source_path,
+            oid,
+            cancel,
+        } => {
+            let runner = git.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let result =
+                run_git_show_commit_diff(runner.as_ref(), repo_root, repo_rel, *oid, cancel);
+            Some(Notify::GitDiffUnified {
+                req: *req,
+                repo_gen: *repo_gen,
+                source_path: source_path.clone(),
+                repo_rel: repo_rel.clone(),
+                scope: DiffScope::Commit(*oid),
+                warn_unsaved: false,
                 result,
             })
         }
@@ -1421,6 +1722,11 @@ fn run_git_diff_unified(
         DiffScope::Unstaged => GitOp::DiffUnifiedUnstaged {
             repo_rel: repo_rel.to_owned(),
         },
+        DiffScope::Commit(oid) => GitOp::ShowCommitDiff {
+            oid: oid.as_str().to_owned(),
+            repo_rel: repo_rel.to_owned(),
+        },
+        DiffScope::History | DiffScope::Blame => return Err(GitError::Failed(1)),
     };
     match runner.run(repo_root, &op, GIT_TIMEOUT, cancel) {
         Ok(out) if out.exit_code == 0 => Ok(parse_unified_diff(&out.stdout, out.truncated)),
@@ -1447,7 +1753,7 @@ fn run_git_write(
         return Err(GitOpErrorKind::Cancelled);
     }
     let git_op = op.to_git_op();
-    match runner.run(repo_root, &git_op, GIT_TIMEOUT, cancel) {
+    match runner.run(repo_root, &git_op, op.timeout(), cancel) {
         Ok(out) if out.exit_code == 0 => Ok(()),
         Ok(out) => Err(classify_git_error(&out.stdout)),
         Err(err) => Err(map_git_op_error(err)),
@@ -1466,6 +1772,80 @@ fn run_git_list_branches(
         Ok(out) if out.exit_code == 0 => Ok(parse_branches(&out.stdout)),
         Ok(out) => Err(classify_git_error(&out.stdout)),
         Err(err) => Err(map_git_op_error(err)),
+    }
+}
+
+fn run_git_list_stashes(
+    runner: &dyn GitRunner,
+    repo_root: &Path,
+    cancel: &AtomicBool,
+) -> Result<Vec<StashEntry>, GitOpErrorKind> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(GitOpErrorKind::Cancelled);
+    }
+    match runner.run(repo_root, &GitOp::ListStashes, GIT_TIMEOUT, cancel) {
+        Ok(out) if out.exit_code == 0 => Ok(parse_stash_list(&out.stdout)),
+        Ok(out) => Err(classify_git_error(&out.stdout)),
+        Err(err) => Err(map_git_op_error(err)),
+    }
+}
+
+fn run_git_file_history(
+    runner: &dyn GitRunner,
+    repo_root: &Path,
+    repo_rel: &str,
+    cancel: &AtomicBool,
+) -> Result<(Vec<FileLogEntry>, bool), GitError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(GitError::Cancelled);
+    }
+    let op = GitOp::FileLog {
+        repo_rel: repo_rel.to_owned(),
+    };
+    match runner.run(repo_root, &op, GIT_TIMEOUT, cancel) {
+        Ok(out) if out.exit_code == 0 => Ok((parse_file_log(&out.stdout), out.truncated)),
+        Ok(out) => Err(GitError::Failed(out.exit_code)),
+        Err(e) => Err(e),
+    }
+}
+
+fn run_git_blame(
+    runner: &dyn GitRunner,
+    repo_root: &Path,
+    repo_rel: &str,
+    cancel: &AtomicBool,
+) -> Result<(Vec<BlameLine>, bool), GitError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(GitError::Cancelled);
+    }
+    let op = GitOp::Blame {
+        repo_rel: repo_rel.to_owned(),
+    };
+    match runner.run(repo_root, &op, GIT_TIMEOUT, cancel) {
+        Ok(out) if out.exit_code == 0 => Ok((parse_blame_porcelain(&out.stdout), out.truncated)),
+        Ok(out) => Err(GitError::Failed(out.exit_code)),
+        Err(e) => Err(e),
+    }
+}
+
+fn run_git_show_commit_diff(
+    runner: &dyn GitRunner,
+    repo_root: &Path,
+    repo_rel: &str,
+    oid: CommitOid,
+    cancel: &AtomicBool,
+) -> Result<UnifiedDiff, GitError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(GitError::Cancelled);
+    }
+    let op = GitOp::ShowCommitDiff {
+        oid: oid.as_str().to_owned(),
+        repo_rel: repo_rel.to_owned(),
+    };
+    match runner.run(repo_root, &op, GIT_TIMEOUT, cancel) {
+        Ok(out) if out.exit_code == 0 => Ok(parse_unified_diff(&out.stdout, out.truncated)),
+        Ok(out) => Err(GitError::Failed(out.exit_code)),
+        Err(e) => Err(e),
     }
 }
 
@@ -4549,6 +4929,882 @@ mod tests {
                 result: Err(GitOpErrorKind::Other),
                 ..
             }
+        ));
+        assert!(w.cancels.is_empty());
+    }
+
+    // ---- 単位 #24（T009）：リモート同期・Stash・ファイル履歴・Blame・コミット差分 ----
+
+    #[test]
+    fn classify_git_error_categorizes_unit24_remote_and_stash_errors() {
+        // NothingToStash
+        assert_eq!(
+            classify_git_error(b"No local changes to save\n"),
+            GitOpErrorKind::NothingToStash
+        );
+
+        // NoUpstream
+        assert_eq!(
+            classify_git_error(
+                b"There is no tracking information for the current branch.\nPlease specify which branch you want to merge with."
+            ),
+            GitOpErrorKind::NoUpstream
+        );
+        assert_eq!(
+            classify_git_error(b"fatal: The current branch feat/x has no upstream branch.\n"),
+            GitOpErrorKind::NoUpstream
+        );
+        assert_eq!(
+            classify_git_error(b"fatal: no upstream configured for branch 'main'\n"),
+            GitOpErrorKind::NoUpstream
+        );
+        assert_eq!(
+            classify_git_error(b"Please specify which branch you want to merge with.\n"),
+            GitOpErrorKind::NoUpstream
+        );
+
+        // NoRemote (takes precedence over "could not read from remote repository")
+        assert_eq!(
+            classify_git_error(b"fatal: No configured push destination.\n"),
+            GitOpErrorKind::NoRemote
+        );
+        assert_eq!(
+            classify_git_error(b"fatal: No such remote 'origin'\n"),
+            GitOpErrorKind::NoRemote
+        );
+        assert_eq!(
+            classify_git_error(
+                b"fatal: 'origin' does not appear to be a git repository\nfatal: Could not read from remote repository.\n"
+            ),
+            GitOpErrorKind::NoRemote
+        );
+
+        // Diverged
+        assert_eq!(
+            classify_git_error(b"fatal: Not possible to fast-forward, aborting.\n"),
+            GitOpErrorKind::Diverged
+        );
+        assert_eq!(
+            classify_git_error(b"fatal: Need to specify how to reconcile diverging branches.\n"),
+            GitOpErrorKind::Diverged
+        );
+
+        // NonFastForward
+        assert_eq!(
+            classify_git_error(b"! [rejected] main -> main (non-fast-forward)\n"),
+            GitOpErrorKind::NonFastForward
+        );
+        assert_eq!(
+            classify_git_error(b"! [rejected] main -> main (fetch first)\n"),
+            GitOpErrorKind::NonFastForward
+        );
+        assert_eq!(
+            classify_git_error(b" ! [REJECTED] main -> main (remote rejected)\n"),
+            GitOpErrorKind::NonFastForward
+        );
+
+        // AuthFailed (takes precedence over "could not read from remote repository" / "unable to access")
+        assert_eq!(
+            classify_git_error(
+                b"fatal: Authentication failed for 'https://example.com/repo.git'\n"
+            ),
+            GitOpErrorKind::AuthFailed
+        );
+        assert_eq!(
+            classify_git_error(
+                b"fatal: could not read Username for 'https://example.com': terminal prompts disabled\n"
+            ),
+            GitOpErrorKind::AuthFailed
+        );
+        assert_eq!(
+            classify_git_error(b"fatal: could not read Password for 'https://user@example.com'\n"),
+            GitOpErrorKind::AuthFailed
+        );
+        assert_eq!(
+            classify_git_error(
+                b"git@example.com: Permission denied (publickey).\nfatal: Could not read from remote repository.\n"
+            ),
+            GitOpErrorKind::AuthFailed
+        );
+        assert_eq!(
+            classify_git_error(b"error: terminal prompts disabled\n"),
+            GitOpErrorKind::AuthFailed
+        );
+
+        // NetworkError
+        assert_eq!(
+            classify_git_error(
+                b"fatal: unable to access 'https://example.com/r.git/': Could not resolve host: example.com\n"
+            ),
+            GitOpErrorKind::NetworkError
+        );
+        assert_eq!(
+            classify_git_error(b"fatal: Failed to connect to example.com port 443\n"),
+            GitOpErrorKind::NetworkError
+        );
+        assert_eq!(
+            classify_git_error(b"fatal: unable to access 'https://example.com/r.git/'\n"),
+            GitOpErrorKind::NetworkError
+        );
+        assert_eq!(
+            classify_git_error(b"ssh: connect to host example.com port 22: Connection timed out\n"),
+            GitOpErrorKind::NetworkError
+        );
+        assert_eq!(
+            classify_git_error(b"fatal: Network is unreachable\n"),
+            GitOpErrorKind::NetworkError
+        );
+        assert_eq!(
+            classify_git_error(b"fatal: Could not read from remote repository.\n"),
+            GitOpErrorKind::NetworkError
+        );
+
+        // StashConflict (takes precedence over BranchAlreadyExists "already exists")
+        assert_eq!(
+            classify_git_error(
+                b"a.txt already exists, no checkout\nerror: could not restore untracked files from stash\n"
+            ),
+            GitOpErrorKind::StashConflict
+        );
+        assert_eq!(
+            classify_git_error(
+                b"Auto-merging src/lib.rs\nCONFLICT (content): Merge conflict in src/lib.rs\n"
+            ),
+            GitOpErrorKind::StashConflict
+        );
+        assert_eq!(
+            classify_git_error(b"CONFLICT (modify/delete): src/old.rs deleted in HEAD\n"),
+            GitOpErrorKind::StashConflict
+        );
+    }
+
+    #[test]
+    fn git_write_op_timeout_uses_remote_timeout_only_for_fetch_pull_push() {
+        assert_eq!(GIT_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(GIT_REMOTE_TIMEOUT, Duration::from_secs(30));
+
+        let remote_ops = [GitWriteOp::Fetch, GitWriteOp::Pull, GitWriteOp::Push];
+        for op in &remote_ops {
+            assert!(op.is_remote(), "{op:?} should be remote");
+            assert_eq!(op.timeout(), GIT_REMOTE_TIMEOUT, "{op:?}");
+        }
+
+        let local_ops = [
+            GitWriteOp::StageFile {
+                repo_rel: "a.rs".to_owned(),
+            },
+            GitWriteOp::StageAll { scope_rel: None },
+            GitWriteOp::UnstageFile {
+                repo_rel: "a.rs".to_owned(),
+                initial: false,
+            },
+            GitWriteOp::UnstageAll {
+                scope_rel: None,
+                initial: false,
+            },
+            GitWriteOp::Commit {
+                message: "msg".to_owned(),
+            },
+            GitWriteOp::SwitchBranch {
+                name: "main".to_owned(),
+            },
+            GitWriteOp::CreateBranch {
+                name: "feat/a".to_owned(),
+            },
+            GitWriteOp::StashPush {
+                message: Some("wip".to_owned()),
+            },
+            GitWriteOp::StashApply {
+                stash_ref: "stash@{0}".to_owned(),
+            },
+            GitWriteOp::StashPop {
+                stash_ref: "stash@{0}".to_owned(),
+            },
+            GitWriteOp::StashDrop {
+                stash_ref: "stash@{0}".to_owned(),
+            },
+        ];
+        for op in &local_ops {
+            assert!(!op.is_remote(), "{op:?} should be local");
+            assert_eq!(op.timeout(), GIT_TIMEOUT, "{op:?}");
+        }
+    }
+
+    #[test]
+    fn git_write_remote_and_stash_ops_pass_expected_timeouts_and_ops() {
+        let recorded: Arc<Mutex<Vec<(GitOp, Duration)>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_clone = recorded.clone();
+        let runner = Arc::new(FakeGitRunner::with_handler(
+            move |_cwd, op, timeout, _cancel| {
+                rec_clone
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((op.clone(), timeout));
+                Ok(GitOutput::ok(Vec::new()))
+            },
+        ));
+        let (_fs, _wk, mut w) = setup();
+        w.set_git_runner(runner);
+        let repo = PathBuf::from(r"C:\repo");
+
+        let cases = vec![
+            (GitWriteOp::Fetch, GitOp::Fetch, GIT_REMOTE_TIMEOUT),
+            (GitWriteOp::Pull, GitOp::Pull, GIT_REMOTE_TIMEOUT),
+            (GitWriteOp::Push, GitOp::Push, GIT_REMOTE_TIMEOUT),
+            (
+                GitWriteOp::StashPush {
+                    message: Some("save wip".to_owned()),
+                },
+                GitOp::StashPush {
+                    message: Some("save wip".to_owned()),
+                },
+                GIT_TIMEOUT,
+            ),
+            (
+                GitWriteOp::StashPush { message: None },
+                GitOp::StashPush { message: None },
+                GIT_TIMEOUT,
+            ),
+            (
+                GitWriteOp::StashApply {
+                    stash_ref: "stash@{0}".to_owned(),
+                },
+                GitOp::StashApply {
+                    stash_ref: "stash@{0}".to_owned(),
+                },
+                GIT_TIMEOUT,
+            ),
+            (
+                GitWriteOp::StashPop {
+                    stash_ref: "stash@{1}".to_owned(),
+                },
+                GitOp::StashPop {
+                    stash_ref: "stash@{1}".to_owned(),
+                },
+                GIT_TIMEOUT,
+            ),
+            (
+                GitWriteOp::StashDrop {
+                    stash_ref: "stash@{2}".to_owned(),
+                },
+                GitOp::StashDrop {
+                    stash_ref: "stash@{2}".to_owned(),
+                },
+                GIT_TIMEOUT,
+            ),
+        ];
+
+        for (i, (write_op, _, _)) in cases.iter().enumerate() {
+            let req = 200 + i as u64;
+            w.submit_git(Job::GitWrite {
+                req,
+                repo_gen: 5,
+                repo_root: repo.clone(),
+                op: write_op.clone(),
+                cancel: Arc::new(AtomicBool::new(false)),
+            });
+            match wait_one(&mut w) {
+                Notify::GitWriteDone {
+                    req: got_req,
+                    repo_gen: 5,
+                    op: got_op,
+                    result: Ok(()),
+                } => {
+                    assert_eq!(got_req, req);
+                    assert_eq!(&got_op, write_op);
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+
+        let expected: Vec<(GitOp, Duration)> = cases
+            .into_iter()
+            .map(|(_, git_op, timeout)| (git_op, timeout))
+            .collect();
+        assert_eq!(*recorded.lock().unwrap(), expected);
+
+        // エラー分類がリモート・Stash 操作でも機能すること。
+        let fake = Arc::new(FakeGitRunner::new());
+        fake.set_pull_result(Ok(GitOutput {
+            exit_code: 128,
+            stdout: b"fatal: Not possible to fast-forward, aborting.\n".to_vec(),
+            truncated: false,
+        }));
+        fake.set_stash_push_result(Ok(GitOutput {
+            exit_code: 1,
+            stdout: b"No local changes to save\n".to_vec(),
+            truncated: false,
+        }));
+        fake.set_stash_apply_result(
+            "stash@{0}",
+            Ok(GitOutput {
+                exit_code: 1,
+                stdout: b"CONFLICT (content): Merge conflict in src/lib.rs\n".to_vec(),
+                truncated: false,
+            }),
+        );
+        w.set_git_runner(fake);
+
+        w.submit_git(Job::GitWrite {
+            req: 210,
+            repo_gen: 5,
+            repo_root: repo.clone(),
+            op: GitWriteOp::Pull,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitWriteDone {
+                req: 210,
+                result: Err(GitOpErrorKind::Diverged),
+                ..
+            }
+        ));
+
+        w.submit_git(Job::GitWrite {
+            req: 211,
+            repo_gen: 5,
+            repo_root: repo.clone(),
+            op: GitWriteOp::StashPush { message: None },
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitWriteDone {
+                req: 211,
+                result: Err(GitOpErrorKind::NothingToStash),
+                ..
+            }
+        ));
+
+        w.submit_git(Job::GitWrite {
+            req: 212,
+            repo_gen: 5,
+            repo_root: repo,
+            op: GitWriteOp::StashApply {
+                stash_ref: "stash@{0}".to_owned(),
+            },
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitWriteDone {
+                req: 212,
+                result: Err(GitOpErrorKind::StashConflict),
+                ..
+            }
+        ));
+        assert!(w.cancels.is_empty());
+    }
+
+    #[test]
+    fn git_list_stashes_routes_to_git_lane_parses_and_handles_errors() {
+        let (_fs, waker, runner, mut w) = setup_git();
+        let repo = PathBuf::from(r"C:\repo");
+        runner.set_list_stashes(Ok(GitOutput::ok(
+            b"stash@{0}\t2026-12-18 12:34:56 +0900\tOn main: work in progress\n\
+              stash@{1}\t2026-12-17 09:00:00 +0900\tWIP on feat: draft\n",
+        )));
+
+        // `Lane::Io` を渡しても `Lane::Git` へ固定ルーティングされる。
+        w.submit(
+            Lane::Io,
+            Job::GitListStashes {
+                req: 220,
+                repo_gen: 3,
+                repo_root: repo.clone(),
+                cancel: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        assert!(w.is_started(Lane::Git));
+        assert!(!w.is_started(Lane::Io));
+        assert!(!w.is_started(Lane::Scan));
+
+        match wait_one(&mut w) {
+            Notify::GitStashes {
+                req: 220,
+                repo_gen: 3,
+                result: Ok(stashes),
+            } => {
+                assert_eq!(
+                    stashes,
+                    vec![
+                        StashEntry {
+                            reference: "stash@{0}".to_owned(),
+                            date: "2026-12-18 12:34".to_owned(),
+                            message: "On main: work in progress".to_owned(),
+                        },
+                        StashEntry {
+                            reference: "stash@{1}".to_owned(),
+                            date: "2026-12-17 09:00".to_owned(),
+                            message: "WIP on feat: draft".to_owned(),
+                        },
+                    ]
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(waker.wake_count() >= 1);
+        assert_eq!(runner.calls(), vec![(repo.clone(), GitOp::ListStashes)]);
+
+        // TimedOut
+        runner.set_list_stashes(Err(GitError::TimedOut));
+        w.submit_git(Job::GitListStashes {
+            req: 221,
+            repo_gen: 3,
+            repo_root: repo.clone(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitStashes {
+                req: 221,
+                result: Err(GitOpErrorKind::TimedOut),
+                ..
+            }
+        ));
+
+        // 開始前キャンセルは runner を呼ばず Cancelled。
+        runner.clear_calls();
+        w.submit_git(Job::GitListStashes {
+            req: 222,
+            repo_gen: 3,
+            repo_root: repo.clone(),
+            cancel: Arc::new(AtomicBool::new(true)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitStashes {
+                req: 222,
+                result: Err(GitOpErrorKind::Cancelled),
+                ..
+            }
+        ));
+        assert_eq!(runner.call_count(), 0);
+
+        // パニック時は Err(GitOpErrorKind::Other)。
+        w.set_git_runner(Arc::new(PanickyGitRunner));
+        w.submit_git(Job::GitListStashes {
+            req: 223,
+            repo_gen: 3,
+            repo_root: repo,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitStashes {
+                req: 223,
+                result: Err(GitOpErrorKind::Other),
+                ..
+            }
+        ));
+        assert!(w.cancels.is_empty());
+    }
+
+    #[test]
+    fn git_file_history_routes_to_git_lane_parses_truncated_and_handles_errors() {
+        let (_fs, waker, runner, mut w) = setup_git();
+        let repo = PathBuf::from(r"C:\repo");
+        let src = PathBuf::from(r"C:\repo\src\lib.rs");
+        let oid_str = "0123456789abcdef0123456789abcdef01234567";
+        let expected_oid = CommitOid::parse(oid_str).expect("valid oid");
+
+        runner.set_file_log(
+            "src/lib.rs",
+            Ok(GitOutput {
+                exit_code: 0,
+                stdout: format!("{oid_str}\t0123456\t2026-12-18\tAlice\tfeat: add history\n")
+                    .into_bytes(),
+                truncated: true,
+            }),
+        );
+
+        w.submit(
+            Lane::Scan,
+            Job::GitFileHistory {
+                req: 230,
+                repo_gen: 4,
+                repo_root: repo.clone(),
+                repo_rel: "src/lib.rs".to_owned(),
+                source_path: src.clone(),
+                cancel: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        assert!(w.is_started(Lane::Git));
+        assert!(!w.is_started(Lane::Scan));
+
+        match wait_one(&mut w) {
+            Notify::GitFileHistory {
+                req: 230,
+                repo_gen: 4,
+                source_path,
+                repo_rel,
+                result: Ok((entries, truncated)),
+            } => {
+                assert_eq!(source_path, src);
+                assert_eq!(repo_rel, "src/lib.rs");
+                assert!(truncated);
+                assert_eq!(
+                    entries,
+                    vec![FileLogEntry {
+                        oid: expected_oid,
+                        short_oid: "0123456".to_owned(),
+                        date: "2026-12-18".to_owned(),
+                        author: "Alice".to_owned(),
+                        subject: "feat: add history".to_owned(),
+                    }]
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(waker.wake_count() >= 1);
+        assert_eq!(
+            runner.calls(),
+            vec![(
+                repo.clone(),
+                GitOp::FileLog {
+                    repo_rel: "src/lib.rs".to_owned()
+                }
+            )]
+        );
+
+        // 非 0 終了コード
+        runner.set_file_log(
+            "src/lib.rs",
+            Ok(GitOutput {
+                exit_code: 128,
+                stdout: Vec::new(),
+                truncated: false,
+            }),
+        );
+        w.submit_git(Job::GitFileHistory {
+            req: 231,
+            repo_gen: 4,
+            repo_root: repo.clone(),
+            repo_rel: "src/lib.rs".to_owned(),
+            source_path: src.clone(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitFileHistory {
+                req: 231,
+                result: Err(GitError::Failed(128)),
+                ..
+            }
+        ));
+
+        // 開始前キャンセル
+        runner.clear_calls();
+        w.submit_git(Job::GitFileHistory {
+            req: 232,
+            repo_gen: 4,
+            repo_root: repo.clone(),
+            repo_rel: "src/lib.rs".to_owned(),
+            source_path: src.clone(),
+            cancel: Arc::new(AtomicBool::new(true)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitFileHistory {
+                req: 232,
+                result: Err(GitError::Cancelled),
+                ..
+            }
+        ));
+        assert_eq!(runner.call_count(), 0);
+
+        // パニック時は Err(GitError::Failed(1))
+        w.set_git_runner(Arc::new(PanickyGitRunner));
+        w.submit_git(Job::GitFileHistory {
+            req: 233,
+            repo_gen: 4,
+            repo_root: repo,
+            repo_rel: "src/lib.rs".to_owned(),
+            source_path: src,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitFileHistory {
+                req: 233,
+                result: Err(GitError::Failed(1)),
+                ..
+            }
+        ));
+        assert!(w.cancels.is_empty());
+    }
+
+    #[test]
+    fn git_blame_routes_to_git_lane_parses_preserves_target_line_and_handles_errors() {
+        let (_fs, waker, runner, mut w) = setup_git();
+        let repo = PathBuf::from(r"C:\repo");
+        let src = PathBuf::from(r"C:\repo\src\main.rs");
+        let oid_str = "fedcba9876543210fedcba9876543210fedcba98";
+        let expected_oid = CommitOid::parse(oid_str).expect("valid oid");
+
+        let porcelain = format!(
+            "{oid_str} 1 1 1\n\
+             author Bob\n\
+             author-time 1700000000\n\
+             author-tz +0000\n\
+             filename src/main.rs\n\
+             \tfn main() {{}}\n"
+        );
+        runner.set_blame(
+            "src/main.rs",
+            Ok(GitOutput {
+                exit_code: 0,
+                stdout: porcelain.into_bytes(),
+                truncated: false,
+            }),
+        );
+
+        w.submit(
+            Lane::Io,
+            Job::GitBlame {
+                req: 240,
+                repo_gen: 6,
+                repo_root: repo.clone(),
+                repo_rel: "src/main.rs".to_owned(),
+                source_path: src.clone(),
+                target_line: 42,
+                cancel: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        assert!(w.is_started(Lane::Git));
+        assert!(!w.is_started(Lane::Io));
+
+        match wait_one(&mut w) {
+            Notify::GitBlame {
+                req: 240,
+                repo_gen: 6,
+                source_path,
+                repo_rel,
+                target_line: 42,
+                result: Ok((lines, truncated)),
+            } => {
+                assert_eq!(source_path, src);
+                assert_eq!(repo_rel, "src/main.rs");
+                assert!(!truncated);
+                assert_eq!(lines.len(), 1);
+                assert_eq!(lines[0].oid, expected_oid);
+                assert_eq!(lines[0].author, "Bob");
+                assert_eq!(lines[0].date, "2023-11-14");
+                assert_eq!(lines[0].content, "fn main() {}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(waker.wake_count() >= 1);
+        assert_eq!(
+            runner.calls(),
+            vec![(
+                repo.clone(),
+                GitOp::Blame {
+                    repo_rel: "src/main.rs".to_owned()
+                }
+            )]
+        );
+
+        // エラー・キャンセル・パニック
+        runner.set_blame("src/main.rs", Err(GitError::TimedOut));
+        w.submit_git(Job::GitBlame {
+            req: 241,
+            repo_gen: 6,
+            repo_root: repo.clone(),
+            repo_rel: "src/main.rs".to_owned(),
+            source_path: src.clone(),
+            target_line: 5,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitBlame {
+                req: 241,
+                target_line: 5,
+                result: Err(GitError::TimedOut),
+                ..
+            }
+        ));
+
+        runner.clear_calls();
+        w.submit_git(Job::GitBlame {
+            req: 242,
+            repo_gen: 6,
+            repo_root: repo.clone(),
+            repo_rel: "src/main.rs".to_owned(),
+            source_path: src.clone(),
+            target_line: 5,
+            cancel: Arc::new(AtomicBool::new(true)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitBlame {
+                req: 242,
+                result: Err(GitError::Cancelled),
+                ..
+            }
+        ));
+        assert_eq!(runner.call_count(), 0);
+
+        w.set_git_runner(Arc::new(PanickyGitRunner));
+        w.submit_git(Job::GitBlame {
+            req: 243,
+            repo_gen: 6,
+            repo_root: repo,
+            repo_rel: "src/main.rs".to_owned(),
+            source_path: src,
+            target_line: 9,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitBlame {
+                req: 243,
+                target_line: 9,
+                result: Err(GitError::Failed(1)),
+                ..
+            }
+        ));
+        assert!(w.cancels.is_empty());
+    }
+
+    #[test]
+    fn git_show_commit_diff_reuses_git_diff_unified_notify_with_commit_scope() {
+        let (_fs, waker, runner, mut w) = setup_git();
+        let repo = PathBuf::from(r"C:\repo");
+        let src = PathBuf::from(r"C:\repo\src\lib.rs");
+        let oid_str = "abcdef0123456789abcdef0123456789abcdef01";
+        let oid = CommitOid::parse(oid_str).expect("valid oid");
+
+        runner.set_commit_diff(
+            oid_str,
+            "src/lib.rs",
+            Ok(GitOutput::ok(
+                b"commit abcdef0123456789abcdef0123456789abcdef01\n\
+                  diff --git a/src/lib.rs b/src/lib.rs\n\
+                  @@ -1 +1 @@\n\
+                  -old\n\
+                  +commit_new\n",
+            )),
+        );
+
+        w.submit(
+            Lane::Scan,
+            Job::GitShowCommitDiff {
+                req: 250,
+                repo_gen: 7,
+                repo_root: repo.clone(),
+                repo_rel: "src/lib.rs".to_owned(),
+                source_path: src.clone(),
+                oid,
+                cancel: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        assert!(w.is_started(Lane::Git));
+        assert!(!w.is_started(Lane::Scan));
+
+        match wait_one(&mut w) {
+            Notify::GitDiffUnified {
+                req: 250,
+                repo_gen: 7,
+                source_path,
+                repo_rel,
+                scope,
+                warn_unsaved: false,
+                result: Ok(UnifiedDiff::Text { text, .. }),
+            } => {
+                assert_eq!(source_path, src);
+                assert_eq!(repo_rel, "src/lib.rs");
+                assert_eq!(scope, DiffScope::Commit(oid));
+                assert!(text.contains("+commit_new"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(waker.wake_count() >= 1);
+        assert_eq!(
+            runner.calls(),
+            vec![(
+                repo.clone(),
+                GitOp::ShowCommitDiff {
+                    oid: oid_str.to_owned(),
+                    repo_rel: "src/lib.rs".to_owned(),
+                }
+            )]
+        );
+
+        // 非 0 終了コード
+        runner.set_commit_diff(
+            oid_str,
+            "src/lib.rs",
+            Ok(GitOutput {
+                exit_code: 128,
+                stdout: Vec::new(),
+                truncated: false,
+            }),
+        );
+        w.submit_git(Job::GitShowCommitDiff {
+            req: 251,
+            repo_gen: 7,
+            repo_root: repo.clone(),
+            repo_rel: "src/lib.rs".to_owned(),
+            source_path: src.clone(),
+            oid,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitDiffUnified {
+                req: 251,
+                scope,
+                warn_unsaved: false,
+                result: Err(GitError::Failed(128)),
+                ..
+            } if scope == DiffScope::Commit(oid)
+        ));
+
+        // 開始前キャンセル
+        runner.clear_calls();
+        w.submit_git(Job::GitShowCommitDiff {
+            req: 252,
+            repo_gen: 7,
+            repo_root: repo.clone(),
+            repo_rel: "src/lib.rs".to_owned(),
+            source_path: src.clone(),
+            oid,
+            cancel: Arc::new(AtomicBool::new(true)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitDiffUnified {
+                req: 252,
+                scope,
+                result: Err(GitError::Cancelled),
+                ..
+            } if scope == DiffScope::Commit(oid)
+        ));
+        assert_eq!(runner.call_count(), 0);
+
+        // パニック時は Err(GitError::Failed(1))
+        w.set_git_runner(Arc::new(PanickyGitRunner));
+        w.submit_git(Job::GitShowCommitDiff {
+            req: 253,
+            repo_gen: 7,
+            repo_root: repo,
+            repo_rel: "src/lib.rs".to_owned(),
+            source_path: src,
+            oid,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitDiffUnified {
+                req: 253,
+                scope,
+                warn_unsaved: false,
+                result: Err(GitError::Failed(1)),
+                ..
+            } if scope == DiffScope::Commit(oid)
         ));
         assert!(w.cancels.is_empty());
     }

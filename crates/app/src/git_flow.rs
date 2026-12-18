@@ -20,11 +20,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ulide_core::buffer::Buffer;
 use ulide_core::fileio::Loaded;
 use ulide_core::git::{
-    BranchItem, ChangeEntry, ChangeSection, ConflictBlock, DiffHunk, DiffLineKind, DiffScope,
-    FileStatus, HunkKind, RepoOperation, RepoStatus, UnifiedDiff, conflict_at_line,
+    BlameLine, BranchItem, ChangeEntry, ChangeKind, ChangeSection, CommitOid, ConflictBlock,
+    DiffHunk, DiffLineKind, DiffScope, FileLogEntry, FileStatus, HunkKind, RepoOperation,
+    RepoStatus, StashEntry, UnifiedDiff, conflict_at_line, format_blame, format_file_history,
     format_status_bar, jump_conflict as core_jump_conflict, jump_target,
     line_might_be_conflict_marker, scan_conflicts, shift_hunks, validate_branch_name,
-    validate_commit_message,
+    validate_commit_message, validate_stash_message, validate_stash_ref,
 };
 use ulide_core::tabs::{DiffTabData, Tab, TabId};
 use ulide_core::workspace::escape_display;
@@ -33,12 +34,15 @@ use ulide_platform::git::GitError;
 use ulide_platform::ui::{GitProbe, TimerId};
 use ulide_ui::StatusGit;
 use ulide_ui::messages::{
-    GIT_ERR_BRANCH_EXISTS, GIT_ERR_CHECKOUT_CONFLICT, GIT_ERR_GENERIC, GIT_ERR_IDENTITY,
-    GIT_ERR_INDEX_LOCKED, GIT_ERR_TIMEOUT, I401_TEXT, I403_TEXT, I404_TEXT, I405_TEXT, I407_TEXT,
+    GIT_ERR_AUTH_FAILED, GIT_ERR_BRANCH_EXISTS, GIT_ERR_CHECKOUT_CONFLICT, GIT_ERR_DIVERGED,
+    GIT_ERR_GENERIC, GIT_ERR_IDENTITY, GIT_ERR_INDEX_LOCKED, GIT_ERR_NETWORK, GIT_ERR_NO_REMOTE,
+    GIT_ERR_NO_UPSTREAM, GIT_ERR_NON_FAST_FORWARD, GIT_ERR_NOTHING_TO_STASH,
+    GIT_ERR_STASH_CONFLICT, GIT_ERR_TIMEOUT, I401_TEXT, I403_TEXT, I404_TEXT, I405_TEXT, I407_TEXT,
     I410_TEXT, I412_TEXT, I413_TEXT, I414_TEXT, I415_TEXT, I416_TEXT, I420_TEXT, I421_TEXT,
-    I422_TEXT, NOTICE_I401, NOTICE_I403, NOTICE_I404, NOTICE_I405, NOTICE_I407, NOTICE_I410,
-    NOTICE_I412, NOTICE_I413, NOTICE_I414, NOTICE_I415, NOTICE_I416, NOTICE_I420, NOTICE_I421,
-    NOTICE_I422,
+    I422_TEXT, I427_TEXT, I428_TEXT, I433_TEXT, I434_TEXT, I435_TEXT, NOTICE_I401, NOTICE_I403,
+    NOTICE_I404, NOTICE_I405, NOTICE_I407, NOTICE_I410, NOTICE_I412, NOTICE_I413, NOTICE_I414,
+    NOTICE_I415, NOTICE_I416, NOTICE_I420, NOTICE_I421, NOTICE_I422, NOTICE_I427, NOTICE_I428,
+    NOTICE_I433, NOTICE_I434, NOTICE_I435,
 };
 
 use crate::workers::{GitOpErrorKind, GitStatusOutcome, GitWriteOp, Job};
@@ -219,22 +223,85 @@ pub(crate) enum BranchesPlan {
     Notice(&'static str, &'static str),
 }
 
-/// `Notify::GitWriteDone` を適用した結果（単位 #23）。
+/// Stash 一覧取得の判定結果（単位 #24）。
+#[derive(Debug)]
+pub(crate) enum StashesPlan {
+    /// `Lane::Git` へ投入する `Job::GitListStashes`。
+    Dispatch(Job),
+    /// ステータスバーへ 5 秒情報通知を出す `(notice_id, text)`。
+    Notice(&'static str, &'static str),
+}
+
+/// リモート同期操作の種別（単位 #24）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RemoteSyncKind {
+    Fetch,
+    Pull,
+    Push,
+}
+
+/// Stash 書き込み操作の種別（単位 #24）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StashOpKind {
+    Push,
+    Apply,
+    Pop,
+    Drop,
+}
+
+/// `Notify::GitFileHistory` を適用した結果（単位 #24）。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HistoryOutcome {
+    OpenHistory {
+        source_path: PathBuf,
+        repo_rel: String,
+        text: String,
+        line_oids: Vec<CommitOid>,
+        truncated: bool,
+    },
+    Notice(&'static str, &'static str),
+}
+
+/// `Notify::GitBlame` を適用した結果（単位 #24）。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BlameOutcome {
+    OpenBlame {
+        source_path: PathBuf,
+        repo_rel: String,
+        text: String,
+        line_oids: Vec<CommitOid>,
+        target_line: usize,
+        truncated: bool,
+    },
+    Notice(&'static str, &'static str),
+}
+
+/// `Notify::GitWriteDone` を適用した結果（単位 #23・#24）。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum WriteOutcome {
     StageOk,
     CommitOk,
     BranchSwitched { name: String, created: bool },
+    RemoteOk(RemoteSyncKind),
+    StashOk(StashOpKind),
     Failed { op: GitWriteOp, err: GitOpErrorKind },
 }
 
-/// `GitOpErrorKind` を定型エラー原因文（`messages::GIT_ERR_*`）へ写像する（単位 #23）。
+/// `GitOpErrorKind` を定型エラー原因文（`messages::GIT_ERR_*`）へ写像する（単位 #23・#24）。
 pub(crate) fn error_cause_text(err: GitOpErrorKind) -> &'static str {
     match err {
         GitOpErrorKind::IdentityMissing => GIT_ERR_IDENTITY,
         GitOpErrorKind::CheckoutConflict => GIT_ERR_CHECKOUT_CONFLICT,
         GitOpErrorKind::BranchAlreadyExists => GIT_ERR_BRANCH_EXISTS,
         GitOpErrorKind::IndexLocked => GIT_ERR_INDEX_LOCKED,
+        GitOpErrorKind::NoUpstream => GIT_ERR_NO_UPSTREAM,
+        GitOpErrorKind::NoRemote => GIT_ERR_NO_REMOTE,
+        GitOpErrorKind::Diverged => GIT_ERR_DIVERGED,
+        GitOpErrorKind::NonFastForward => GIT_ERR_NON_FAST_FORWARD,
+        GitOpErrorKind::AuthFailed => GIT_ERR_AUTH_FAILED,
+        GitOpErrorKind::NetworkError => GIT_ERR_NETWORK,
+        GitOpErrorKind::NothingToStash => GIT_ERR_NOTHING_TO_STASH,
+        GitOpErrorKind::StashConflict => GIT_ERR_STASH_CONFLICT,
         GitOpErrorKind::TimedOut => GIT_ERR_TIMEOUT,
         GitOpErrorKind::Cancelled | GitOpErrorKind::Other => GIT_ERR_GENERIC,
     }
@@ -323,6 +390,13 @@ struct InFlightBranches {
     cancel: Arc<AtomicBool>,
 }
 
+#[derive(Debug)]
+struct InFlightStashes {
+    req_id: u64,
+    repo_gen: u64,
+    cancel: Arc<AtomicBool>,
+}
+
 /// アプリ層の Git 状態機械。UI スレッド専有。
 pub(crate) struct GitFlow {
     seq: u64,
@@ -341,7 +415,10 @@ pub(crate) struct GitFlow {
     pending_discard: Option<DiscardTarget>,
     in_flight_discard: Option<InFlightDiscard>,
     in_flight_write: Option<InFlightWrite>,
+    remote_busy: bool,
     in_flight_branches: Option<InFlightBranches>,
+    in_flight_stashes: Option<InFlightStashes>,
+    pending_stash_drop: Option<(String, String)>,
     cancel: Arc<AtomicBool>,
     debounce_armed: bool,
     pending_dot_git: bool,
@@ -356,6 +433,9 @@ pub(crate) struct GitFlow {
     commits_completed: u64,
     stage_ops_completed: u64,
     branch_switches_completed: u64,
+    remote_ops_completed: u64,
+    stash_ops_completed: u64,
+    history_opens_completed: u64,
     #[cfg(test)]
     conflict_scans: u64,
 }
@@ -386,7 +466,10 @@ impl GitFlow {
             pending_discard: None,
             in_flight_discard: None,
             in_flight_write: None,
+            remote_busy: false,
             in_flight_branches: None,
+            in_flight_stashes: None,
+            pending_stash_drop: None,
             cancel: Arc::new(AtomicBool::new(false)),
             debounce_armed: false,
             pending_dot_git: false,
@@ -399,6 +482,9 @@ impl GitFlow {
             commits_completed: 0,
             stage_ops_completed: 0,
             branch_switches_completed: 0,
+            remote_ops_completed: 0,
+            stash_ops_completed: 0,
+            history_opens_completed: 0,
             #[cfg(test)]
             conflict_scans: 0,
         }
@@ -460,6 +546,37 @@ impl GitFlow {
     /// 書き込み系 Git 操作または変更破棄が現在実行中か（多重実行排他用）。
     pub(crate) fn is_write_busy(&self) -> bool {
         self.in_flight_write.is_some() || self.in_flight_discard.is_some()
+    }
+
+    /// リモート同期操作（Fetch / Pull / Push）が現在実行中か（単位 #24）。
+    #[cfg(test)]
+    pub(crate) fn is_remote_busy(&self) -> bool {
+        self.remote_busy
+    }
+
+    /// 追跡済みの変更が 1 件以上あり、Stash へ保存できるか（`git stash push` の追跡ファイル対象仕様に一致）。
+    pub(crate) fn can_save_stash(&self) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|st| st.changes.iter().any(|c| c.kind != ChangeKind::Untracked))
+    }
+
+    /// リモート同期完了累計回数。
+    #[cfg(test)]
+    pub(crate) fn remote_ops_completed(&self) -> u64 {
+        self.remote_ops_completed
+    }
+
+    /// Stash 操作完了累計回数。
+    #[cfg(test)]
+    pub(crate) fn stash_ops_completed(&self) -> u64 {
+        self.stash_ops_completed
+    }
+
+    /// 履歴・Blame・コミット差分表示の完了累計回数。
+    #[cfg(test)]
+    pub(crate) fn history_opens_completed(&self) -> u64 {
+        self.history_opens_completed
     }
 
     /// コミット完了累計回数。
@@ -965,9 +1082,14 @@ impl GitFlow {
         if let Some(w) = self.in_flight_write.take() {
             w.cancel.store(true, Ordering::Relaxed);
         }
+        self.remote_busy = false;
         if let Some(b) = self.in_flight_branches.take() {
             b.cancel.store(true, Ordering::Relaxed);
         }
+        if let Some(s) = self.in_flight_stashes.take() {
+            s.cancel.store(true, Ordering::Relaxed);
+        }
+        self.pending_stash_drop = None;
     }
 
     fn check_ready(&self) -> Result<&RepoStatus, (&'static str, &'static str)> {
@@ -976,6 +1098,22 @@ impl GitFlow {
             GitAvailability::NotInstalled => Err((NOTICE_I401, I401_TEXT)),
             GitAvailability::NotARepo | GitAvailability::Idle => Err((NOTICE_I404, I404_TEXT)),
             GitAvailability::Active => self.status.as_ref().ok_or((NOTICE_I404, I404_TEXT)),
+        }
+    }
+
+    fn check_ready_with(&self, enabled: bool) -> Result<&RepoStatus, (&'static str, &'static str)> {
+        if !enabled || self.last_state == GitAvailability::Disabled {
+            return Err((NOTICE_I403, I403_TEXT));
+        }
+        if self.last_state == GitAvailability::NotInstalled {
+            return Err((NOTICE_I401, I401_TEXT));
+        }
+        if self.ws_root.is_none() {
+            return Err((NOTICE_I404, I404_TEXT));
+        }
+        match self.last_state {
+            GitAvailability::Active => self.status.as_ref().ok_or((NOTICE_I404, I404_TEXT)),
+            _ => Err((NOTICE_I404, I404_TEXT)),
         }
     }
 
@@ -1000,7 +1138,10 @@ impl GitFlow {
 
         // 仮想差分タブ上で再実行された場合は元ファイル・同一比較種別の最新差分を再取得する（ASSUMPTION A-001）。
         if let Some(diff) = &tab.diff_view {
-            if (diff.scope == DiffScope::Head && st.branch.initial) || diff.repo_rel.is_empty() {
+            if !diff.scope.uses_diff_colors()
+                || (diff.scope == DiffScope::Head && st.branch.initial)
+                || diff.repo_rel.is_empty()
+            {
                 return UnifiedPlan::Notice(NOTICE_I413, I413_TEXT);
             }
             let repo_root = st.repo_root.clone();
@@ -1084,14 +1225,7 @@ impl GitFlow {
         )
     }
 
-    fn dispatch_unified_diff(
-        &mut self,
-        repo_root: PathBuf,
-        repo_rel: String,
-        source_path: PathBuf,
-        scope: DiffScope,
-        warn_unsaved: bool,
-    ) -> UnifiedPlan {
+    fn arm_unified_slot(&mut self) -> (u64, Arc<AtomicBool>) {
         if let Some(prev) = self.in_flight_unified.take() {
             prev.cancel.store(true, Ordering::Relaxed);
         }
@@ -1102,6 +1236,33 @@ impl GitFlow {
             repo_gen: self.repo_gen,
             cancel: cancel.clone(),
         });
+        (req, cancel)
+    }
+
+    fn take_matching_unified(&mut self, req: u64, repo_gen: u64) -> bool {
+        if repo_gen != self.repo_gen {
+            return false;
+        }
+        let matches = self
+            .in_flight_unified
+            .as_ref()
+            .is_some_and(|u| u.req_id == req && u.repo_gen == repo_gen);
+        if !matches {
+            return false;
+        }
+        self.in_flight_unified = None;
+        true
+    }
+
+    fn dispatch_unified_diff(
+        &mut self,
+        repo_root: PathBuf,
+        repo_rel: String,
+        source_path: PathBuf,
+        scope: DiffScope,
+        warn_unsaved: bool,
+    ) -> UnifiedPlan {
+        let (req, cancel) = self.arm_unified_slot();
         UnifiedPlan::Dispatch(Job::GitDiffUnified {
             req,
             repo_gen: self.repo_gen,
@@ -1126,17 +1287,9 @@ impl GitFlow {
         warn_unsaved: bool,
         result: Result<UnifiedDiff, GitError>,
     ) -> Option<UnifiedOutcome> {
-        if repo_gen != self.repo_gen {
+        if !self.take_matching_unified(req, repo_gen) {
             return None;
         }
-        let matches = self
-            .in_flight_unified
-            .as_ref()
-            .is_some_and(|u| u.req_id == req && u.repo_gen == repo_gen);
-        if !matches {
-            return None;
-        }
-        self.in_flight_unified = None;
 
         match result {
             Ok(UnifiedDiff::Empty) => Some(UnifiedOutcome::Notice(NOTICE_I405, I405_TEXT)),
@@ -1146,16 +1299,21 @@ impl GitFlow {
                 line_kinds,
                 hunk_lines,
                 truncated,
-            }) => Some(UnifiedOutcome::OpenDiff {
-                source_path,
-                repo_rel,
-                scope,
-                text,
-                line_kinds,
-                hunk_lines,
-                truncated,
-                warn_unsaved,
-            }),
+            }) => {
+                if matches!(scope, DiffScope::Commit(_)) {
+                    self.history_opens_completed = self.history_opens_completed.saturating_add(1);
+                }
+                Some(UnifiedOutcome::OpenDiff {
+                    source_path,
+                    repo_rel,
+                    scope,
+                    text,
+                    line_kinds,
+                    hunk_lines,
+                    truncated,
+                    warn_unsaved,
+                })
+            }
             Err(GitError::NotInstalled) => {
                 self.last_state = GitAvailability::NotInstalled;
                 Some(UnifiedOutcome::Notice(NOTICE_I401, I401_TEXT))
@@ -1448,6 +1606,7 @@ impl GitFlow {
     fn dispatch_write(&mut self, repo_root: PathBuf, op: GitWriteOp) -> WritePlan {
         let req = self.next_req();
         let cancel = Arc::new(AtomicBool::new(false));
+        self.remote_busy = op.is_remote();
         self.in_flight_write = Some(InFlightWrite {
             req_id: req,
             repo_gen: self.repo_gen,
@@ -1790,7 +1949,7 @@ impl GitFlow {
         )
     }
 
-    /// `Notify::GitWriteDone` の世代・要求 ID を照合して完了結果へ変換しカウンタを更新する（T022）。
+    /// `Notify::GitWriteDone` の世代・要求 ID を照合して完了結果へ変換しカウンタを更新する（T022・単位 #24）。
     pub(crate) fn apply_write_done(
         &mut self,
         req_id: u64,
@@ -1809,6 +1968,7 @@ impl GitFlow {
             return None;
         }
         self.in_flight_write = None;
+        self.remote_busy = false;
         self.runner_calls = self.runner_calls.saturating_add(1);
 
         match result {
@@ -1840,10 +2000,478 @@ impl GitFlow {
                         created: true,
                     })
                 }
+                GitWriteOp::Fetch => {
+                    self.remote_ops_completed = self.remote_ops_completed.saturating_add(1);
+                    Some(WriteOutcome::RemoteOk(RemoteSyncKind::Fetch))
+                }
+                GitWriteOp::Pull => {
+                    self.remote_ops_completed = self.remote_ops_completed.saturating_add(1);
+                    Some(WriteOutcome::RemoteOk(RemoteSyncKind::Pull))
+                }
+                GitWriteOp::Push => {
+                    self.remote_ops_completed = self.remote_ops_completed.saturating_add(1);
+                    Some(WriteOutcome::RemoteOk(RemoteSyncKind::Push))
+                }
+                GitWriteOp::StashPush { .. } => {
+                    self.stash_ops_completed = self.stash_ops_completed.saturating_add(1);
+                    Some(WriteOutcome::StashOk(StashOpKind::Push))
+                }
+                GitWriteOp::StashApply { .. } => {
+                    self.stash_ops_completed = self.stash_ops_completed.saturating_add(1);
+                    Some(WriteOutcome::StashOk(StashOpKind::Apply))
+                }
+                GitWriteOp::StashPop { .. } => {
+                    self.stash_ops_completed = self.stash_ops_completed.saturating_add(1);
+                    Some(WriteOutcome::StashOk(StashOpKind::Pop))
+                }
+                GitWriteOp::StashDrop { .. } => {
+                    self.stash_ops_completed = self.stash_ops_completed.saturating_add(1);
+                    Some(WriteOutcome::StashOk(StashOpKind::Drop))
+                }
             },
             Err(GitOpErrorKind::Cancelled) => None,
             Err(err) => Some(WriteOutcome::Failed { op, err }),
         }
+    }
+
+    // ---- リモート同期（T011 / US1 / 単位 #24）-----------------------------------
+
+    /// 明示操作によるリモート同期（Fetch / Pull / Push）の事前検証とジョブ計画を行う（T011）。
+    pub(crate) fn plan_remote_sync(&mut self, kind: RemoteSyncKind, enabled: bool) -> WritePlan {
+        let st = match self.check_ready_with(enabled) {
+            Ok(st) => st,
+            Err((id, text)) => return WritePlan::Notice(id, text),
+        };
+        if self.is_write_busy() {
+            return WritePlan::Notice(NOTICE_I421, I421_TEXT);
+        }
+        match kind {
+            RemoteSyncKind::Fetch => {}
+            RemoteSyncKind::Pull => {
+                if st.branch.detached {
+                    return WritePlan::Notice(NOTICE_I427, I427_TEXT);
+                }
+                if st.has_conflicts_entries() {
+                    return WritePlan::Notice(NOTICE_I416, I416_TEXT);
+                }
+            }
+            RemoteSyncKind::Push => {
+                if st.branch.detached {
+                    return WritePlan::Notice(NOTICE_I427, I427_TEXT);
+                }
+                if st.branch.initial {
+                    return WritePlan::Notice(NOTICE_I428, I428_TEXT);
+                }
+                if st.has_conflicts_entries() {
+                    return WritePlan::Notice(NOTICE_I416, I416_TEXT);
+                }
+            }
+        }
+        let repo_root = st.repo_root.clone();
+        let op = match kind {
+            RemoteSyncKind::Fetch => GitWriteOp::Fetch,
+            RemoteSyncKind::Pull => GitWriteOp::Pull,
+            RemoteSyncKind::Push => GitWriteOp::Push,
+        };
+        self.dispatch_write(repo_root, op)
+    }
+
+    // ---- Stash 状態機械（T014 / US2 / 単位 #24）---------------------------------
+
+    /// Stash 一覧取得（`Job::GitListStashes`）を計画する（T014）。
+    pub(crate) fn plan_list_stashes(&mut self, enabled: bool) -> StashesPlan {
+        let st = match self.check_ready_with(enabled) {
+            Ok(st) => st,
+            Err((id, text)) => return StashesPlan::Notice(id, text),
+        };
+        let repo_root = st.repo_root.clone();
+        if let Some(prev) = self.in_flight_stashes.take() {
+            prev.cancel.store(true, Ordering::Relaxed);
+        }
+        let req = self.next_req();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.in_flight_stashes = Some(InFlightStashes {
+            req_id: req,
+            repo_gen: self.repo_gen,
+            cancel: cancel.clone(),
+        });
+        StashesPlan::Dispatch(Job::GitListStashes {
+            req,
+            repo_gen: self.repo_gen,
+            repo_root,
+            cancel,
+        })
+    }
+
+    /// `Notify::GitStashes` の世代・要求 ID を照合して結果を返す（T014）。
+    pub(crate) fn on_stashes_done(
+        &mut self,
+        req: u64,
+        repo_gen: u64,
+        result: Result<Vec<StashEntry>, GitOpErrorKind>,
+    ) -> Option<Result<Vec<StashEntry>, GitOpErrorKind>> {
+        if repo_gen != self.repo_gen {
+            return None;
+        }
+        let matches = self
+            .in_flight_stashes
+            .as_ref()
+            .is_some_and(|s| s.req_id == req && s.repo_gen == repo_gen);
+        if !matches {
+            return None;
+        }
+        self.in_flight_stashes = None;
+        self.runner_calls = self.runner_calls.saturating_add(1);
+        Some(result)
+    }
+
+    /// Stash オーバーレイ閉鎖時に進行中の Stash 一覧取得をキャンセルする（T014）。
+    pub(crate) fn cancel_stashes(&mut self) {
+        if let Some(s) = self.in_flight_stashes.take() {
+            s.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// 現在の変更を Stash に保存するジョブを計画する（T014）。
+    pub(crate) fn plan_stash_push(&mut self, message: Option<String>, enabled: bool) -> WritePlan {
+        let st = match self.check_ready_with(enabled) {
+            Ok(st) => st,
+            Err((id, text)) => return WritePlan::Notice(id, text),
+        };
+        if self.is_write_busy() {
+            return WritePlan::Notice(NOTICE_I421, I421_TEXT);
+        }
+        if !self.can_save_stash() {
+            return WritePlan::Notice(NOTICE_I422, I422_TEXT);
+        }
+        if st.has_conflicts_entries() {
+            return WritePlan::Notice(NOTICE_I416, I416_TEXT);
+        }
+        let clean_message = match message {
+            None => None,
+            Some(raw) => {
+                if !validate_stash_message(&raw) {
+                    return WritePlan::Notice(NOTICE_I422, I422_TEXT);
+                }
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+        };
+        let repo_root = st.repo_root.clone();
+        self.dispatch_write(
+            repo_root,
+            GitWriteOp::StashPush {
+                message: clean_message,
+            },
+        )
+    }
+
+    /// 指定 Stash を非破壊適用（`git stash apply`）するジョブを計画する（T014）。
+    pub(crate) fn plan_stash_apply(&mut self, stash_ref: &str, enabled: bool) -> WritePlan {
+        let st = match self.check_ready_with(enabled) {
+            Ok(st) => st,
+            Err((id, text)) => return WritePlan::Notice(id, text),
+        };
+        if self.is_write_busy() {
+            return WritePlan::Notice(NOTICE_I421, I421_TEXT);
+        }
+        if !validate_stash_ref(stash_ref) {
+            return WritePlan::Notice(NOTICE_I422, I422_TEXT);
+        }
+        let repo_root = st.repo_root.clone();
+        self.dispatch_write(
+            repo_root,
+            GitWriteOp::StashApply {
+                stash_ref: stash_ref.to_string(),
+            },
+        )
+    }
+
+    /// 指定 Stash をポップ（`git stash pop`）するジョブを計画する（T014）。
+    pub(crate) fn plan_stash_pop(&mut self, stash_ref: &str, enabled: bool) -> WritePlan {
+        let st = match self.check_ready_with(enabled) {
+            Ok(st) => st,
+            Err((id, text)) => return WritePlan::Notice(id, text),
+        };
+        if self.is_write_busy() {
+            return WritePlan::Notice(NOTICE_I421, I421_TEXT);
+        }
+        if !validate_stash_ref(stash_ref) {
+            return WritePlan::Notice(NOTICE_I422, I422_TEXT);
+        }
+        let repo_root = st.repo_root.clone();
+        self.dispatch_write(
+            repo_root,
+            GitWriteOp::StashPop {
+                stash_ref: stash_ref.to_string(),
+            },
+        )
+    }
+
+    /// Stash 削除確認ダイアログ（C-012）開始時の検証と保留対象記録を行う（T014）。
+    pub(crate) fn begin_stash_drop_confirm(
+        &mut self,
+        stash_ref: String,
+        message: String,
+        enabled: bool,
+    ) -> Result<(String, String), (&'static str, &'static str)> {
+        self.check_ready_with(enabled)?;
+        if self.is_write_busy() {
+            return Err((NOTICE_I421, I421_TEXT));
+        }
+        if !validate_stash_ref(&stash_ref) {
+            return Err((NOTICE_I422, I422_TEXT));
+        }
+        self.pending_stash_drop = Some((stash_ref.clone(), message.clone()));
+        Ok((stash_ref, message))
+    }
+
+    /// C-012 承認時に保留中の Stash 削除ジョブを生成する（T014）。
+    pub(crate) fn confirm_stash_drop(&mut self, enabled: bool) -> Option<WritePlan> {
+        let (stash_ref, _message) = self.pending_stash_drop.take()?;
+        let st = match self.check_ready_with(enabled) {
+            Ok(st) => st,
+            Err((id, text)) => return Some(WritePlan::Notice(id, text)),
+        };
+        if self.is_write_busy() {
+            return Some(WritePlan::Notice(NOTICE_I421, I421_TEXT));
+        }
+        if !validate_stash_ref(&stash_ref) {
+            return Some(WritePlan::Notice(NOTICE_I422, I422_TEXT));
+        }
+        let repo_root = st.repo_root.clone();
+        Some(self.dispatch_write(repo_root, GitWriteOp::StashDrop { stash_ref }))
+    }
+
+    /// C-012 キャンセル時に保留中の Stash 削除対象を破棄する（T014）。
+    pub(crate) fn cancel_stash_drop(&mut self) {
+        self.pending_stash_drop = None;
+    }
+
+    // ---- ファイル履歴・コミット差分・Blame 状態機械（T016・T018 / US3・US4 / 単位 #24）----
+
+    /// 通常タブまたは仮想 Git ビュータブから追跡対象 `(source_path, repo_rel)` を解決する。
+    fn resolve_tracked_target(
+        &self,
+        tab: Option<&Tab>,
+        paths: &dyn Paths,
+    ) -> Option<(PathBuf, String)> {
+        let st = self.status.as_ref()?;
+        let ws = self.ws_root.as_deref()?;
+        let tab = tab?;
+
+        if let Some(diff) = &tab.diff_view {
+            if diff.repo_rel.is_empty() {
+                return None;
+            }
+            if let Some(ws_rel) = rel_under(&diff.source_path, ws, paths)
+                && matches!(
+                    st.file_status(&ws_rel),
+                    Some(FileStatus::Untracked | FileStatus::Ignored)
+                )
+            {
+                return None;
+            }
+            return Some((diff.source_path.clone(), diff.repo_rel.clone()));
+        }
+
+        let file_path = tab.path.as_deref()?;
+        let ws_rel = rel_under(file_path, ws, paths)?;
+        if ws_rel.is_empty() {
+            return None;
+        }
+        if matches!(
+            st.file_status(&ws_rel),
+            Some(FileStatus::Untracked | FileStatus::Ignored)
+        ) {
+            return None;
+        }
+        let repo_rel = st.repo_rel_for_ws_rel(&ws_rel);
+        Some((file_path.to_path_buf(), repo_rel))
+    }
+
+    /// オンデマンドのファイル履歴表示（`Ctrl+Alt+H`）を計画する（T016）。
+    pub(crate) fn plan_file_history(
+        &mut self,
+        tab: Option<&Tab>,
+        enabled: bool,
+        paths: &dyn Paths,
+    ) -> UnifiedPlan {
+        let st = match self.check_ready_with(enabled) {
+            Ok(st) => st,
+            Err((id, text)) => return UnifiedPlan::Notice(id, text),
+        };
+        if st.branch.initial {
+            return UnifiedPlan::Notice(NOTICE_I433, I433_TEXT);
+        }
+        let Some((source_path, repo_rel)) = self.resolve_tracked_target(tab, paths) else {
+            return UnifiedPlan::Notice(NOTICE_I433, I433_TEXT);
+        };
+        let repo_root = st.repo_root.clone();
+        let (req, cancel) = self.arm_unified_slot();
+        UnifiedPlan::Dispatch(Job::GitFileHistory {
+            req,
+            repo_gen: self.repo_gen,
+            repo_root,
+            repo_rel,
+            source_path,
+            cancel,
+        })
+    }
+
+    /// `Notify::GitFileHistory` の世代・要求 ID を照合して履歴タブ表示データへ変換する（T016）。
+    pub(crate) fn on_file_history_done(
+        &mut self,
+        req: u64,
+        repo_gen: u64,
+        source_path: PathBuf,
+        repo_rel: String,
+        result: Result<(Vec<FileLogEntry>, bool), GitError>,
+    ) -> Option<HistoryOutcome> {
+        if !self.take_matching_unified(req, repo_gen) {
+            return None;
+        }
+        self.runner_calls = self.runner_calls.saturating_add(1);
+
+        match result {
+            Ok((entries, _)) if entries.is_empty() => {
+                Some(HistoryOutcome::Notice(NOTICE_I433, I433_TEXT))
+            }
+            Ok((entries, truncated)) => {
+                let (text, line_oids) = format_file_history(&repo_rel, &entries, truncated);
+                self.history_opens_completed = self.history_opens_completed.saturating_add(1);
+                Some(HistoryOutcome::OpenHistory {
+                    source_path,
+                    repo_rel,
+                    text,
+                    line_oids,
+                    truncated,
+                })
+            }
+            Err(GitError::Cancelled) => None,
+            Err(_) => Some(HistoryOutcome::Notice(NOTICE_I433, I433_TEXT)),
+        }
+    }
+
+    /// オンデマンドのファイル Blame 表示（`Ctrl+Alt+B`）を計画する（T018）。
+    pub(crate) fn plan_blame(
+        &mut self,
+        tab: Option<&Tab>,
+        enabled: bool,
+        paths: &dyn Paths,
+    ) -> UnifiedPlan {
+        let st = match self.check_ready_with(enabled) {
+            Ok(st) => st,
+            Err((id, text)) => return UnifiedPlan::Notice(id, text),
+        };
+        if st.branch.initial {
+            return UnifiedPlan::Notice(NOTICE_I434, I434_TEXT);
+        }
+        let Some(tab_ref) = tab else {
+            return UnifiedPlan::Notice(NOTICE_I434, I434_TEXT);
+        };
+        let target_line = if let Some(diff) = &tab_ref.diff_view {
+            if diff.scope == DiffScope::Blame {
+                tab_ref.editor.cursor_line_col().0
+            } else {
+                0
+            }
+        } else {
+            if tab_ref.path.is_none() {
+                return UnifiedPlan::Notice(NOTICE_I434, I434_TEXT);
+            }
+            if tab_ref.editor.buffer.len() > MAX_DIFF_FILE_BYTES {
+                return UnifiedPlan::Notice(NOTICE_I407, I407_TEXT);
+            }
+            tab_ref.editor.cursor_line_col().0
+        };
+        let Some((source_path, repo_rel)) = self.resolve_tracked_target(Some(tab_ref), paths)
+        else {
+            return UnifiedPlan::Notice(NOTICE_I434, I434_TEXT);
+        };
+        let repo_root = st.repo_root.clone();
+        let (req, cancel) = self.arm_unified_slot();
+        UnifiedPlan::Dispatch(Job::GitBlame {
+            req,
+            repo_gen: self.repo_gen,
+            repo_root,
+            repo_rel,
+            source_path,
+            target_line,
+            cancel,
+        })
+    }
+
+    /// `Notify::GitBlame` の世代・要求 ID を照合して Blame タブ表示データへ変換する（T018）。
+    pub(crate) fn on_blame_done(
+        &mut self,
+        req: u64,
+        repo_gen: u64,
+        source_path: PathBuf,
+        repo_rel: String,
+        target_line: usize,
+        result: Result<(Vec<BlameLine>, bool), GitError>,
+    ) -> Option<BlameOutcome> {
+        if !self.take_matching_unified(req, repo_gen) {
+            return None;
+        }
+        self.runner_calls = self.runner_calls.saturating_add(1);
+
+        match result {
+            Ok((lines, _)) if lines.is_empty() => {
+                Some(BlameOutcome::Notice(NOTICE_I434, I434_TEXT))
+            }
+            Ok((lines, truncated)) => {
+                let clamped_target = target_line.min(lines.len().saturating_sub(1));
+                let (text, line_oids) = format_blame(&lines, truncated);
+                self.history_opens_completed = self.history_opens_completed.saturating_add(1);
+                Some(BlameOutcome::OpenBlame {
+                    source_path,
+                    repo_rel,
+                    text,
+                    line_oids,
+                    target_line: clamped_target,
+                    truncated,
+                })
+            }
+            Err(GitError::Cancelled) => None,
+            Err(_) => Some(BlameOutcome::Notice(NOTICE_I434, I434_TEXT)),
+        }
+    }
+
+    /// 履歴・Blame タブからの指定コミット差分表示（`Job::GitShowCommitDiff`）を計画する（T016）。
+    pub(crate) fn plan_commit_diff(
+        &mut self,
+        source_path: PathBuf,
+        repo_rel: String,
+        oid: CommitOid,
+        enabled: bool,
+    ) -> UnifiedPlan {
+        let st = match self.check_ready_with(enabled) {
+            Ok(st) => st,
+            Err((id, text)) => return UnifiedPlan::Notice(id, text),
+        };
+        if oid.is_empty() {
+            return UnifiedPlan::Notice(NOTICE_I435, I435_TEXT);
+        }
+        if repo_rel.is_empty() {
+            return UnifiedPlan::Notice(NOTICE_I413, I413_TEXT);
+        }
+        let repo_root = st.repo_root.clone();
+        let (req, cancel) = self.arm_unified_slot();
+        UnifiedPlan::Dispatch(Job::GitShowCommitDiff {
+            req,
+            repo_gen: self.repo_gen,
+            repo_root,
+            repo_rel,
+            source_path,
+            oid,
+            cancel,
+        })
     }
 
     /// 測定用プローブ `GitProbe`（既存呼び出し互換、全 23 フィールド、パス・内容は一切含めない：原則 V）を生成する。
@@ -1922,9 +2550,14 @@ impl GitFlow {
             }
         }
 
-        let (active_is_diff, diff_hunk_count, diff_truncated) = match diff_view {
-            Some(d) => (true, d.hunk_lines.len(), d.truncated),
-            None => (false, 0, false),
+        let (active_is_diff, diff_hunk_count, diff_truncated, active_git_view) = match diff_view {
+            Some(d) => (
+                true,
+                d.hunk_lines.len(),
+                d.truncated,
+                d.scope.probe_view_name(),
+            ),
+            None => (false, 0, false, "none"),
         };
         let active_conflict_count = if enabled {
             active_tab.map_or(0, |t| self.conflicts_for_tab(t).len())
@@ -1976,6 +2609,14 @@ impl GitFlow {
             branch_picker_can_create: false,
             branch_picker_invalid: false,
             status_git_rect: (0.0, 0.0, 0.0, 0.0),
+            remote_ops_completed: self.remote_ops_completed,
+            remote_busy: self.remote_busy,
+            stash_ops_completed: self.stash_ops_completed,
+            stash_picker_open: false,
+            stash_picker_count: 0,
+            stash_picker_can_save: false,
+            history_opens_completed: self.history_opens_completed,
+            active_git_view,
         }
     }
 }
@@ -2069,7 +2710,7 @@ fn rel_under(path: &Path, root: &Path, paths: &dyn Paths) -> Option<String> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use ulide_core::git::{BranchInfo, ChangeKind, DirStatus, FileStatus};
+    use ulide_core::git::{BranchInfo, DirStatus, FileStatus};
     use ulide_platform::fake::FakePaths;
 
     fn sample_status(repo_root: &str, git_dir: &str, ws_prefix: &str) -> RepoStatus {
@@ -2199,6 +2840,14 @@ mod tests {
                 branch_picker_can_create: false,
                 branch_picker_invalid: false,
                 status_git_rect: (0.0, 0.0, 0.0, 0.0),
+                remote_ops_completed: 0,
+                remote_busy: false,
+                stash_ops_completed: 0,
+                stash_picker_open: false,
+                stash_picker_count: 0,
+                stash_picker_can_save: false,
+                history_opens_completed: 0,
+                active_git_view: "none",
             }
         );
     }
@@ -4346,8 +4995,872 @@ mod tests {
             error_cause_text(GitOpErrorKind::IndexLocked),
             GIT_ERR_INDEX_LOCKED
         );
+        assert_eq!(
+            error_cause_text(GitOpErrorKind::NoUpstream),
+            GIT_ERR_NO_UPSTREAM
+        );
+        assert_eq!(
+            error_cause_text(GitOpErrorKind::NoRemote),
+            GIT_ERR_NO_REMOTE
+        );
+        assert_eq!(error_cause_text(GitOpErrorKind::Diverged), GIT_ERR_DIVERGED);
+        assert_eq!(
+            error_cause_text(GitOpErrorKind::NonFastForward),
+            GIT_ERR_NON_FAST_FORWARD
+        );
+        assert_eq!(
+            error_cause_text(GitOpErrorKind::AuthFailed),
+            GIT_ERR_AUTH_FAILED
+        );
+        assert_eq!(
+            error_cause_text(GitOpErrorKind::NetworkError),
+            GIT_ERR_NETWORK
+        );
+        assert_eq!(
+            error_cause_text(GitOpErrorKind::NothingToStash),
+            GIT_ERR_NOTHING_TO_STASH
+        );
+        assert_eq!(
+            error_cause_text(GitOpErrorKind::StashConflict),
+            GIT_ERR_STASH_CONFLICT
+        );
         assert_eq!(error_cause_text(GitOpErrorKind::TimedOut), GIT_ERR_TIMEOUT);
         assert_eq!(error_cause_text(GitOpErrorKind::Cancelled), GIT_ERR_GENERIC);
         assert_eq!(error_cause_text(GitOpErrorKind::Other), GIT_ERR_GENERIC);
+    }
+
+    // ---- 単位 #24（T011・T014・T016・T018）------------------------------------
+
+    #[test]
+    fn remote_sync_plan_prechecks_busy_completion_and_cancel() {
+        let paths = FakePaths::new();
+        let st = sample_status(r"C:\work\repo", r"C:\work\repo\.git", "");
+        let mut flow = active_flow_with_status(&paths, st, r"C:\work\repo");
+
+        // 1) 利用不可チェック（無効 I-403 / ワークスペース未選択 I-404 / 非 Git I-404 / 未導入 I-401）
+        assert!(matches!(
+            flow.plan_remote_sync(RemoteSyncKind::Fetch, false),
+            WritePlan::Notice(NOTICE_I403, I403_TEXT)
+        ));
+        let mut idle = GitFlow::new();
+        assert!(matches!(
+            idle.plan_remote_sync(RemoteSyncKind::Pull, true),
+            WritePlan::Notice(NOTICE_I404, I404_TEXT)
+        ));
+        let req_nr = idle
+            .reset_workspace(Some(PathBuf::from(r"C:\work\plain")), true)
+            .expect("not a repo");
+        let _ = idle.on_status_done(
+            req_nr.repo_gen,
+            false,
+            GitStatusOutcome::NotARepo,
+            1,
+            &paths,
+        );
+        assert!(matches!(
+            idle.plan_remote_sync(RemoteSyncKind::Push, true),
+            WritePlan::Notice(NOTICE_I404, I404_TEXT)
+        ));
+        let req_ni = idle
+            .reset_workspace(Some(PathBuf::from(r"C:\work\nogit")), true)
+            .expect("not installed");
+        let _ = idle.on_status_done(
+            req_ni.repo_gen,
+            false,
+            GitStatusOutcome::NotInstalled,
+            1,
+            &paths,
+        );
+        assert!(matches!(
+            idle.plan_remote_sync(RemoteSyncKind::Fetch, true),
+            WritePlan::Notice(NOTICE_I401, I401_TEXT)
+        ));
+
+        // 2) Fetch / Pull / Push 正常系・排他 I-421・remote_busy・完了カウンタ
+        for (kind, expected_op) in [
+            (RemoteSyncKind::Fetch, GitWriteOp::Fetch),
+            (RemoteSyncKind::Pull, GitWriteOp::Pull),
+            (RemoteSyncKind::Push, GitWriteOp::Push),
+        ] {
+            let WritePlan::Dispatch(Job::GitWrite {
+                req,
+                repo_gen,
+                repo_root,
+                op,
+                ..
+            }) = flow.plan_remote_sync(kind, true)
+            else {
+                panic!("expected Dispatch for {kind:?}");
+            };
+            assert_eq!(repo_root, PathBuf::from(r"C:\work\repo"));
+            assert_eq!(op, expected_op);
+            assert!(flow.is_write_busy());
+            assert!(flow.is_remote_busy());
+            assert!(flow.probe(true, None).remote_busy);
+
+            // 実行中は別リモート同期・書き込みとも I-421 で排他
+            assert!(matches!(
+                flow.plan_remote_sync(RemoteSyncKind::Fetch, true),
+                WritePlan::Notice(NOTICE_I421, I421_TEXT)
+            ));
+            assert!(matches!(
+                flow.plan_stage_repo_rel("src/main.rs"),
+                WritePlan::Notice(NOTICE_I421, I421_TEXT)
+            ));
+
+            // 古い req / 世代は無視し、remote_busy は維持される
+            assert!(
+                flow.apply_write_done(req + 1, repo_gen, op.clone(), Ok(()))
+                    .is_none()
+            );
+            assert!(
+                flow.apply_write_done(req, repo_gen + 1, op.clone(), Ok(()))
+                    .is_none()
+            );
+            assert!(flow.is_remote_busy());
+
+            assert_eq!(
+                flow.apply_write_done(req, repo_gen, op, Ok(())),
+                Some(WriteOutcome::RemoteOk(kind))
+            );
+            assert!(!flow.is_write_busy());
+            assert!(!flow.is_remote_busy());
+        }
+        assert_eq!(flow.remote_ops_completed(), 3);
+        assert_eq!(flow.probe(true, None).remote_ops_completed, 3);
+        assert!(!flow.probe(true, None).remote_busy);
+
+        // 3) 失敗・キャンセルでも remote_busy が解除されカウンタは増えない
+        let WritePlan::Dispatch(Job::GitWrite {
+            req, repo_gen, op, ..
+        }) = flow.plan_remote_sync(RemoteSyncKind::Pull, true)
+        else {
+            panic!("expected Pull");
+        };
+        assert_eq!(
+            flow.apply_write_done(req, repo_gen, op.clone(), Err(GitOpErrorKind::Diverged)),
+            Some(WriteOutcome::Failed {
+                op,
+                err: GitOpErrorKind::Diverged,
+            })
+        );
+        assert!(!flow.is_remote_busy());
+        assert_eq!(flow.remote_ops_completed(), 3);
+
+        let WritePlan::Dispatch(Job::GitWrite {
+            req, repo_gen, op, ..
+        }) = flow.plan_remote_sync(RemoteSyncKind::Push, true)
+        else {
+            panic!("expected Push");
+        };
+        assert!(
+            flow.apply_write_done(req, repo_gen, op, Err(GitOpErrorKind::Cancelled))
+                .is_none()
+        );
+        assert!(!flow.is_remote_busy());
+        assert_eq!(flow.remote_ops_completed(), 3);
+
+        // 4) cancel_all / reset_workspace で進行中リモート操作がキャンセルされ remote_busy も解除
+        let WritePlan::Dispatch(Job::GitWrite { cancel, .. }) =
+            flow.plan_remote_sync(RemoteSyncKind::Fetch, true)
+        else {
+            panic!("expected Fetch");
+        };
+        assert!(flow.is_remote_busy());
+        flow.set_enabled(false);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(!flow.is_remote_busy());
+        assert!(!flow.is_write_busy());
+
+        // 5) Detached HEAD：Pull / Push は I-427、Fetch は許可
+        let mut det_st = sample_status(r"C:\work\det", r"C:\work\det\.git", "");
+        det_st.branch.detached = true;
+        let mut det_flow = active_flow_with_status(&paths, det_st, r"C:\work\det");
+        assert!(matches!(
+            det_flow.plan_remote_sync(RemoteSyncKind::Pull, true),
+            WritePlan::Notice(NOTICE_I427, I427_TEXT)
+        ));
+        assert!(matches!(
+            det_flow.plan_remote_sync(RemoteSyncKind::Push, true),
+            WritePlan::Notice(NOTICE_I427, I427_TEXT)
+        ));
+        assert!(matches!(
+            det_flow.plan_remote_sync(RemoteSyncKind::Fetch, true),
+            WritePlan::Dispatch(Job::GitWrite {
+                op: GitWriteOp::Fetch,
+                ..
+            })
+        ));
+
+        // 6) 初期コミット前：Push は I-428、Fetch / Pull は許可
+        let mut init_st = sample_status(r"C:\work\init", r"C:\work\init\.git", "");
+        init_st.branch.initial = true;
+        let mut init_flow = active_flow_with_status(&paths, init_st, r"C:\work\init");
+        assert!(matches!(
+            init_flow.plan_remote_sync(RemoteSyncKind::Push, true),
+            WritePlan::Notice(NOTICE_I428, I428_TEXT)
+        ));
+        let WritePlan::Dispatch(Job::GitWrite {
+            req, repo_gen, op, ..
+        }) = init_flow.plan_remote_sync(RemoteSyncKind::Fetch, true)
+        else {
+            panic!("expected Fetch on initial repo");
+        };
+        let _ = init_flow.apply_write_done(req, repo_gen, op, Ok(()));
+        assert!(matches!(
+            init_flow.plan_remote_sync(RemoteSyncKind::Pull, true),
+            WritePlan::Dispatch(Job::GitWrite {
+                op: GitWriteOp::Pull,
+                ..
+            })
+        ));
+
+        // 7) 未解決コンフリクトあり：Pull / Push は I-416、Fetch は許可
+        let mut conf_st = sample_status(r"C:\work\conf", r"C:\work\conf\.git", "");
+        conf_st.changes.push(ChangeEntry {
+            section: ChangeSection::Conflict,
+            kind: ChangeKind::Conflict,
+            repo_rel: "src/conf.rs".to_string(),
+            ws_rel: "src/conf.rs".to_string(),
+            is_dir: false,
+            tracked_in_head: false,
+        });
+        let mut conf_flow = active_flow_with_status(&paths, conf_st, r"C:\work\conf");
+        assert!(matches!(
+            conf_flow.plan_remote_sync(RemoteSyncKind::Pull, true),
+            WritePlan::Notice(NOTICE_I416, I416_TEXT)
+        ));
+        assert!(matches!(
+            conf_flow.plan_remote_sync(RemoteSyncKind::Push, true),
+            WritePlan::Notice(NOTICE_I416, I416_TEXT)
+        ));
+        assert!(matches!(
+            conf_flow.plan_remote_sync(RemoteSyncKind::Fetch, true),
+            WritePlan::Dispatch(Job::GitWrite {
+                op: GitWriteOp::Fetch,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn stash_list_push_apply_pop_drop_confirm_and_cancel() {
+        let paths = FakePaths::new();
+
+        // 1) can_save_stash：追跡済み変更ありのみ true、未追跡のみ／クリーン／未初期化は false
+        assert!(!GitFlow::new().can_save_stash());
+
+        let mut untracked_only = sample_status(r"C:\work\repo", r"C:\work\repo\.git", "");
+        untracked_only
+            .changes
+            .retain(|c| c.kind == ChangeKind::Untracked);
+        let mut untracked_flow = active_flow_with_status(&paths, untracked_only, r"C:\work\repo");
+        assert!(!untracked_flow.can_save_stash());
+        assert!(matches!(
+            untracked_flow.plan_stash_push(Some("wip".to_string()), true),
+            WritePlan::Notice(NOTICE_I422, I422_TEXT)
+        ));
+
+        // コンフリクトあり → I-416
+        let mut conf_st = sample_status(r"C:\work\conf", r"C:\work\conf\.git", "");
+        conf_st.changes.push(ChangeEntry {
+            section: ChangeSection::Conflict,
+            kind: ChangeKind::Conflict,
+            repo_rel: "src/conf.rs".to_string(),
+            ws_rel: "src/conf.rs".to_string(),
+            is_dir: false,
+            tracked_in_head: false,
+        });
+        let mut conf_flow = active_flow_with_status(&paths, conf_st, r"C:\work\conf");
+        assert!(conf_flow.can_save_stash());
+        assert!(matches!(
+            conf_flow.plan_stash_push(None, true),
+            WritePlan::Notice(NOTICE_I416, I416_TEXT)
+        ));
+
+        // 2) Stash 一覧取得・前の要求キャンセル・cancel_stashes・世代照合・runner_calls
+        let st = sample_status(r"C:\work\repo", r"C:\work\repo\.git", "");
+        let mut flow = active_flow_with_status(&paths, st, r"C:\work\repo");
+        assert!(flow.can_save_stash());
+        assert!(matches!(
+            flow.plan_list_stashes(false),
+            StashesPlan::Notice(NOTICE_I403, I403_TEXT)
+        ));
+
+        let StashesPlan::Dispatch(Job::GitListStashes {
+            req: s_req1,
+            cancel: s_cancel1,
+            ..
+        }) = flow.plan_list_stashes(true)
+        else {
+            panic!("expected first GitListStashes");
+        };
+        let StashesPlan::Dispatch(Job::GitListStashes {
+            req: s_req2,
+            repo_gen: s_gen2,
+            ..
+        }) = flow.plan_list_stashes(true)
+        else {
+            panic!("expected second GitListStashes");
+        };
+        assert!(s_cancel1.load(Ordering::Relaxed));
+        assert!(flow.on_stashes_done(s_req1, s_gen2, Ok(vec![])).is_none());
+        assert!(
+            flow.on_stashes_done(s_req2, s_gen2 + 1, Ok(vec![]))
+                .is_none()
+        );
+        let entries = vec![StashEntry {
+            reference: "stash@{0}".to_string(),
+            date: "2026-12-18 10:00".to_string(),
+            message: "On main: wip".to_string(),
+        }];
+        assert_eq!(
+            flow.on_stashes_done(s_req2, s_gen2, Ok(entries.clone())),
+            Some(Ok(entries))
+        );
+
+        let StashesPlan::Dispatch(Job::GitListStashes {
+            req: s_req3,
+            repo_gen: s_gen3,
+            cancel: s_cancel3,
+            ..
+        }) = flow.plan_list_stashes(true)
+        else {
+            panic!("expected third GitListStashes");
+        };
+        flow.cancel_stashes();
+        assert!(s_cancel3.load(Ordering::Relaxed));
+        assert!(flow.on_stashes_done(s_req3, s_gen3, Ok(vec![])).is_none());
+
+        // 3) plan_stash_push：メッセージ検証・トリム・完了カウンタ
+        for bad in ["line1\nline2", "a\0b", &"x".repeat(501)] {
+            assert!(matches!(
+                flow.plan_stash_push(Some(bad.to_string()), true),
+                WritePlan::Notice(NOTICE_I422, I422_TEXT)
+            ));
+        }
+        // 空白のみは None に正規化
+        let WritePlan::Dispatch(Job::GitWrite {
+            req, repo_gen, op, ..
+        }) = flow.plan_stash_push(Some("   \t  ".to_string()), true)
+        else {
+            panic!("expected StashPush");
+        };
+        assert_eq!(op, GitWriteOp::StashPush { message: None });
+        assert!(!flow.is_remote_busy());
+        assert!(flow.is_write_busy());
+        assert_eq!(
+            flow.apply_write_done(req, repo_gen, op, Ok(())),
+            Some(WriteOutcome::StashOk(StashOpKind::Push))
+        );
+
+        // 非空メッセージは前後空白除去
+        let WritePlan::Dispatch(Job::GitWrite {
+            req, repo_gen, op, ..
+        }) = flow.plan_stash_push(Some("  save wip  ".to_string()), true)
+        else {
+            panic!("expected StashPush with message");
+        };
+        assert_eq!(
+            op,
+            GitWriteOp::StashPush {
+                message: Some("save wip".to_string())
+            }
+        );
+        assert_eq!(
+            flow.apply_write_done(req, repo_gen, op, Ok(())),
+            Some(WriteOutcome::StashOk(StashOpKind::Push))
+        );
+
+        // 4) Apply / Pop：不正 ref は I-422、正当 ref は Dispatch & 完了カウンタ
+        for bad_ref in ["", "stash@{}", "stash@{abc}", "-p", "HEAD~1"] {
+            assert!(matches!(
+                flow.plan_stash_apply(bad_ref, true),
+                WritePlan::Notice(NOTICE_I422, I422_TEXT)
+            ));
+            assert!(matches!(
+                flow.plan_stash_pop(bad_ref, true),
+                WritePlan::Notice(NOTICE_I422, I422_TEXT)
+            ));
+        }
+        let WritePlan::Dispatch(Job::GitWrite {
+            req, repo_gen, op, ..
+        }) = flow.plan_stash_apply("stash@{0}", true)
+        else {
+            panic!("expected StashApply");
+        };
+        assert_eq!(
+            op,
+            GitWriteOp::StashApply {
+                stash_ref: "stash@{0}".to_string()
+            }
+        );
+        assert_eq!(
+            flow.apply_write_done(req, repo_gen, op, Ok(())),
+            Some(WriteOutcome::StashOk(StashOpKind::Apply))
+        );
+
+        let WritePlan::Dispatch(Job::GitWrite {
+            req, repo_gen, op, ..
+        }) = flow.plan_stash_pop("stash@{1}", true)
+        else {
+            panic!("expected StashPop");
+        };
+        assert_eq!(
+            op,
+            GitWriteOp::StashPop {
+                stash_ref: "stash@{1}".to_string()
+            }
+        );
+        assert_eq!(
+            flow.apply_write_done(req, repo_gen, op, Ok(())),
+            Some(WriteOutcome::StashOk(StashOpKind::Pop))
+        );
+
+        // 5) Drop 確認フロー（不正 ref / キャンセル / 承認・実行 / リセット時の破棄）
+        assert_eq!(
+            flow.begin_stash_drop_confirm("bad".to_string(), "msg".to_string(), true),
+            Err((NOTICE_I422, I422_TEXT))
+        );
+        assert_eq!(
+            flow.begin_stash_drop_confirm("stash@{0}".to_string(), "msg".to_string(), false),
+            Err((NOTICE_I403, I403_TEXT))
+        );
+        assert!(flow.confirm_stash_drop(true).is_none());
+
+        assert_eq!(
+            flow.begin_stash_drop_confirm(
+                "stash@{0}".to_string(),
+                "On main: wip".to_string(),
+                true
+            ),
+            Ok(("stash@{0}".to_string(), "On main: wip".to_string()))
+        );
+        flow.cancel_stash_drop();
+        assert!(flow.confirm_stash_drop(true).is_none());
+
+        assert!(
+            flow.begin_stash_drop_confirm(
+                "stash@{2}".to_string(),
+                "On main: old".to_string(),
+                true
+            )
+            .is_ok()
+        );
+        let Some(WritePlan::Dispatch(Job::GitWrite {
+            req, repo_gen, op, ..
+        })) = flow.confirm_stash_drop(true)
+        else {
+            panic!("expected StashDrop dispatch");
+        };
+        assert_eq!(
+            op,
+            GitWriteOp::StashDrop {
+                stash_ref: "stash@{2}".to_string()
+            }
+        );
+        // 実行中は次の drop 確認開始も I-421
+        assert_eq!(
+            flow.begin_stash_drop_confirm("stash@{0}".to_string(), "m".to_string(), true),
+            Err((NOTICE_I421, I421_TEXT))
+        );
+        assert_eq!(
+            flow.apply_write_done(req, repo_gen, op, Ok(())),
+            Some(WriteOutcome::StashOk(StashOpKind::Drop))
+        );
+        assert_eq!(flow.stash_ops_completed(), 5);
+        assert_eq!(flow.probe(true, None).stash_ops_completed, 5);
+
+        // ワークスペースリセットで pending_stash_drop と in_flight_stashes が解放される
+        assert!(
+            flow.begin_stash_drop_confirm("stash@{0}".to_string(), "m".to_string(), true)
+                .is_ok()
+        );
+        let StashesPlan::Dispatch(Job::GitListStashes { cancel: sc, .. }) =
+            flow.plan_list_stashes(true)
+        else {
+            panic!("expected list stashes");
+        };
+        let _ = flow.reset_workspace(None, true);
+        assert!(sc.load(Ordering::Relaxed));
+        assert!(flow.confirm_stash_drop(true).is_none());
+    }
+
+    #[test]
+    fn file_history_blame_commit_diff_and_probe_view_telemetry() {
+        let paths = FakePaths::new();
+        let st = sample_status(r"C:\work\repo", r"C:\work\repo\.git", "");
+        let mut flow = active_flow_with_status(&paths, st, r"C:\work\repo");
+
+        let clean_tab = make_file_tab(1, r"C:\work\repo\src\clean.rs", "line0\nline1\nline2\n");
+        let untitled_tab = Tab::new_untitled(TabId(2), 1, ulide_core::buffer::Eol::Lf);
+        let outside_tab = make_file_tab(3, r"C:\other\ext.rs", "x\n");
+        let untracked_tab = make_file_tab(4, r"C:\work\repo\notes.txt", "note\n");
+        let ignored_tab = make_file_tab(5, r"C:\work\repo\target\out.log", "log\n");
+        let diff_tab = make_diff_tab(6, r"C:\work\repo\src\main.rs", "src/main.rs", false);
+
+        // 1) plan_file_history：利用不可・対象外・クリーン追跡・仮想タブからの解決
+        assert!(matches!(
+            flow.plan_file_history(Some(&clean_tab), false, &paths),
+            UnifiedPlan::Notice(NOTICE_I403, I403_TEXT)
+        ));
+        for bad_tab in [
+            None,
+            Some(&untitled_tab),
+            Some(&outside_tab),
+            Some(&untracked_tab),
+            Some(&ignored_tab),
+        ] {
+            assert!(matches!(
+                flow.plan_file_history(bad_tab, true, &paths),
+                UnifiedPlan::Notice(NOTICE_I433, I433_TEXT)
+            ));
+        }
+
+        // 初期コミット前は History / Blame とも対象外
+        let mut init_st = sample_status(r"C:\work\init", r"C:\work\init\.git", "");
+        init_st.branch.initial = true;
+        let mut init_flow = active_flow_with_status(&paths, init_st, r"C:\work\init");
+        let init_tab = make_file_tab(10, r"C:\work\init\src\main.rs", "a\n");
+        assert!(matches!(
+            init_flow.plan_file_history(Some(&init_tab), true, &paths),
+            UnifiedPlan::Notice(NOTICE_I433, I433_TEXT)
+        ));
+        assert!(matches!(
+            init_flow.plan_blame(Some(&init_tab), true, &paths),
+            UnifiedPlan::Notice(NOTICE_I434, I434_TEXT)
+        ));
+
+        // クリーン追跡ファイルで History 発行 → 続けて仮想 Diff タブから発行すると前の要求がキャンセルされる
+        let UnifiedPlan::Dispatch(Job::GitFileHistory {
+            req: h_req1,
+            repo_rel: h_rel1,
+            cancel: h_cancel1,
+            ..
+        }) = flow.plan_file_history(Some(&clean_tab), true, &paths)
+        else {
+            panic!("expected GitFileHistory for clean tracked file");
+        };
+        assert_eq!(h_rel1, "src/clean.rs");
+
+        let UnifiedPlan::Dispatch(Job::GitFileHistory {
+            req: h_req2,
+            repo_gen: h_gen2,
+            source_path: h_src2,
+            repo_rel: h_rel2,
+            ..
+        }) = flow.plan_file_history(Some(&diff_tab), true, &paths)
+        else {
+            panic!("expected GitFileHistory from virtual diff tab");
+        };
+        assert!(h_cancel1.load(Ordering::Relaxed));
+        assert_eq!(h_src2, PathBuf::from(r"C:\work\repo\src\main.rs"));
+        assert_eq!(h_rel2, "src/main.rs");
+
+        // 2) on_file_history_done：古い req 無視・空→I-433・成功→OpenHistory・失敗／キャンセル
+        assert!(
+            flow.on_file_history_done(
+                h_req1,
+                h_gen2,
+                h_src2.clone(),
+                h_rel2.clone(),
+                Ok((vec![], false))
+            )
+            .is_none()
+        );
+        let oid1 = CommitOid::parse("1234567890abcdef1234567890abcdef12345678").expect("oid1");
+        let log_entries = vec![FileLogEntry {
+            oid: oid1,
+            short_oid: "12345678".to_string(),
+            date: "2026-12-18".to_string(),
+            author: "Alice".to_string(),
+            subject: "init".to_string(),
+        }];
+        let Some(HistoryOutcome::OpenHistory {
+            source_path,
+            repo_rel,
+            text,
+            line_oids,
+            truncated,
+        }) = flow.on_file_history_done(
+            h_req2,
+            h_gen2,
+            h_src2.clone(),
+            h_rel2.clone(),
+            Ok((log_entries, true)),
+        )
+        else {
+            panic!("expected OpenHistory");
+        };
+        assert_eq!(source_path, h_src2);
+        assert_eq!(repo_rel, "src/main.rs");
+        assert!(truncated);
+        assert_eq!(text.split('\n').count(), line_oids.len());
+        assert_eq!(line_oids[3], oid1);
+        assert_eq!(flow.history_opens_completed(), 1);
+
+        // 空結果 → I-433、キャンセル → None、エラー → I-433
+        let UnifiedPlan::Dispatch(Job::GitFileHistory { req, repo_gen, .. }) =
+            flow.plan_file_history(Some(&clean_tab), true, &paths)
+        else {
+            panic!("expected GitFileHistory");
+        };
+        assert_eq!(
+            flow.on_file_history_done(
+                req,
+                repo_gen,
+                PathBuf::from(r"C:\work\repo\src\clean.rs"),
+                "src/clean.rs".to_string(),
+                Ok((vec![], false)),
+            ),
+            Some(HistoryOutcome::Notice(NOTICE_I433, I433_TEXT))
+        );
+        let UnifiedPlan::Dispatch(Job::GitFileHistory { req, repo_gen, .. }) =
+            flow.plan_file_history(Some(&clean_tab), true, &paths)
+        else {
+            panic!("expected GitFileHistory");
+        };
+        assert!(
+            flow.on_file_history_done(
+                req,
+                repo_gen,
+                PathBuf::from(r"C:\work\repo\src\clean.rs"),
+                "src/clean.rs".to_string(),
+                Err(GitError::Cancelled),
+            )
+            .is_none()
+        );
+        let UnifiedPlan::Dispatch(Job::GitFileHistory { req, repo_gen, .. }) =
+            flow.plan_file_history(Some(&clean_tab), true, &paths)
+        else {
+            panic!("expected GitFileHistory");
+        };
+        assert_eq!(
+            flow.on_file_history_done(
+                req,
+                repo_gen,
+                PathBuf::from(r"C:\work\repo\src\clean.rs"),
+                "src/clean.rs".to_string(),
+                Err(GitError::TimedOut),
+            ),
+            Some(HistoryOutcome::Notice(NOTICE_I433, I433_TEXT))
+        );
+
+        // 3) plan_blame & on_blame_done：対象外・大容量 I-407・カーソル行維持＆クランプ・仮想タブ
+        for bad_tab in [
+            None,
+            Some(&untitled_tab),
+            Some(&outside_tab),
+            Some(&untracked_tab),
+            Some(&ignored_tab),
+        ] {
+            assert!(matches!(
+                flow.plan_blame(bad_tab, true, &paths),
+                UnifiedPlan::Notice(NOTICE_I434, I434_TEXT)
+            ));
+        }
+        let big_tab = make_file_tab(
+            7,
+            r"C:\work\repo\src\big.rs",
+            &"a".repeat(MAX_DIFF_FILE_BYTES + 1),
+        );
+        assert!(matches!(
+            flow.plan_blame(Some(&big_tab), true, &paths),
+            UnifiedPlan::Notice(NOTICE_I407, I407_TEXT)
+        ));
+
+        // 通常タブのカーソルを 2 行目へ移動して Blame 発行
+        let mut cursor_tab =
+            make_file_tab(8, r"C:\work\repo\src\clean.rs", "line0\nline1\nline2\n");
+        let line2_pos = cursor_tab.editor.buffer.line_start(2);
+        cursor_tab.editor.sel = ulide_core::editor::Selection::caret(line2_pos);
+        assert_eq!(cursor_tab.editor.cursor_line_col().0, 2);
+
+        let UnifiedPlan::Dispatch(Job::GitBlame {
+            req: b_req,
+            repo_gen: b_gen,
+            target_line: b_target,
+            ..
+        }) = flow.plan_blame(Some(&cursor_tab), true, &paths)
+        else {
+            panic!("expected GitBlame");
+        };
+        assert_eq!(b_target, 2);
+
+        // 2 行しか返らなければ target_line=2 は 1 へクランプされる
+        let blame_lines = vec![
+            BlameLine {
+                oid: oid1,
+                date: "2026-12-18".to_string(),
+                author: "Alice".to_string(),
+                content: "line0".to_string(),
+            },
+            BlameLine {
+                oid: CommitOid::EMPTY,
+                date: String::new(),
+                author: String::new(),
+                content: "line1".to_string(),
+            },
+        ];
+        let Some(BlameOutcome::OpenBlame {
+            text: blame_text,
+            line_oids: blame_oids,
+            target_line,
+            truncated,
+            ..
+        }) = flow.on_blame_done(
+            b_req,
+            b_gen,
+            PathBuf::from(r"C:\work\repo\src\clean.rs"),
+            "src/clean.rs".to_string(),
+            b_target,
+            Ok((blame_lines, false)),
+        )
+        else {
+            panic!("expected OpenBlame");
+        };
+        assert_eq!(target_line, 1);
+        assert!(!truncated);
+        assert_eq!(blame_oids, vec![oid1, CommitOid::EMPTY]);
+        assert!(blame_text.contains("(未コミット)"));
+        assert_eq!(flow.history_opens_completed(), 2);
+
+        // 仮想 Blame タブからの再 Blame はカーソル行を維持、他仮想タブ（Diff）からは 0 行目
+        let mut blame_tab = Tab::from_git_view(
+            TabId(9),
+            PathBuf::from(r"C:\work\repo\src\clean.rs"),
+            "src/clean.rs".to_string(),
+            DiffScope::Blame,
+            &blame_text,
+            Vec::new(),
+            Vec::new(),
+            blame_oids,
+            false,
+        );
+        let b_pos1 = blame_tab.editor.buffer.line_start(1);
+        blame_tab.editor.sel = ulide_core::editor::Selection::caret(b_pos1);
+        let UnifiedPlan::Dispatch(Job::GitBlame { target_line, .. }) =
+            flow.plan_blame(Some(&blame_tab), true, &paths)
+        else {
+            panic!("expected GitBlame from Blame tab");
+        };
+        assert_eq!(target_line, 1);
+
+        let UnifiedPlan::Dispatch(Job::GitBlame {
+            req,
+            repo_gen,
+            target_line,
+            ..
+        }) = flow.plan_blame(Some(&diff_tab), true, &paths)
+        else {
+            panic!("expected GitBlame from Diff tab");
+        };
+        assert_eq!(target_line, 0);
+        // 空結果 → I-434
+        assert_eq!(
+            flow.on_blame_done(
+                req,
+                repo_gen,
+                PathBuf::from(r"C:\work\repo\src\main.rs"),
+                "src/main.rs".to_string(),
+                0,
+                Ok((vec![], false)),
+            ),
+            Some(BlameOutcome::Notice(NOTICE_I434, I434_TEXT))
+        );
+
+        // History / Blame 仮想タブ上で plan_unified_diff は I-413（非対応スコープ送信防止）
+        assert!(matches!(
+            flow.plan_unified_diff(true, &blame_tab, &paths),
+            UnifiedPlan::Notice(NOTICE_I413, I413_TEXT)
+        ));
+
+        // 4) plan_commit_diff & on_unified_diff_done（DiffScope::Commit のみ history_opens_completed 加算）
+        assert!(matches!(
+            flow.plan_commit_diff(
+                PathBuf::from(r"C:\work\repo\src\main.rs"),
+                "src/main.rs".to_string(),
+                CommitOid::EMPTY,
+                true,
+            ),
+            UnifiedPlan::Notice(NOTICE_I435, I435_TEXT)
+        ));
+        let UnifiedPlan::Dispatch(Job::GitShowCommitDiff {
+            req, repo_gen, oid, ..
+        }) = flow.plan_commit_diff(
+            PathBuf::from(r"C:\work\repo\src\main.rs"),
+            "src/main.rs".to_string(),
+            oid1,
+            true,
+        )
+        else {
+            panic!("expected GitShowCommitDiff");
+        };
+        assert_eq!(oid, oid1);
+        let commit_out = flow.on_unified_diff_done(
+            req,
+            repo_gen,
+            PathBuf::from(r"C:\work\repo\src\main.rs"),
+            "src/main.rs".to_string(),
+            DiffScope::Commit(oid1),
+            false,
+            Ok(UnifiedDiff::Text {
+                text: "@@ -1 +1 @@\n+hi".to_string(),
+                line_kinds: vec![DiffLineKind::Hunk, DiffLineKind::Added],
+                hunk_lines: vec![0],
+                truncated: false,
+            }),
+        );
+        assert!(matches!(
+            commit_out,
+            Some(UnifiedOutcome::OpenDiff {
+                scope: DiffScope::Commit(o),
+                ..
+            }) if o == oid1
+        ));
+        assert_eq!(flow.history_opens_completed(), 3);
+
+        // 5) GitProbe の単位 #24 フィールド（active_git_view の全 5 値・カウンタ）
+        let history_tab = Tab::from_git_view(
+            TabId(11),
+            PathBuf::from(r"C:\work\repo\src\main.rs"),
+            "src/main.rs".to_string(),
+            DiffScope::History,
+            &text,
+            Vec::new(),
+            Vec::new(),
+            line_oids,
+            false,
+        );
+        let commit_tab = make_diff_tab_scoped(
+            12,
+            r"C:\work\repo\src\main.rs",
+            "src/main.rs",
+            DiffScope::Commit(oid1),
+            false,
+        );
+        let p_norm = flow.probe_for_tab(true, Some(&clean_tab));
+        assert_eq!(p_norm.active_git_view, "none");
+        assert_eq!(p_norm.history_opens_completed, 3);
+        assert!(!p_norm.stash_picker_open);
+        assert_eq!(p_norm.stash_picker_count, 0);
+        assert!(!p_norm.stash_picker_can_save);
+
+        assert_eq!(
+            flow.probe_for_tab(true, Some(&diff_tab)).active_git_view,
+            "diff"
+        );
+        assert_eq!(
+            flow.probe_for_tab(true, Some(&history_tab)).active_git_view,
+            "history"
+        );
+        assert_eq!(
+            flow.probe_for_tab(true, Some(&blame_tab)).active_git_view,
+            "blame"
+        );
+        assert_eq!(
+            flow.probe_for_tab(true, Some(&commit_tab)).active_git_view,
+            "commit_diff"
+        );
     }
 }

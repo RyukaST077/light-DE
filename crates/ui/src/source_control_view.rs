@@ -88,6 +88,8 @@ pub enum ScEmptyState {
 pub enum ScAction {
     SwitchToExplorer,
     Refresh,
+    Pull,
+    Push,
     SwitchBranch,
     Commit(String),
     StageFile(String),
@@ -125,6 +127,8 @@ enum ScRow {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HeaderPart {
     Branch,
+    Pull,
+    Push,
     Refresh,
     Explorer,
 }
@@ -377,11 +381,39 @@ impl SourceControlView {
         }
     }
 
-    fn branch_btn_rect(&self) -> RectDip {
+    fn push_btn_rect(&self) -> RectDip {
         let hr = self.header_rect();
         let rf = self.refresh_btn_rect();
+        let w = HEADER_BTN_W.min((rf.x - HEADER_BTN_GAP - hr.x).max(0.0));
+        RectDip {
+            x: (rf.x - HEADER_BTN_GAP - w).max(hr.x),
+            y: rf.y,
+            w,
+            h: rf.h,
+        }
+    }
+
+    fn pull_btn_rect(&self) -> RectDip {
+        let hr = self.header_rect();
+        let ps = self.push_btn_rect();
+        let w = HEADER_BTN_W.min((ps.x - HEADER_BTN_GAP - hr.x).max(0.0));
+        RectDip {
+            x: (ps.x - HEADER_BTN_GAP - w).max(hr.x),
+            y: ps.y,
+            w,
+            h: ps.h,
+        }
+    }
+
+    fn branch_btn_rect(&self) -> RectDip {
+        let hr = self.header_rect();
+        let right_anchor = if self.empty_state == ScEmptyState::Active {
+            self.pull_btn_rect().x
+        } else {
+            self.refresh_btn_rect().x
+        };
         let x = hr.x + 2.0;
-        let w = (rf.x - HEADER_BTN_GAP - x).max(0.0);
+        let w = (right_anchor - HEADER_BTN_GAP - x).max(0.0);
         RectDip {
             x,
             y: hr.y + 1.0,
@@ -574,6 +606,12 @@ impl SourceControlView {
             self.counts = (0, 0, 0);
             self.selected_row = None;
             self.hover_row = None;
+            if matches!(
+                self.hover_header,
+                Some(HeaderPart::Branch | HeaderPart::Pull | HeaderPart::Push)
+            ) {
+                self.hover_header = None;
+            }
             self.hover_commit_btn = false;
             self.scroll_top = 0;
             self.wheel_rem = 0;
@@ -1083,6 +1121,10 @@ impl SourceControlView {
             self.hover_header = Some(HeaderPart::Explorer);
         } else if self.refresh_btn_rect().contains(p) {
             self.hover_header = Some(HeaderPart::Refresh);
+        } else if self.empty_state == ScEmptyState::Active && self.push_btn_rect().contains(p) {
+            self.hover_header = Some(HeaderPart::Push);
+        } else if self.empty_state == ScEmptyState::Active && self.pull_btn_rect().contains(p) {
+            self.hover_header = Some(HeaderPart::Pull);
         } else if self.empty_state == ScEmptyState::Active && self.branch_btn_rect().contains(p) {
             self.hover_header = Some(HeaderPart::Branch);
         } else if self.commit_btn_rect().is_some_and(|r| r.contains(p)) {
@@ -1112,8 +1154,16 @@ impl SourceControlView {
             if self.refresh_btn_rect().contains(p) {
                 return Some(ScAction::Refresh);
             }
-            if self.empty_state == ScEmptyState::Active && self.branch_btn_rect().contains(p) {
-                return Some(ScAction::SwitchBranch);
+            if self.empty_state == ScEmptyState::Active {
+                if self.push_btn_rect().contains(p) {
+                    return Some(ScAction::Push);
+                }
+                if self.pull_btn_rect().contains(p) {
+                    return Some(ScAction::Pull);
+                }
+                if self.branch_btn_rect().contains(p) {
+                    return Some(ScAction::SwitchBranch);
+                }
             }
             return None;
         }
@@ -1296,27 +1346,51 @@ impl SourceControlView {
             }
         }
 
-        // 右：更新（↻）・ツリーへ戻る（←）
-        let draw_icon_btn = |r: &mut dyn Renderer, rect: RectDip, glyph: &str, hovered: bool| {
-            if rect.w <= 0.0 || rect.h <= 0.0 {
-                return;
-            }
-            if hovered {
-                r.fill_rect(rect, theme.chrome_hover);
-            }
-            draw_centered_glyph(r, rect, glyph, theme.chrome_fg);
-        };
+        // 右：プル（↓）・プッシュ（↑）・更新（↻）・ツリーへ戻る（←）
+        let draw_icon_btn =
+            |r: &mut dyn Renderer, rect: RectDip, glyph: &str, hovered: bool, fg: Color| {
+                if rect.w <= 0.0 || rect.h <= 0.0 {
+                    return;
+                }
+                if hovered {
+                    r.fill_rect(rect, theme.chrome_hover);
+                }
+                draw_centered_glyph(r, rect, glyph, fg);
+            };
+        if self.empty_state == ScEmptyState::Active {
+            let sync_fg = if self.busy {
+                theme.line_number
+            } else {
+                theme.chrome_fg
+            };
+            draw_icon_btn(
+                r,
+                self.pull_btn_rect(),
+                "↓",
+                !self.busy && self.hover_header == Some(HeaderPart::Pull),
+                sync_fg,
+            );
+            draw_icon_btn(
+                r,
+                self.push_btn_rect(),
+                "↑",
+                !self.busy && self.hover_header == Some(HeaderPart::Push),
+                sync_fg,
+            );
+        }
         draw_icon_btn(
             r,
             self.refresh_btn_rect(),
             "↻",
             self.hover_header == Some(HeaderPart::Refresh),
+            theme.chrome_fg,
         );
         draw_icon_btn(
             r,
             self.explorer_btn_rect(),
             "←",
             self.hover_header == Some(HeaderPart::Explorer),
+            theme.chrome_fg,
         );
 
         // 下端区切り線
@@ -2358,5 +2432,178 @@ mod tests {
         assert_eq!(v.scroll_top, 0);
         v.capture_lost();
         assert!(v.scroll_drag.is_none());
+    }
+
+    // ---- ヘッダー同期ボタン（Pull / Push）----
+
+    #[test]
+    fn header_pull_push_buttons_active_layout_paint_hover_busy_and_click() {
+        let mut v = SourceControlView::new();
+        v.layout(PANEL);
+        v.set_status("feature/very-long-branch-name".into(), Vec::new());
+
+        // 右端ボタン配置：Branch < Pull < Push < Refresh < Explorer（重なりなし）
+        let br = v.branch_btn_rect();
+        let pull_r = v.pull_btn_rect();
+        let push_r = v.push_btn_rect();
+        let ref_r = v.refresh_btn_rect();
+        let exp_r = v.explorer_btn_rect();
+        assert!(br.right() <= pull_r.x);
+        assert!(pull_r.right() <= push_r.x);
+        assert!(push_r.right() <= ref_r.x);
+        assert!(ref_r.right() <= exp_r.x);
+
+        // 通常状態での描画：↓ と ↑ が chrome_fg で描画される
+        let mut r = RecordingRenderer::new();
+        v.paint(&mut r, &MonoShaper, &LIGHT, true);
+        let texts = drawn_texts(&r);
+        assert!(texts.contains(&"↓"), "{texts:?}");
+        assert!(texts.contains(&"↑"), "{texts:?}");
+        assert!(r.ops.iter().any(|op| matches!(
+            op,
+            DrawOp::DrawText { s, c, .. } if s == "↓" && *c == LIGHT.chrome_fg
+        )));
+        assert!(r.ops.iter().any(|op| matches!(
+            op,
+            DrawOp::DrawText { s, c, .. } if s == "↑" && *c == LIGHT.chrome_fg
+        )));
+
+        // ホバー＆カーソル形状
+        let (pull_x, pull_y) = center(pull_r);
+        let (push_x, push_y) = center(push_r);
+        assert_eq!(
+            v.cursor_at(PointDip {
+                x: pull_x,
+                y: pull_y
+            }),
+            Some(CursorShape::Arrow)
+        );
+        assert_eq!(
+            v.cursor_at(PointDip {
+                x: push_x,
+                y: push_y
+            }),
+            Some(CursorShape::Arrow)
+        );
+        v.on_mouse(
+            &MouseEvent {
+                kind: MouseKind::Move,
+                button: MouseButton::Left,
+                pos: PointDip {
+                    x: pull_x,
+                    y: pull_y,
+                },
+                ctrl: false,
+                shift: false,
+                time_ms: 0,
+            },
+            &MonoShaper,
+        );
+        assert_eq!(v.hover_header, Some(HeaderPart::Pull));
+        let mut r_hover = RecordingRenderer::new();
+        v.paint(&mut r_hover, &MonoShaper, &LIGHT, true);
+        assert!(r_hover.ops.iter().any(|op| matches!(
+            op,
+            DrawOp::FillRect { r, c } if *r == pull_r && *c == LIGHT.chrome_hover
+        )));
+
+        v.on_mouse(
+            &MouseEvent {
+                kind: MouseKind::Move,
+                button: MouseButton::Left,
+                pos: PointDip {
+                    x: push_x,
+                    y: push_y,
+                },
+                ctrl: false,
+                shift: false,
+                time_ms: 1,
+            },
+            &MonoShaper,
+        );
+        assert_eq!(v.hover_header, Some(HeaderPart::Push));
+
+        // クリックで Pull / Push アクション発行
+        assert_eq!(
+            v.on_mouse(&click(pull_x, pull_y), &MonoShaper),
+            Some(ScAction::Pull)
+        );
+        assert_eq!(
+            v.on_mouse(&click(push_x, push_y), &MonoShaper),
+            Some(ScAction::Push)
+        );
+
+        // busy 中：line_number でミュート描画し、ホバー背景は塗らない。クリック時は app 側 I-421 用にアクション発行
+        v.set_busy(true);
+        let mut r_busy = RecordingRenderer::new();
+        v.paint(&mut r_busy, &MonoShaper, &LIGHT, true);
+        assert!(r_busy.ops.iter().any(|op| matches!(
+            op,
+            DrawOp::DrawText { s, c, .. } if s == "↓" && *c == LIGHT.line_number
+        )));
+        assert!(r_busy.ops.iter().any(|op| matches!(
+            op,
+            DrawOp::DrawText { s, c, .. } if s == "↑" && *c == LIGHT.line_number
+        )));
+        assert!(!r_busy.ops.iter().any(|op| matches!(
+            op,
+            DrawOp::FillRect { r, c } if *r == push_r && *c == LIGHT.chrome_hover
+        )));
+        assert_eq!(
+            v.on_mouse(&click(pull_x, pull_y), &MonoShaper),
+            Some(ScAction::Pull)
+        );
+        assert_eq!(
+            v.on_mouse(&click(push_x, push_y), &MonoShaper),
+            Some(ScAction::Push)
+        );
+    }
+
+    #[test]
+    fn header_pull_push_buttons_hidden_and_inactive_outside_active_state() {
+        let mut v = SourceControlView::new();
+        v.layout(PANEL);
+        v.set_status("main".into(), Vec::new());
+        let active_branch_w = v.branch_btn_rect().w;
+        let pull_center = center(v.pull_btn_rect());
+        let push_center = center(v.push_btn_rect());
+
+        for state in [
+            ScEmptyState::NoWorkspace,
+            ScEmptyState::NotARepo,
+            ScEmptyState::NotInstalled,
+            ScEmptyState::Disabled,
+        ] {
+            v.set_empty_state(state);
+
+            // 非 Active ではブランチ領域が Refresh の左まで広がる
+            let br = v.branch_btn_rect();
+            assert!(br.w > active_branch_w, "{state:?}");
+            assert!(br.right() <= v.refresh_btn_rect().x, "{state:?}");
+
+            // ↓ / ↑ は描画されない
+            let mut r = RecordingRenderer::new();
+            v.paint(&mut r, &MonoShaper, &LIGHT, true);
+            let texts = drawn_texts(&r);
+            assert!(!texts.contains(&"↓"), "{state:?}: {texts:?}");
+            assert!(!texts.contains(&"↑"), "{state:?}: {texts:?}");
+
+            // ホバー・クリックしても Pull / Push に反応しない
+            for (x, y) in [pull_center, push_center] {
+                v.on_mouse(
+                    &MouseEvent {
+                        kind: MouseKind::Move,
+                        button: MouseButton::Left,
+                        pos: PointDip { x, y },
+                        ctrl: false,
+                        shift: false,
+                        time_ms: 0,
+                    },
+                    &MonoShaper,
+                );
+                assert_eq!(v.hover_header, None, "{state:?}");
+                assert_eq!(v.on_mouse(&click(x, y), &MonoShaper), None, "{state:?}");
+            }
+        }
     }
 }

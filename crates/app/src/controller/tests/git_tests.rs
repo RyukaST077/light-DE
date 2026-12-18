@@ -2445,3 +2445,714 @@ fn gx52_switch_branch_checkout_conflict_shows_e405_and_preserves_tabs() {
     );
     assert!(h.probe_doc().unwrap().dialog.is_none());
 }
+
+// ---- 単位 #24（リモート同期・Stash・ファイル履歴・Blame：T012 / T015 / T017 / T019） ----
+
+const STATUS_DETACHED: &str = concat!(
+    "# branch.oid 0123456789abcdef\0",
+    "# branch.head (detached)\0",
+    "1 .M N... 100644 100644 100644 1111111 2222222 a.rs\0",
+);
+
+const STATUS_INITIAL: &str = concat!(
+    "# branch.oid (initial)\0",
+    "# branch.head main\0",
+    "? u.rs\0",
+);
+
+const STATUS_UNTRACKED_ONLY: &str = concat!(
+    "# branch.oid 0123456789abcdef\0",
+    "# branch.head main\0",
+    "? u.rs\0",
+);
+
+const STASHES_TWO: &str = concat!(
+    "stash@{0}\t2026-12-18 10:00:00 +0900\tWIP on main: first stash\n",
+    "stash@{1}\t2026-12-17 09:30:00 +0900\tOn dev: second stash\n",
+);
+
+const OID_1: &str = "1111111111111111111111111111111111111111";
+const OID_2: &str = "2222222222222222222222222222222222222222";
+const OID_ZERO: &str = "0000000000000000000000000000000000000000";
+
+const FILE_LOG_TWO: &str = concat!(
+    "1111111111111111111111111111111111111111\t1111111\t2026-12-18\tAlice\tfeat: first commit\n",
+    "2222222222222222222222222222222222222222\t2222222\t2026-12-17\tBob\tfix: older change\n",
+);
+
+const COMMIT_DIFF_SAMPLE: &str = concat!(
+    "commit 1111111111111111111111111111111111111111\n",
+    "--- a/a.rs\n",
+    "+++ b/a.rs\n",
+    "@@ -1,2 +1,3 @@\n",
+    " l0\n",
+    "+added_in_commit\n",
+    " l1\n",
+);
+
+const BLAME_THREE_LINES: &str = concat!(
+    "1111111111111111111111111111111111111111 1 1 1\n",
+    "author Alice\n",
+    "author-time 1766016000\n",
+    "author-tz +0000\n",
+    "filename a.rs\n",
+    "\tl0\n",
+    "0000000000000000000000000000000000000000 2 2 1\n",
+    "author Not Committed Yet\n",
+    "author-time 1766016000\n",
+    "author-tz +0000\n",
+    "filename a.rs\n",
+    "\tl1 uncommitted\n",
+    "2222222222222222222222222222222222222222 3 3 1\n",
+    "author Bob\n",
+    "author-time 1765929600\n",
+    "author-tz +0000\n",
+    "filename a.rs\n",
+    "\tl2 committed\n",
+);
+
+fn is_remote_op(op: &GitOp) -> bool {
+    matches!(op, GitOp::Fetch | GitOp::Pull | GitOp::Push)
+}
+
+#[test]
+fn gx53_remote_sync_zero_unsolicited_calls_and_explicit_fetch_pull_push() {
+    let fetch_gate = Arc::new(AtomicBool::new(false));
+    let gate_clone = Arc::clone(&fetch_gate);
+    let r = FakeGitRunner::with_handler(move |_cwd, op, _t, cancel| match op {
+        GitOp::RevParse => Ok(GitOutput::ok(REPO_REV_PARSE)),
+        GitOp::Status => Ok(GitOutput::ok(STATUS_A_MODIFIED)),
+        GitOp::DiffHead { .. } => Ok(GitOutput::ok(DIFF_TWO_HUNKS)),
+        GitOp::DiffUnifiedHead { .. } => Ok(GitOutput::ok(UNIFIED_TWO_HUNKS)),
+        GitOp::Fetch => {
+            while !gate_clone.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(GitError::Cancelled);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(GitOutput::ok(Vec::new()))
+        }
+        GitOp::Pull | GitOp::Push => Ok(GitOutput::ok(Vec::new())),
+        _ => Ok(GitOutput::ok(Vec::new())),
+    });
+
+    let (mut h, w, fs) = handler_with(&r);
+    fs.put("C:/ws/a.rs", A_TEXT);
+    open_test_workspace(&mut h, &w, WS);
+    wait_git_idle(&mut h, &w);
+    open_file(&mut h, &w, "C:/ws/a.rs");
+    for _ in 0..10 {
+        h.notified(&w);
+    }
+
+    // 1. 起動・ワークスペース開・アイドル中にリモート操作は 0 回
+    assert!(
+        r.calls().iter().all(|(_, op)| !is_remote_op(op)),
+        "unsolicited remote call detected: {:?}",
+        r.calls()
+    );
+    assert_eq!(h.probe_git().unwrap().remote_ops_completed, 0);
+    assert!(!h.probe_git().unwrap().remote_busy);
+
+    // 仮想差分タブを開いておく（Fetch では閉じず、Pull では閉じる）
+    h.dispatch(Command::GitShowDiff, &w);
+    wait(&mut h, &w, |h| {
+        h.state.tabs.active().is_some_and(Tab::is_diff_view)
+    });
+    let diff_id = h.state.tabs.active_id().unwrap();
+
+    // 2. Fetch 実行中: I-423 + remote_busy == true、同時 Push は I-421 で抑止
+    let refreshes_before_fetch = h.probe_git().unwrap().refreshes;
+    h.dispatch(Command::GitFetch, &w);
+    assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_I423));
+    assert_eq!(h.state.shell.notice_text(), Some(messages::I423_FETCHING));
+    assert!(h.probe_git().unwrap().remote_busy);
+
+    h.dispatch(Command::GitPush, &w);
+    assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_I421));
+    assert!(r.calls().iter().all(|(_, op)| *op != GitOp::Push));
+
+    fetch_gate.store(true, Ordering::Relaxed);
+    wait(&mut h, &w, |h| {
+        let p = h.probe_git().unwrap();
+        p.remote_ops_completed == 1 && !p.remote_busy && p.refreshes > refreshes_before_fetch
+    });
+    assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_I424));
+    assert_eq!(h.state.shell.notice_text(), Some(messages::I424_TEXT));
+    assert!(
+        h.state.tabs.get(diff_id).is_some(),
+        "Fetch では差分タブを閉じない"
+    );
+
+    // 3. Pull 実行: I-423 → 完了で I-425、全仮想差分タブ自動クローズ、状態再取得
+    let refreshes_before_pull = h.probe_git().unwrap().refreshes;
+    h.dispatch(Command::GitPull, &w);
+    assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_I423));
+    assert_eq!(h.state.shell.notice_text(), Some(messages::I423_PULLING));
+    wait(&mut h, &w, |h| {
+        let p = h.probe_git().unwrap();
+        p.remote_ops_completed == 2 && !p.remote_busy && p.refreshes > refreshes_before_pull
+    });
+    assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_I425));
+    assert_eq!(h.state.shell.notice_text(), Some(messages::I425_TEXT));
+    assert!(
+        h.state.tabs.iter().all(|t| !t.is_diff_view()),
+        "Pull 完了で全仮想差分タブを閉じる"
+    );
+
+    // 4. Push 実行: I-423 → 完了で I-426、状態再取得
+    let refreshes_before_push = h.probe_git().unwrap().refreshes;
+    h.dispatch(Command::GitPush, &w);
+    assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_I423));
+    assert_eq!(h.state.shell.notice_text(), Some(messages::I423_PUSHING));
+    wait(&mut h, &w, |h| {
+        let p = h.probe_git().unwrap();
+        p.remote_ops_completed == 3 && !p.remote_busy && p.refreshes > refreshes_before_push
+    });
+    assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_I426));
+    assert_eq!(h.state.shell.notice_text(), Some(messages::I426_TEXT));
+}
+
+#[test]
+fn gx54_remote_sync_preconditions_errors_and_sc_header_clicks() {
+    // 1. Detached HEAD: Pull/Push → I-427（外部呼び出し 0）、Fetch は実行可能
+    let r1 = FakeGitRunner::new();
+    r1.set_rev_parse(Ok(GitOutput::ok(REPO_REV_PARSE)));
+    r1.set_status(Ok(GitOutput::ok(STATUS_DETACHED)));
+    let (mut h1, w1, fs1) = handler_with(&r1);
+    fs1.put("C:/ws/a.rs", A_TEXT);
+    open_test_workspace(&mut h1, &w1, WS);
+    wait_git_idle(&mut h1, &w1);
+    r1.clear_calls();
+
+    h1.dispatch(Command::GitPull, &w1);
+    assert_eq!(h1.state.shell.notice_id(), Some(messages::NOTICE_I427));
+    h1.dispatch(Command::GitPush, &w1);
+    assert_eq!(h1.state.shell.notice_id(), Some(messages::NOTICE_I427));
+    assert_eq!(r1.call_count(), 0);
+
+    h1.dispatch(Command::GitFetch, &w1);
+    wait(&mut h1, &w1, |h| {
+        h.probe_git().unwrap().remote_ops_completed == 1
+    });
+    assert_eq!(h1.state.shell.notice_id(), Some(messages::NOTICE_I424));
+
+    // 2. 初期コミット前（initial）: Push → I-428（外部呼び出し 0）
+    let r2 = FakeGitRunner::new();
+    r2.set_rev_parse(Ok(GitOutput::ok(REPO_REV_PARSE)));
+    r2.set_status(Ok(GitOutput::ok(STATUS_INITIAL)));
+    let (mut h2, w2, fs2) = handler_with(&r2);
+    fs2.put("C:/ws/u.rs", "u\n");
+    open_test_workspace(&mut h2, &w2, WS);
+    wait_git_idle(&mut h2, &w2);
+    r2.clear_calls();
+
+    h2.dispatch(Command::GitPush, &w2);
+    assert_eq!(h2.state.shell.notice_id(), Some(messages::NOTICE_I428));
+    assert_eq!(r2.call_count(), 0);
+
+    // 3. Diverged Pull / Auth failed Push → E-407（GIT_REMOTE_ERROR_TAG）
+    let r3 = FakeGitRunner::new();
+    repo_ok(&r3);
+    r3.set_pull_result(git_err_output(
+        128,
+        "fatal: Not possible to fast-forward, aborting.\n",
+    ));
+    r3.set_push_result(git_err_output(
+        128,
+        "fatal: Authentication failed for 'https://example.invalid/repo.git'\n",
+    ));
+    let (mut h3, w3, fs3) = handler_with(&r3);
+    fs3.put("C:/ws/a.rs", A_TEXT);
+    open_test_workspace(&mut h3, &w3, WS);
+    wait_git_idle(&mut h3, &w3);
+
+    h3.dispatch(Command::GitPull, &w3);
+    wait(&mut h3, &w3, |h| {
+        h.probe_doc().unwrap().dialog == Some("E-407")
+    });
+    let req = w3.dialogs.borrow().last().cloned().unwrap();
+    assert_eq!(req.tag(), messages::GIT_REMOTE_ERROR_TAG);
+    if let DialogRequest::Task { spec, .. } = req {
+        assert!(spec.main.contains("プル"), "{}", spec.main);
+        assert!(spec.content.contains(messages::GIT_ERR_DIVERGED));
+    } else {
+        panic!("expected Task dialog");
+    }
+    h3.dialog_done(
+        &w3,
+        messages::GIT_REMOTE_ERROR_TAG,
+        DialogResult::Button(messages::BTN_OK),
+    );
+    assert!(h3.probe_doc().unwrap().dialog.is_none());
+
+    h3.dispatch(Command::GitPush, &w3);
+    wait(&mut h3, &w3, |h| {
+        h.probe_doc().unwrap().dialog == Some("E-407")
+    });
+    let req = w3.dialogs.borrow().last().cloned().unwrap();
+    assert_eq!(req.tag(), messages::GIT_REMOTE_ERROR_TAG);
+    if let DialogRequest::Task { spec, .. } = req {
+        assert!(spec.main.contains("プッシュ"), "{}", spec.main);
+        assert!(spec.content.contains(messages::GIT_ERR_AUTH_FAILED));
+    } else {
+        panic!("expected Task dialog");
+    }
+    h3.dialog_done(
+        &w3,
+        messages::GIT_REMOTE_ERROR_TAG,
+        DialogResult::Button(messages::BTN_OK),
+    );
+    assert!(h3.probe_doc().unwrap().dialog.is_none());
+
+    // 4. ソース管理パネル見出しの Pull / Push ボタンクリック
+    r3.set_pull_result(Ok(GitOutput::ok(Vec::new())));
+    r3.set_push_result(Ok(GitOutput::ok(Vec::new())));
+    h3.dispatch(Command::ViewSourceControl, &w3);
+    let _ = paint_full(&mut h3, &w3);
+    let sc_rect = h3.state.source_control.as_ref().unwrap().rect();
+    let header_y = sc_rect.y + 12.0;
+    let push_x = sc_rect.right() - 65.0;
+    let pull_x = sc_rect.right() - 89.0;
+
+    h3.mouse(&w3, mouse_at(MouseKind::Down, pull_x, header_y, 100));
+    h3.mouse(&w3, mouse_at(MouseKind::Up, pull_x, header_y, 110));
+    wait(&mut h3, &w3, |h| {
+        h.probe_git().unwrap().remote_ops_completed == 1
+    });
+    assert_eq!(h3.state.shell.notice_id(), Some(messages::NOTICE_I425));
+
+    h3.mouse(&w3, mouse_at(MouseKind::Down, push_x, header_y, 200));
+    h3.mouse(&w3, mouse_at(MouseKind::Up, push_x, header_y, 210));
+    wait(&mut h3, &w3, |h| {
+        h.probe_git().unwrap().remote_ops_completed == 2
+    });
+    assert_eq!(h3.state.shell.notice_id(), Some(messages::NOTICE_I426));
+}
+
+#[test]
+fn gx55_stash_picker_mutual_exclusion_save_apply_pop_and_drop_confirm() {
+    let r = FakeGitRunner::new();
+    repo_ok(&r);
+    r.set_unified_diff("a.rs", Ok(GitOutput::ok(UNIFIED_TWO_HUNKS)));
+    r.set_list_branches(Ok(GitOutput::ok(BRANCHES_DEFAULT)));
+    r.set_list_stashes(Ok(GitOutput::ok(STASHES_TWO)));
+
+    let (mut h, w, fs) = handler_with(&r);
+    fs.put("C:/ws/a.rs", A_TEXT);
+    open_test_workspace(&mut h, &w, WS);
+    wait_git_idle(&mut h, &w);
+    open_file(&mut h, &w, "C:/ws/a.rs");
+
+    // 1. BranchPicker と StashPicker の排他開閉
+    h.dispatch(Command::GitSwitchBranch, &w);
+    assert!(h.state.branch_picker.is_some());
+    h.dispatch(Command::GitStash, &w);
+    assert!(h.state.branch_picker.is_none());
+    assert!(h.state.stash_picker.is_some());
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().stash_picker_count == 2
+    });
+    let p = h.probe_git().unwrap();
+    assert!(p.stash_picker_open);
+    assert!(p.stash_picker_can_save);
+    let _ = paint_full(&mut h, &w);
+
+    // BranchPicker を開くと StashPicker が閉じる
+    h.dispatch(Command::GitSwitchBranch, &w);
+    assert!(h.state.stash_picker.is_none());
+    assert!(h.state.branch_picker.is_some());
+    assert!(h.key_down(&w, key(0x1B, false, false)));
+    assert!(h.state.branch_picker.is_none());
+
+    // 2. 仮想差分タブを開いた状態でメッセージ付き Stash 保存 → I-429・差分タブ自動クローズ
+    h.dispatch(Command::GitShowDiff, &w);
+    wait(&mut h, &w, |h| {
+        h.state.tabs.active().is_some_and(Tab::is_diff_view)
+    });
+    h.dispatch(Command::GitStash, &w);
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().stash_picker_count == 2
+    });
+    h.char_input(&w, "wip: test");
+    assert!(h.key_down(&w, key(0x0D, false, false))); // Enter on save row
+    assert!(h.state.stash_picker.is_none());
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().stash_ops_completed == 1
+    });
+    assert!(r.calls().iter().any(|(_, op)| *op
+        == GitOp::StashPush {
+            message: Some("wip: test".to_owned())
+        }));
+    assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_I429));
+    assert!(h.state.tabs.iter().all(|t| !t.is_diff_view()));
+
+    // 3. Stash Apply（Down で stash@{0} を選択して Enter）→ I-430
+    h.dispatch(Command::GitStash, &w);
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().stash_picker_count == 2
+    });
+    assert!(h.key_down(&w, key(0x28, false, false))); // Down -> stash@{0}
+    assert!(h.key_down(&w, key(0x0D, false, false))); // Enter -> Apply
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().stash_ops_completed == 2
+    });
+    assert!(r.calls().iter().any(|(_, op)| *op
+        == GitOp::StashApply {
+            stash_ref: "stash@{0}".to_owned()
+        }));
+    assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_I430));
+
+    // 4. Stash Pop（Down で stash@{0} を選択して Shift+Enter）→ I-431
+    h.dispatch(Command::GitStash, &w);
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().stash_picker_count == 2
+    });
+    assert!(h.key_down(&w, key(0x28, false, false))); // Down -> stash@{0}
+    let mut shift_enter = key(0x0D, false, false);
+    shift_enter.shift = true;
+    assert!(h.key_down(&w, shift_enter)); // Shift+Enter -> Pop
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().stash_ops_completed == 3
+    });
+    assert!(r.calls().iter().any(|(_, op)| *op
+        == GitOp::StashPop {
+            stash_ref: "stash@{0}".to_owned()
+        }));
+    assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_I431));
+
+    // 5. Stash Drop（stash@{1} で Delete）→ C-012 キャンセルで無削除、承認で StashDrop + I-432
+    h.dispatch(Command::GitStash, &w);
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().stash_picker_count == 2
+    });
+    assert!(h.key_down(&w, key(0x28, false, false))); // stash@{0}
+    assert!(h.key_down(&w, key(0x28, false, false))); // stash@{1}
+    assert!(h.key_down(&w, key(0x2E, false, false))); // Delete -> C-012
+    assert_eq!(h.probe_doc().unwrap().dialog, Some("C-012"));
+    let req = w.dialogs.borrow().last().cloned().unwrap();
+    assert_eq!(req.tag(), messages::GIT_STASH_CONFIRM_TAG);
+    if let DialogRequest::Task { spec, .. } = req {
+        assert_eq!(spec.default, messages::BTN_CANCEL);
+        assert!(spec.main.contains("stash@{1}"));
+    } else {
+        panic!("expected Task dialog");
+    }
+    h.dialog_done(
+        &w,
+        messages::GIT_STASH_CONFIRM_TAG,
+        DialogResult::Button(messages::BTN_CANCEL),
+    );
+    assert!(
+        r.calls()
+            .iter()
+            .all(|(_, op)| !matches!(op, GitOp::StashDrop { .. }))
+    );
+
+    h.dispatch(Command::GitStash, &w);
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().stash_picker_count == 2
+    });
+    assert!(h.key_down(&w, key(0x28, false, false)));
+    assert!(h.key_down(&w, key(0x28, false, false)));
+    assert!(h.key_down(&w, key(0x2E, false, false)));
+    h.dialog_done(
+        &w,
+        messages::GIT_STASH_CONFIRM_TAG,
+        DialogResult::Button(messages::BTN_GIT_STASH_DROP),
+    );
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().stash_ops_completed == 4
+    });
+    assert!(r.calls().iter().any(|(_, op)| *op
+        == GitOp::StashDrop {
+            stash_ref: "stash@{1}".to_owned()
+        }));
+    assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_I432));
+}
+
+#[test]
+fn gx56_stash_errors_and_preconditions() {
+    // 1. 非 Git フォルダ → I-404、オーバーレイは開かない
+    let r1 = FakeGitRunner::new();
+    let (mut h1, w1, fs1) = handler_with(&r1);
+    fs1.put("C:/ws/a.rs", A_TEXT);
+    open_test_workspace(&mut h1, &w1, WS);
+    wait(&mut h1, &w1, |_| r1.call_count() >= 1);
+    for _ in 0..10 {
+        h1.notified(&w1);
+    }
+    h1.dispatch(Command::GitStash, &w1);
+    assert_eq!(h1.state.shell.notice_id(), Some(messages::NOTICE_I404));
+    assert!(h1.state.stash_picker.is_none());
+
+    // 2. 未追跡ファイルのみ（追跡済み変更 0 件）→ stash_picker_can_save == false、保存要求は I-422
+    let r2 = FakeGitRunner::new();
+    r2.set_rev_parse(Ok(GitOutput::ok(REPO_REV_PARSE)));
+    r2.set_status(Ok(GitOutput::ok(STATUS_UNTRACKED_ONLY)));
+    r2.set_list_stashes(Ok(GitOutput::ok(STASHES_TWO)));
+    let (mut h2, w2, fs2) = handler_with(&r2);
+    fs2.put("C:/ws/u.rs", "u\n");
+    open_test_workspace(&mut h2, &w2, WS);
+    wait_git_idle(&mut h2, &w2);
+
+    h2.dispatch(Command::GitStash, &w2);
+    wait(&mut h2, &w2, |h| {
+        h.probe_git().unwrap().stash_picker_count == 2
+    });
+    assert!(!h2.probe_git().unwrap().stash_picker_can_save);
+    assert!(h2.key_down(&w2, key(0x1B, false, false)));
+    assert!(matches!(
+        h2.state.git.plan_stash_push(None, true),
+        crate::git_flow::WritePlan::Notice(messages::NOTICE_I422, _)
+    ));
+
+    // 3. Stash Apply 競合失敗 → E-408（GIT_STASH_ERROR_TAG）+ 即時状態再取得
+    r2.set_stash_apply_result(
+        "stash@{0}",
+        git_err_output(1, "CONFLICT (content): Merge conflict in a.rs\n"),
+    );
+    let refreshes_before = h2.probe_git().unwrap().refreshes;
+    h2.dispatch(Command::GitStash, &w2);
+    wait(&mut h2, &w2, |h| {
+        h.probe_git().unwrap().stash_picker_count == 2
+    });
+    assert!(h2.key_down(&w2, key(0x0D, false, false))); // can_save == false なので先頭が stash@{0}
+    wait(&mut h2, &w2, |h| {
+        h.probe_doc().unwrap().dialog == Some("E-408")
+            && h.probe_git().unwrap().refreshes > refreshes_before
+    });
+    let req = w2.dialogs.borrow().last().cloned().unwrap();
+    assert_eq!(req.tag(), messages::GIT_STASH_ERROR_TAG);
+    if let DialogRequest::Task { spec, .. } = req {
+        assert!(spec.content.contains(messages::GIT_ERR_STASH_CONFLICT));
+    } else {
+        panic!("expected Task dialog");
+    }
+    h2.dialog_done(
+        &w2,
+        messages::GIT_STASH_ERROR_TAG,
+        DialogResult::Button(messages::BTN_OK),
+    );
+    assert!(h2.probe_doc().unwrap().dialog.is_none());
+}
+
+#[test]
+fn gx57_file_history_dedup_commit_drilldown_and_ineligible() {
+    // 1. 非 Git フォルダ → I-404
+    let r_ng = FakeGitRunner::new();
+    let (mut h_ng, w_ng, fs_ng) = handler_with(&r_ng);
+    fs_ng.put("C:/ws/a.rs", A_TEXT);
+    open_test_workspace(&mut h_ng, &w_ng, WS);
+    wait(&mut h_ng, &w_ng, |_| r_ng.call_count() >= 1);
+    for _ in 0..10 {
+        h_ng.notified(&w_ng);
+    }
+    h_ng.dispatch(Command::GitFileHistory, &w_ng);
+    assert_eq!(h_ng.state.shell.notice_id(), Some(messages::NOTICE_I404));
+
+    // 2. Git リポジトリ: 無題・未追跡 → I-433、追跡済み a.rs → 履歴タブ開・重複排除・コミット差分遷移
+    let r = FakeGitRunner::new();
+    repo_ok(&r);
+    r.set_file_log("a.rs", Ok(GitOutput::ok(FILE_LOG_TWO)));
+    r.set_commit_diff(OID_1, "a.rs", Ok(GitOutput::ok(COMMIT_DIFF_SAMPLE)));
+    r.set_commit_diff(OID_2, "a.rs", Ok(GitOutput::ok(COMMIT_DIFF_SAMPLE)));
+
+    let (mut h, w, fs) = handler_with(&r);
+    fs.put("C:/ws/a.rs", A_TEXT);
+    fs.put("C:/ws/u.rs", "u\n");
+    open_test_workspace(&mut h, &w, WS);
+    wait_git_idle(&mut h, &w);
+
+    // 無題タブ → I-433
+    h.dispatch(Command::GitFileHistory, &w);
+    assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_I433));
+
+    // 未追跡ファイル u.rs → I-433
+    open_file(&mut h, &w, "C:/ws/u.rs");
+    h.dispatch(Command::GitFileHistory, &w);
+    assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_I433));
+
+    // 追跡済みファイル a.rs で Ctrl+Alt+H → 「a.rs（履歴）」タブを開く
+    open_file(&mut h, &w, "C:/ws/a.rs");
+    h.state.shell.set_focus(Area::Editor);
+    let mut ctrl_alt_h = key(ulide_ui::keymap::vk::H, true, false);
+    ctrl_alt_h.alt = true;
+    assert!(h.key_down(&w, ctrl_alt_h));
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().active_git_view == "history"
+    });
+    let hist_id = h.state.tabs.active_id().unwrap();
+    assert_eq!(h.probe_doc().unwrap().name, "a.rs（履歴）");
+    assert_eq!(h.probe_git().unwrap().history_opens_completed, 1);
+    let tab_count_after_first = h.state.tabs.len();
+
+    // 再実行しても既存履歴タブを上書き再利用（重複生成しない）
+    h.dispatch(Command::GitFileHistory, &w);
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().history_opens_completed == 2
+    });
+    assert_eq!(h.state.tabs.active_id(), Some(hist_id));
+    assert_eq!(h.state.tabs.len(), tab_count_after_first);
+
+    // 先頭ヘッダ行（OID 空）で Enter → I-435（ShowCommitDiff 発行なし）
+    assert!(h.key_down(&w, key(0x0D, false, false)));
+    assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_I435));
+    assert!(
+        r.calls()
+            .iter()
+            .all(|(_, op)| !matches!(op, GitOp::ShowCommitDiff { .. }))
+    );
+
+    // 1 件目のコミット行（3 行目）へ移動して Enter → コミット差分タブ「a.rs（11111111）」を開く
+    h.edit(
+        EditCmd::GotoLine {
+            line: 3,
+            col: Some(0),
+        },
+        &w,
+    );
+    assert!(h.key_down(&w, key(0x0D, false, false)));
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().active_git_view == "commit_diff"
+    });
+    assert_eq!(h.probe_doc().unwrap().name, "a.rs（11111111）");
+    assert!(r.calls().iter().any(|(_, op)| *op
+        == GitOp::ShowCommitDiff {
+            oid: OID_1.to_owned(),
+            repo_rel: "a.rs".to_owned(),
+        }));
+
+    // 履歴タブへ戻り、2 件目のコミット行（4 行目）を左ダブルクリックしてもコミット差分が開く
+    h.dispatch(Command::TabActivate(hist_id.0), &w);
+    let _ = paint_full(&mut h, &w);
+    let ep = h.probe(1).unwrap();
+    let click_x = ep.text_left + 16.0;
+    let click_y = ep.text_top + 4.0 * ep.line_h + ep.line_h * 0.5;
+    h.mouse(&w, mouse_at(MouseKind::DoubleClick, click_x, click_y, 300));
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().active_git_view == "commit_diff"
+    });
+    assert_eq!(h.probe_doc().unwrap().name, "a.rs（22222222）");
+}
+
+#[test]
+fn gx58_blame_preserves_cursor_line_drilldown_workspace_switch_and_term_only() {
+    let r = FakeGitRunner::new();
+    repo_ok(&r);
+    r.set_file_log("a.rs", Ok(GitOutput::ok(FILE_LOG_TWO)));
+    r.set_blame("a.rs", Ok(GitOutput::ok(BLAME_THREE_LINES)));
+    r.set_commit_diff(OID_2, "a.rs", Ok(GitOutput::ok(COMMIT_DIFF_SAMPLE)));
+    r.set_list_stashes(Ok(GitOutput::ok(STASHES_TWO)));
+
+    let (mut h, w, fs) = handler_with(&r);
+    fs.put("C:/ws/a.rs", A_TEXT);
+    fs.put("C:/ws2/b.rs", "b\n");
+    open_test_workspace(&mut h, &w, WS);
+    wait_git_idle(&mut h, &w);
+    open_file(&mut h, &w, "C:/ws/a.rs");
+
+    // 1. 履歴タブも 1 つ開いておく（ワークスペース切替で全仮想タブが閉じる検証用）
+    h.dispatch(Command::GitFileHistory, &w);
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().active_git_view == "history"
+    });
+
+    // 元ファイル a.rs の 2 行目（0 始まり）にカーソルを置いて Ctrl+Alt+B → Blame タブが開き 2 行目に位置づく
+    let a_id = h.state.tabs.iter().find(|t| t.path.is_some()).unwrap().id;
+    h.dispatch(Command::TabActivate(a_id.0), &w);
+    h.state.shell.set_focus(Area::Editor);
+    h.edit(
+        EditCmd::GotoLine {
+            line: 2,
+            col: Some(0),
+        },
+        &w,
+    );
+    let mut ctrl_alt_b = key(ulide_ui::keymap::vk::B, true, false);
+    ctrl_alt_b.alt = true;
+    assert!(h.key_down(&w, ctrl_alt_b));
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().active_git_view == "blame"
+    });
+    let blame_id = h.state.tabs.active_id().unwrap();
+    assert_eq!(h.probe_doc().unwrap().name, "a.rs（Blame）");
+    assert_eq!(
+        h.state.tabs.active().unwrap().editor.cursor_line_col().0,
+        2,
+        "元ファイルのカーソル行を維持する"
+    );
+
+    // 2. コミット済み行（2 行目: OID_2）で Enter → コミット差分タブを開く
+    assert!(h.key_down(&w, key(0x0D, false, false)));
+    wait(&mut h, &w, |h| {
+        h.probe_git().unwrap().active_git_view == "commit_diff"
+    });
+    assert_eq!(h.probe_doc().unwrap().name, "a.rs（22222222）");
+
+    // 3. Blame タブの未コミット行（1 行目: OID_ZERO）で Enter → I-435
+    h.dispatch(Command::TabActivate(blame_id.0), &w);
+    h.edit(
+        EditCmd::GotoLine {
+            line: 1,
+            col: Some(0),
+        },
+        &w,
+    );
+    assert!(h.key_down(&w, key(0x0D, false, false)));
+    assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_I435));
+    assert!(r.calls().iter().all(|(_, op)| *op
+        != GitOp::ShowCommitDiff {
+            oid: OID_ZERO.to_owned(),
+            repo_rel: "a.rs".to_owned(),
+        }));
+
+    // 4. StashPicker と履歴・Blame・コミット差分タブが開いた状態でワークスペース切替 → すべて閉じる
+    h.dispatch(Command::GitStash, &w);
+    assert!(h.state.stash_picker.is_some());
+    assert_eq!(h.state.tabs.iter().filter(|t| t.is_diff_view()).count(), 3);
+    open_test_workspace(&mut h, &w, WS2);
+    assert!(h.state.stash_picker.is_none());
+    assert!(
+        h.state.tabs.iter().all(|t| !t.is_diff_view()),
+        "ワークスペース切替で履歴・Blame・コミット差分タブをすべて閉じる"
+    );
+
+    // 5. ターミナル専用ウィンドウ（SCR-019）は単位 #24 の全コマンド・ショートカットを無視する
+    let r_term = FakeGitRunner::new();
+    repo_ok(&r_term);
+    let fs_term = Arc::new(FakeFs::new());
+    let mut h_term = AppHandler::new(
+        &LIGHT,
+        fs_term.clone(),
+        Arc::new(FakePaths::new()),
+        Arc::new(FakeRecycle::new(fs_term)),
+    )
+    .with_git_runner(Arc::new(r_term.clone()))
+    .with_terminal_window(PathBuf::from(WS));
+    let w_term = FakeWindow::default();
+    for cmd in [
+        Command::GitFetch,
+        Command::GitPull,
+        Command::GitPush,
+        Command::GitStash,
+        Command::GitFileHistory,
+        Command::GitBlame,
+    ] {
+        h_term.dispatch(cmd, &w_term);
+    }
+    let mut k_h = key(ulide_ui::keymap::vk::H, true, false);
+    k_h.alt = true;
+    let _ = h_term.key_down(&w_term, k_h);
+    let mut k_b = key(ulide_ui::keymap::vk::B, true, false);
+    k_b.alt = true;
+    let _ = h_term.key_down(&w_term, k_b);
+    h_term.notified(&w_term);
+    assert_eq!(r_term.call_count(), 0);
+    assert!(h_term.state.stash_picker.is_none());
+    assert!(w_term.dialogs.borrow().is_empty());
+    assert!(h_term.state.shell.notice_id().is_none());
+    let p_term = h_term.probe_git().unwrap();
+    assert!(!p_term.enabled && !p_term.stash_picker_open && p_term.active_git_view == "none");
+}

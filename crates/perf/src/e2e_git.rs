@@ -1,4 +1,4 @@
-//! `ulide-perf e2e --only git`：E359〜E398（単位 #21 E359〜E374・単位 #22 E375〜E386・単位 #23 E387〜E398、contracts/perf-cli.md §2）。
+//! `ulide-perf e2e --only git`：E359〜E410（単位 #21 E359〜E374・単位 #22 E375〜E386・単位 #23 E387〜E398・単位 #24 E399〜E410、contracts/perf-cli.md §2）。
 //!
 //! 実 Release の IDE を `ULIDE_PERF_WORKSPACE` で開き、probe の `git`（`GitInfo`）・`notice`・`tree`・画面の色で判定する。
 //! 準備のリポジトリは本物の `git` CLI で一時フォルダに作り（`std::env::temp_dir()` の下：`target\` は本リポジトリの中なので
@@ -29,13 +29,14 @@ use crate::probe::{Full, GitInfo, ProbeWindow, fnv1a};
 use crate::proc::{self, Ide};
 use crate::settings_guard::{APP_DIR, SettingsFile};
 
-/// この群のステップ（40 個：単位 #21 E359〜E374 ＋ 単位 #22 E375〜E386 ＋ 単位 #23 E387〜E398）
+/// この群のステップ（52 個：単位 #21 E359〜E374 ＋ 単位 #22 E375〜E386 ＋ 単位 #23 E387〜E398 ＋ 単位 #24 E399〜E410）
 #[allow(dead_code)] // 単体テストが番号を確かめる
-pub const STEP_IDS: [&str; 40] = [
+pub const STEP_IDS: [&str; 52] = [
     "E359", "E360", "E361", "E362", "E363", "E364", "E365", "E366", "E367", "E368", "E369", "E370",
     "E371", "E372", "E373", "E374", "E375", "E376", "E377", "E378", "E379", "E380", "E381", "E382",
     "E383", "E384", "E385", "E386", "E387", "E388", "E389", "E390", "E391", "E392", "E393", "E394",
-    "E395", "E396", "E397", "E398",
+    "E395", "E396", "E397", "E398", "E399", "E400", "E401", "E402", "E403", "E404", "E405", "E406",
+    "E407", "E408", "E409", "E410",
 ];
 
 /// 自動更新の上限（spec SC：保存・外部操作から 2 秒）
@@ -160,6 +161,30 @@ impl GEnv {
         self.git(&d, &["add", "-A"])?;
         self.git(&d, &["commit", "-q", "-m", "init"])?;
         Ok(d)
+    }
+
+    /// リポジトリのローカル設定に試験用コミット者・署名無効を設定する（IDE からの commit / stash push 用）。
+    fn set_identity(&self, dir: &Path) -> Result<(), String> {
+        self.git(dir, &["config", "user.name", "ulide-e2e"])?;
+        self.git(dir, &["config", "user.email", "e2e@example.invalid"])?;
+        self.git(dir, &["config", "commit.gpgsign", "false"])?;
+        Ok(())
+    }
+
+    /// ローカル bare リモート・追跡設定済みワークスペース・別クローン（`other`）を作成する。
+    fn bare_pair(&self, prefix: &str) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+        let work = self.std_repo(prefix)?;
+        let remote = self.dir(&format!("{prefix}-remote.git"));
+        fs::create_dir_all(&remote).map_err(|x| format!("create remote: {x}"))?;
+        self.git(&remote, &["init", "-q", "--bare", "-b", "main"])?;
+        let rs = remote.to_string_lossy().into_owned();
+        self.git(&work, &["remote", "add", "origin", &rs])?;
+        self.git(&work, &["push", "-q", "-u", "origin", "main"])?;
+        let other = self.dir(&format!("{prefix}-other"));
+        let os = other.to_string_lossy().into_owned();
+        self.git(&self.root, &["clone", "-q", &rs, &os])?;
+        self.git(&other, &["config", "core.autocrlf", "false"])?;
+        Ok((work, remote, other))
     }
 }
 
@@ -441,9 +466,33 @@ fn ctrl_shift_e(ed: &Ed) -> Result<(), String> {
     Ok(())
 }
 
+const CTRL_ALT: Mods = Mods {
+    ctrl: true,
+    shift: false,
+    alt: true,
+};
+
 fn ctrl_shift_b(ed: &Ed) -> Result<(), String> {
     ed.fg()?;
     input::chord(Mods::CTRL_SHIFT, VK_B);
+    Ok(())
+}
+
+fn ctrl_alt_h(ed: &Ed) -> Result<(), String> {
+    ed.fg()?;
+    input::chord(CTRL_ALT, VK_H);
+    Ok(())
+}
+
+fn ctrl_alt_b(ed: &Ed) -> Result<(), String> {
+    ed.fg()?;
+    input::chord(CTRL_ALT, VK_B);
+    Ok(())
+}
+
+fn shift_enter(ed: &Ed) -> Result<(), String> {
+    ed.fg()?;
+    input::chord(Mods::SHIFT, VK_RETURN);
     Ok(())
 }
 
@@ -476,6 +525,24 @@ fn confirm_c011(ed: &Ed) -> Result<(), String> {
         dialog::Answer::Enter.send(&ed.ide);
     }
     ed.wait("dialog C-011 closed", WAIT_MS, |f| f.dialog.is_none())
+        .map(|_| ())
+}
+
+/// C-012（Stash 削除確認）を待ち、［削除する(D)］で承認して閉じるまで待つ。
+fn confirm_c012(ed: &Ed) -> Result<(), String> {
+    ed.wait("dialog C-012", WAIT_MS, |f| f.dialog_is("C-012"))?;
+    sleep(Duration::from_millis(150));
+    if alt_key_is_free(VK_D) {
+        dialog::Answer::Alt(VK_D).send(&ed.ide);
+    } else {
+        if let Some(td) = dialog::task_dialog(&ed.ide) {
+            input::ensure_foreground(td);
+        }
+        input::tap(VK_TAB);
+        sleep(Duration::from_millis(100));
+        dialog::Answer::Enter.send(&ed.ide);
+    }
+    ed.wait("dialog C-012 closed", WAIT_MS, |f| f.dialog.is_none())
         .map(|_| ())
 }
 
@@ -3061,6 +3128,850 @@ fn e398(g: &G) -> R {
 }
 
 // ---------------------------------------------------------------------------------------------
+// 単位 #24（T022〜T025）：E399〜E410（リモート同期・Stash・履歴・Blame）
+
+/// E399（US1）：明示フェッチ（`Alt+G F`）と起動時自動リモート通信 0 の検証
+fn e399(g: &G) -> R {
+    let e = g.env;
+    let (work, _remote, other) = e.bare_pair("e399")?;
+    // 別クローンから 1 コミット push し、work が behind=1 となる状態をローカル bare 上に作る
+    put(&other, "remote.txt", "from remote\n")?;
+    e.git(&other, &["add", "remote.txt"])?;
+    e.git(&other, &["commit", "-q", "-m", "remote commit"])?;
+    e.git(&other, &["push", "-q", "origin", "main"])?;
+
+    let ed = g.launch(&work, &[])?;
+    wait_git(&ed, "active with zero remote ops", UPD_MS, |b| {
+        b.active && !b.remote_busy && b.remote_ops_completed == 0 && b.behind == 0
+    })?;
+    // 起動直後に自動で fetch しないことを QUIET_MS 監視して保証
+    quiet_git(&ed, "no unsolicited background fetch", QUIET_MS, |b| {
+        b.remote_ops_completed > 0 || b.remote_busy || b.behind > 0
+    })?;
+    // 明示フェッチ（Alt+G F）
+    git_menu(&ed, VK_F)?;
+    wait_notice(&ed, "I-424")?;
+    let (_, ms_fetch) = wait_git(&ed, "fetch completed with behind=1", WAIT_MS, |b| {
+        b.remote_ops_completed == 1 && !b.remote_busy && b.behind == 1
+    })?;
+    no_dialog(&ed)?;
+    ed.finish();
+    Ok(format!(
+        "idle {QUIET_MS} ms: remote_ops=0, behind=0; Alt+G F -> I-424, remote_ops=1, behind=1 in {ms_fetch:.0} ms"
+    ))
+}
+
+/// E400（US1）：明示プル（`--ff-only`、`Alt+G I`）・仮想差分タブ自動閉鎖・保存済みタブ自動再読込
+fn e400(g: &G) -> R {
+    let e = g.env;
+    let (work, remote, other) = e.bare_pair("e400")?;
+    let orig_a = lines("a", 10);
+    let remote_a = format!("{orig_a}pulled from remote\n");
+    put(&other, "a.txt", &remote_a)?;
+    e.git(&other, &["commit", "-q", "-a", "-m", "remote update a"])?;
+    e.git(&other, &["push", "-q", "origin", "main"])?;
+    // b.txt だけローカル変更し、仮想差分タブを開いた状態で a.txt 変更を Pull する
+    put(&work, "b.txt", &format!("{}local edit\n", lines("b", 8)))?;
+
+    let ed = g.launch(&work, &[])?;
+    wait_git(&ed, "active with 1 local change", UPD_MS, |b| {
+        b.active && b.dirty_count == 1 && b.remote_ops_completed == 0
+    })?;
+    let f_a0 = open_file(&ed, &work.join("a.txt"))?;
+    ensure(f_a0.p.hash == fnv1a(orig_a.as_bytes()), || {
+        format!("initial a.txt hash mismatch: {:016x}", f_a0.p.hash)
+    })?;
+    open_file(&ed, &work.join("b.txt"))?;
+    focus_editor(&ed)?;
+    ctrl_shift_d(&ed)?;
+    wait_git(&ed, "virtual diff tab opened for b.txt", WAIT_MS, |b| {
+        b.active_is_diff && b.active_git_view == "diff" && b.diff_hunk_count >= 1
+    })?;
+    // 明示プル（Alt+G I）
+    git_menu(&ed, VK_I)?;
+    let (f_after, ms_pull) = wait_git(
+        &ed,
+        "pull completed and virtual diff tab closed",
+        WAIT_MS,
+        |b| {
+            b.remote_ops_completed == 1
+                && !b.remote_busy
+                && b.behind == 0
+                && !b.active_is_diff
+                && b.active_git_view == "none"
+        },
+    )?;
+    ensure(
+        !f_after.tabs.iter().any(|t| t.name.contains("差分")),
+        || {
+            format!(
+                "virtual diff tab remained after pull: {}",
+                f_after.tabs_brief()
+            )
+        },
+    )?;
+    // a.txt タブへ切替し、リモート内容ハッシュへ自動再読込されたことを検証
+    ed.click_tab_named("a.txt", input::Button::Left)?;
+    let want_hash = fnv1a(remote_a.as_bytes());
+    let f_a1 = ed.wait("a.txt auto-reloaded after pull", WAIT_MS, |f| {
+        f.is_active("a.txt") && f.p.hash == want_hash && f.doc.as_ref().is_some_and(|d| !d.dirty)
+    })?;
+    let work_head = e.git(&work, &["rev-parse", "HEAD"])?;
+    let remote_head = e.git(&remote, &["rev-parse", "refs/heads/main"])?;
+    ensure(work_head == remote_head, || {
+        "work HEAD did not match remote main after pull".into()
+    })?;
+    no_dialog(&ed)?;
+    ed.finish();
+    Ok(format!(
+        "Alt+G I -> remote_ops=1, behind=0, diff tab auto-closed ({ms_pull:.0} ms); a.txt auto-reloaded hash {:016x} == remote; HEAD matched",
+        f_a1.p.hash
+    ))
+}
+
+/// E401（US1）：明示プッシュ（`Alt+G O`）と実 bare リモート HEAD 一致検証
+fn e401(g: &G) -> R {
+    let e = g.env;
+    let (work, remote, _other) = e.bare_pair("e401")?;
+    put(&work, "a.txt", &format!("{}local push\n", lines("a", 10)))?;
+    e.git(&work, &["commit", "-q", "-a", "-m", "local ahead"])?;
+
+    let ed = g.launch(&work, &[])?;
+    wait_git(&ed, "ahead=1 with zero remote ops", UPD_MS, |b| {
+        b.active && b.ahead == 1 && b.behind == 0 && b.remote_ops_completed == 0 && !b.remote_busy
+    })?;
+    git_menu(&ed, VK_O)?;
+    wait_notice(&ed, "I-426")?;
+    let (_, ms_push) = wait_git(&ed, "push completed with ahead=0", WAIT_MS, |b| {
+        b.remote_ops_completed == 1 && !b.remote_busy && b.ahead == 0
+    })?;
+    let work_head = e.git(&work, &["rev-parse", "HEAD"])?;
+    let remote_head = e.git(&remote, &["rev-parse", "refs/heads/main"])?;
+    ensure(work_head == remote_head, || {
+        "remote HEAD did not match workspace HEAD after push".into()
+    })?;
+    no_dialog(&ed)?;
+    ed.finish();
+    Ok(format!(
+        "Alt+G O -> I-426, remote_ops=1, ahead=0 in {ms_push:.0} ms; bare remote HEAD matched"
+    ))
+}
+
+/// E402（US1）：リモート同期の事前検証・エラー（Detached I-427・初期コミット前 I-428・分岐 Pull E-407・上流未設定 Push E-407）
+fn e402(g: &G) -> R {
+    let e = g.env;
+    // (a) Detached HEAD：Pull -> I-427、Push -> I-427（remote_ops=0）
+    {
+        let d = e.std_repo("e402-detached")?;
+        e.git(&d, &["checkout", "-q", "--detach", "HEAD"])?;
+        let ed = g.launch(&d, &[])?;
+        wait_git(&ed, "detached active", UPD_MS, |b| {
+            b.active && b.detached && b.remote_ops_completed == 0
+        })?;
+        git_menu(&ed, VK_I)?;
+        wait_notice(&ed, "I-427")?;
+        no_dialog(&ed)?;
+        ensure(gb(&ed)?.remote_ops_completed == 0, || {
+            "detached pull incremented remote_ops_completed".into()
+        })?;
+        wait_notice_clear(&ed)?;
+        git_menu(&ed, VK_O)?;
+        wait_notice(&ed, "I-427")?;
+        no_dialog(&ed)?;
+        ensure(gb(&ed)?.remote_ops_completed == 0, || {
+            "detached push incremented remote_ops_completed".into()
+        })?;
+        ed.finish();
+    }
+    // (b) 初期コミット前（unborn HEAD）：Push -> I-428（remote_ops=0）
+    {
+        let d = e.dir("e402-unborn");
+        fs::create_dir_all(&d).map_err(|x| format!("create: {x}"))?;
+        e.git(&d, &["init", "-q", "-b", "main"])?;
+        e.git(&d, &["config", "core.autocrlf", "false"])?;
+        put(&d, "u.txt", "hello\n")?;
+        let ed = g.launch(&d, &[])?;
+        wait_git(&ed, "unborn HEAD active", UPD_MS, |b| {
+            b.active && b.initial && b.remote_ops_completed == 0
+        })?;
+        git_menu(&ed, VK_O)?;
+        wait_notice(&ed, "I-428")?;
+        no_dialog(&ed)?;
+        ensure(gb(&ed)?.remote_ops_completed == 0, || {
+            "unborn push incremented remote_ops_completed".into()
+        })?;
+        ed.finish();
+    }
+    // (c) 分岐リポジトリ（ローカルとリモートが独立コミット）：Pull -> E-407 かつローカル HEAD・内容無傷
+    {
+        let (work, _remote, other) = e.bare_pair("e402-diverged")?;
+        put(
+            &other,
+            "a.txt",
+            &format!("{}remote diverge\n", lines("a", 10)),
+        )?;
+        e.git(&other, &["commit", "-q", "-a", "-m", "remote diverge"])?;
+        e.git(&other, &["push", "-q", "origin", "main"])?;
+        let local_a = format!("{}local diverge\n", lines("a", 10));
+        put(&work, "a.txt", &local_a)?;
+        e.git(&work, &["commit", "-q", "-a", "-m", "local diverge"])?;
+        let head_before = e.git(&work, &["rev-parse", "HEAD"])?;
+
+        let ed = g.launch(&work, &[])?;
+        wait_git(&ed, "diverged work active", UPD_MS, |b| {
+            b.active && b.ahead == 1 && b.remote_ops_completed == 0
+        })?;
+        git_menu(&ed, VK_I)?;
+        dialog::answer(&ed.win, &ed.ide, "E-407", dialog::Answer::Enter)?;
+        sleep(Duration::from_millis(200));
+        no_dialog(&ed)?;
+        let b = gb(&ed)?;
+        let head_after = e.git(&work, &["rev-parse", "HEAD"])?;
+        let disk_a = fs::read(work.join("a.txt")).map_err(|x| format!("read a.txt: {x}"))?;
+        ensure(
+            b.remote_ops_completed == 0
+                && !b.remote_busy
+                && head_after == head_before
+                && fnv1a(&disk_a) == fnv1a(local_a.as_bytes()),
+            || format!("diverged pull altered local state: {}", b.brief()),
+        )?;
+        ed.finish();
+    }
+    // (d) 上流未設定リポジトリ：Push -> E-407
+    {
+        let d = e.std_repo("e402-noupstream")?;
+        let ed = g.launch(&d, &[])?;
+        wait_git(&ed, "no-upstream repo active", UPD_MS, |b| {
+            b.active && !b.detached && !b.initial && b.remote_ops_completed == 0
+        })?;
+        git_menu(&ed, VK_O)?;
+        dialog::answer(&ed.win, &ed.ide, "E-407", dialog::Answer::Enter)?;
+        sleep(Duration::from_millis(200));
+        no_dialog(&ed)?;
+        let b = gb(&ed)?;
+        ensure(b.remote_ops_completed == 0 && !b.remote_busy, || {
+            format!("no-upstream push unexpected state: {}", b.brief())
+        })?;
+        ed.finish();
+    }
+    Ok("detached Pull/Push -> I-427; unborn Push -> I-428; diverged Pull -> E-407 (HEAD & file hash intact); no-upstream Push -> E-407".into())
+}
+
+/// E403（US2）：`StashPicker` オーバーレイからのメッセージ付き Stash 保存（`Alt+G T` → 入力 → `Enter`）
+fn e403(g: &G) -> R {
+    let e = g.env;
+    let d = e.std_repo("e403")?;
+    e.set_identity(&d)?;
+    put(&d, "a.txt", &format!("{}wip e403 edit\n", lines("a", 10)))?;
+
+    let ed = g.launch(&d, &[])?;
+    wait_git(&ed, "1 dirty tracked file", UPD_MS, |b| {
+        b.active && b.dirty_count == 1
+    })?;
+    let calls0 = gb(&ed)?.runner_calls;
+    git_menu(&ed, VK_T)?;
+    wait_git(
+        &ed,
+        "stash picker opened and loaded (can_save)",
+        WAIT_MS,
+        |b| b.stash_picker_open && b.stash_picker_can_save && b.runner_calls > calls0,
+    )?;
+    ed.fg()?;
+    input::type_text("wip e403");
+    sleep(Duration::from_millis(80));
+    input::tap(VK_RETURN);
+    wait_notice(&ed, "I-429")?;
+    let (_, ms_save) = wait_git(&ed, "stash save completed", WAIT_MS, |b| {
+        b.stash_ops_completed == 1 && !b.stash_picker_open && b.dirty_count == 0
+    })?;
+    let stash_list = e.git(&d, &["stash", "list"])?;
+    ensure(stash_list.contains("wip e403"), || {
+        format!(
+            "git stash list did not contain saved entry (count={})",
+            stash_list.lines().count()
+        )
+    })?;
+    no_dialog(&ed)?;
+    ed.finish();
+    Ok(format!(
+        "Alt+G T -> save message + Enter -> I-429, stash_ops=1, dirty=0 in {ms_save:.0} ms; git stash list count={}",
+        stash_list.lines().count()
+    ))
+}
+
+/// E404（US2）：`StashPicker` 絞り込み・非破壊 Apply（`Enter`）・Pop（`Shift+Enter`）
+fn e404(g: &G) -> R {
+    let e = g.env;
+    let d = e.std_repo("e404")?;
+    e.set_identity(&d)?;
+    let a_stashed = format!("{}alpha edit\n", lines("a", 10));
+    put(&d, "a.txt", &a_stashed)?;
+    e.git(&d, &["stash", "push", "-q", "-m", "alpha stash"])?;
+    put(&d, "b.txt", &format!("{}beta edit\n", lines("b", 8)))?;
+    e.git(&d, &["stash", "push", "-q", "-m", "beta stash"])?;
+
+    let ed = g.launch(&d, &[])?;
+    wait_git(&ed, "clean repo with 2 stashes", UPD_MS, |b| {
+        b.active && b.dirty_count == 0
+    })?;
+    // 絞り込み → Enter（Apply：非破壊）
+    git_menu(&ed, VK_T)?;
+    wait_git(&ed, "stash picker 2 stashes", WAIT_MS, |b| {
+        b.stash_picker_open && b.stash_picker_count == 2 && !b.stash_picker_can_save
+    })?;
+    ed.fg()?;
+    input::type_text("alpha");
+    wait_git(&ed, "stash picker filtered to 1", WAIT_MS, |b| {
+        b.stash_picker_open && b.stash_picker_count == 1
+    })?;
+    ed.fg()?;
+    input::tap(VK_RETURN);
+    wait_notice(&ed, "I-430")?;
+    let (_, ms_apply) = wait_git(&ed, "stash apply completed", WAIT_MS, |b| {
+        b.stash_ops_completed == 1 && !b.stash_picker_open && b.dirty_count == 1
+    })?;
+    let disk_after_apply = fs::read(d.join("a.txt")).map_err(|x| format!("read a.txt: {x}"))?;
+    let count_after_apply = e.git(&d, &["stash", "list"])?.lines().count();
+    ensure(
+        fnv1a(&disk_after_apply) == fnv1a(a_stashed.as_bytes()) && count_after_apply == 2,
+        || {
+            format!(
+                "after apply: hash match={} stash_count={count_after_apply} (want 2)",
+                fnv1a(&disk_after_apply) == fnv1a(a_stashed.as_bytes())
+            )
+        },
+    )?;
+    // 外部で作業ツリーを戻し、再度開いて Shift+Enter（Pop：適用＋削除）
+    e.git(&d, &["checkout", "--", "a.txt"])?;
+    wait_git(&ed, "worktree cleaned externally", UPD_MS, |b| {
+        b.dirty_count == 0
+    })?;
+    git_menu(&ed, VK_T)?;
+    wait_git(&ed, "stash picker reopened (2)", WAIT_MS, |b| {
+        b.stash_picker_open && b.stash_picker_count == 2 && !b.stash_picker_can_save
+    })?;
+    ed.fg()?;
+    input::type_text("alpha");
+    wait_git(&ed, "stash picker filtered to 1 for pop", WAIT_MS, |b| {
+        b.stash_picker_open && b.stash_picker_count == 1
+    })?;
+    shift_enter(&ed)?;
+    wait_notice(&ed, "I-431")?;
+    let (_, ms_pop) = wait_git(&ed, "stash pop completed", WAIT_MS, |b| {
+        b.stash_ops_completed == 2 && !b.stash_picker_open && b.dirty_count == 1
+    })?;
+    let disk_after_pop = fs::read(d.join("a.txt")).map_err(|x| format!("read a.txt: {x}"))?;
+    let count_after_pop = e.git(&d, &["stash", "list"])?.lines().count();
+    ensure(
+        fnv1a(&disk_after_pop) == fnv1a(a_stashed.as_bytes()) && count_after_pop == 1,
+        || {
+            format!(
+                "after pop: hash match={} stash_count={count_after_pop} (want 1)",
+                fnv1a(&disk_after_pop) == fnv1a(a_stashed.as_bytes())
+            )
+        },
+    )?;
+    no_dialog(&ed)?;
+    ed.finish();
+    Ok(format!(
+        "filter 2->1; Enter Apply (I-430, {ms_apply:.0} ms, stashes=2 preserved); Shift+Enter Pop (I-431, {ms_pop:.0} ms, stashes=1, hash matched)"
+    ))
+}
+
+/// E405（US2）：Stash 削除確認（`C-012`：`Esc` キャンセルで保持・`Alt+D` 承認で削除 `I-432`）
+fn e405(g: &G) -> R {
+    let e = g.env;
+    let d = e.std_repo("e405")?;
+    e.set_identity(&d)?;
+    put(&d, "a.txt", &format!("{}drop me\n", lines("a", 10)))?;
+    e.git(&d, &["stash", "push", "-q", "-m", "drop me"])?;
+
+    let ed = g.launch(&d, &[])?;
+    wait_git(&ed, "clean repo with 1 stash", UPD_MS, |b| {
+        b.active && b.dirty_count == 0
+    })?;
+    // Delete -> C-012 -> Esc キャンセル
+    git_menu(&ed, VK_T)?;
+    wait_git(&ed, "stash picker 1 stash", WAIT_MS, |b| {
+        b.stash_picker_open && b.stash_picker_count == 1 && !b.stash_picker_can_save
+    })?;
+    ed.fg()?;
+    input::tap(VK_DELETE);
+    dialog::answer(&ed.win, &ed.ide, "C-012", dialog::Answer::Esc)?;
+    sleep(Duration::from_millis(200));
+    no_dialog(&ed)?;
+    let count_after_cancel = e.git(&d, &["stash", "list"])?.lines().count();
+    ensure(
+        gb(&ed)?.stash_ops_completed == 0 && count_after_cancel == 1,
+        || format!("C-012 Esc altered stash: count={count_after_cancel}"),
+    )?;
+    // 再度開いて Delete -> C-012 -> Alt+D 承認
+    git_menu(&ed, VK_T)?;
+    wait_git(&ed, "stash picker reopened (1)", WAIT_MS, |b| {
+        b.stash_picker_open && b.stash_picker_count == 1 && !b.stash_picker_can_save
+    })?;
+    ed.fg()?;
+    input::tap(VK_DELETE);
+    confirm_c012(&ed)?;
+    wait_notice(&ed, "I-432")?;
+    let (_, ms_drop) = wait_git(&ed, "stash drop completed", WAIT_MS, |b| {
+        b.stash_ops_completed == 1 && !b.stash_picker_open
+    })?;
+    let count_after_drop = e.git(&d, &["stash", "list"])?.lines().count();
+    ensure(count_after_drop == 0, || {
+        format!("stash remained after drop: count={count_after_drop}")
+    })?;
+    no_dialog(&ed)?;
+    ed.finish();
+    Ok(format!(
+        "Delete -> C-012 Esc (stashes=1, ops=0); Delete -> C-012 Alt+D -> I-432, ops=1, stashes=0 in {ms_drop:.0} ms"
+    ))
+}
+
+/// E406（US2）：保存対象なし（未追跡のみ）の保存抑止と競合 Stash Apply 失敗（`E-408`・非破壊維持）
+fn e406(g: &G) -> R {
+    let e = g.env;
+    // (1) 未追跡ファイルのみ（追跡変更なし）→ can_save == false、Enter で保存されない
+    {
+        let d = e.std_repo("e406-clean")?;
+        put(&d, "u.txt", "untracked only\n")?;
+        let ed = g.launch(&d, &[])?;
+        wait_git(&ed, "untracked only active", UPD_MS, |b| {
+            b.active && b.dirty_count == 1
+        })?;
+        let calls0 = gb(&ed)?.runner_calls;
+        git_menu(&ed, VK_T)?;
+        wait_git(
+            &ed,
+            "stash picker loaded with can_save=false",
+            WAIT_MS,
+            |b| b.stash_picker_open && !b.stash_picker_can_save && b.runner_calls > calls0,
+        )?;
+        ed.fg()?;
+        input::tap(VK_RETURN);
+        sleep(Duration::from_millis(200));
+        let b = gb(&ed)?;
+        ensure(
+            b.stash_picker_open && !b.stash_picker_can_save && b.stash_ops_completed == 0,
+            || format!("untracked-only Enter unexpected state: {}", b.brief()),
+        )?;
+        ed.fg()?;
+        input::tap(VK_ESCAPE);
+        wait_git(&ed, "stash picker closed", WAIT_MS, |b| {
+            !b.stash_picker_open
+        })?;
+        no_dialog(&ed)?;
+        ed.finish();
+    }
+    // (2) Stash と競合するローカル未コミット編集あり → ↓ で stash@{0} を選んで Apply → E-408・Stash 保持・ファイル無傷
+    {
+        let d = e.std_repo("e406-conflict")?;
+        e.set_identity(&d)?;
+        put(&d, "a.txt", &lines("a", 10).replace("a 03", "a 03 stashed"))?;
+        e.git(&d, &["stash", "push", "-q", "-m", "conflict stash"])?;
+        let local_a = lines("a", 10).replace("a 03", "a 03 local");
+        put(&d, "a.txt", &local_a)?;
+
+        let ed = g.launch(&d, &[])?;
+        wait_git(&ed, "conflicting local edit active", UPD_MS, |b| {
+            b.active && b.dirty_count == 1
+        })?;
+        git_menu(&ed, VK_T)?;
+        wait_git(
+            &ed,
+            "stash picker loaded with save row + 1 stash",
+            WAIT_MS,
+            |b| b.stash_picker_open && b.stash_picker_can_save && b.stash_picker_count == 1,
+        )?;
+        // 先頭行は保存行のため ↓ で stash@{0} へ移動して Enter（Apply）
+        ed.fg()?;
+        input::tap(VK_DOWN);
+        sleep(Duration::from_millis(80));
+        input::tap(VK_RETURN);
+        dialog::answer(&ed.win, &ed.ide, "E-408", dialog::Answer::Enter)?;
+        sleep(Duration::from_millis(200));
+        no_dialog(&ed)?;
+        let b = gb(&ed)?;
+        let stash_count = e.git(&d, &["stash", "list"])?.lines().count();
+        let disk_a = fs::read(d.join("a.txt")).map_err(|x| format!("read a.txt: {x}"))?;
+        ensure(
+            b.stash_ops_completed == 0
+                && stash_count == 1
+                && fnv1a(&disk_a) == fnv1a(local_a.as_bytes()),
+            || {
+                format!(
+                    "conflict apply altered state: ops={} stashes={stash_count} hash_ok={}",
+                    b.stash_ops_completed,
+                    fnv1a(&disk_a) == fnv1a(local_a.as_bytes())
+                )
+            },
+        )?;
+        ed.finish();
+    }
+    Ok("untracked-only: can_save=false, Enter ignored; conflicting Apply -> E-408, ops=0, stash=1 preserved, local file hash intact".into())
+}
+
+/// E407（US3）：オンデマンドファイル履歴タブ（`Ctrl+Alt+H`）・重複防止・ヘッダ Enter `I-435`・コミット行 Enter で差分ドリルダウン＋ハンク移動
+fn e407(g: &G) -> R {
+    let e = g.env;
+    let d = e.std_repo("e407")?;
+    put(&d, "a.txt", &lines("a", 10).replace("a 03", "a 03 v2"))?;
+    e.git(&d, &["commit", "-q", "-a", "-m", "second edit on a"])?;
+
+    let ed = g.launch(&d, &[])?;
+    wait_git(&ed, "active repo", UPD_MS, |b| b.active)?;
+    open_file(&ed, &d.join("a.txt"))?;
+    focus_editor(&ed)?;
+    // 1 回目の履歴表示
+    ctrl_alt_h(&ed)?;
+    let (f1, ms_hist) = wait_git(&ed, "file history tab opened", WAIT_MS, |b| {
+        b.active_git_view == "history" && b.history_opens_completed == 1
+    })?;
+    let doc1 = f1.doc.as_ref().ok_or("history tab missing doc")?;
+    ensure(
+        doc1.name.contains("（履歴）") && doc1.ro && !doc1.dirty,
+        || format!("unexpected history tab doc: {doc1:?}"),
+    )?;
+    let tabs_n = f1.tabs.len();
+    let hist_id = f1.active;
+    // 2 回目の履歴表示：既存タブを更新し重複作成しない
+    ctrl_alt_h(&ed)?;
+    let (f2, _) = wait_git(&ed, "file history refreshed in place", WAIT_MS, |b| {
+        b.active_git_view == "history" && b.history_opens_completed == 2
+    })?;
+    ensure(f2.tabs.len() == tabs_n && f2.active == hist_id, || {
+        format!(
+            "duplicate history tab created: before {tabs_n} ({hist_id:?}), after {} ({:?})",
+            f2.tabs.len(),
+            f2.active
+        )
+    })?;
+    // ヘッダ 1 行目で Enter → I-435（タブ増えず）
+    ctrl_home(&ed)?;
+    ed.fg()?;
+    input::tap(VK_RETURN);
+    wait_notice(&ed, "I-435")?;
+    let f_hdr = ed.full()?;
+    ensure(
+        f_hdr.tabs.len() == tabs_n
+            && gi(&f_hdr)?.active_git_view == "history"
+            && gi(&f_hdr)?.history_opens_completed == 2,
+        || format!("header Enter opened unexpected view: {}", f_hdr.brief()),
+    )?;
+    // 4 行目（先頭コミット行：ヘッダ 3 行の次）で Enter → コミット差分タブ
+    ed.fg()?;
+    for _ in 0..3 {
+        input::tap(VK_DOWN);
+    }
+    wait_line(&ed, 4)?;
+    input::tap(VK_RETURN);
+    let (f3, ms_cdiff) = wait_git(&ed, "commit diff tab opened", WAIT_MS, |b| {
+        b.active_git_view == "commit_diff"
+            && b.history_opens_completed == 3
+            && b.diff_hunk_count >= 1
+    })?;
+    let doc3 = f3.doc.as_ref().ok_or("commit diff tab missing doc")?;
+    ensure(doc3.ro && !doc3.dirty, || {
+        format!("commit diff tab not read-only: {doc3:?}")
+    })?;
+    // Alt+F5 でハンクへジャンプ可能
+    ctrl_home(&ed)?;
+    alt_f5(&ed, false)?;
+    let f_jump = ed.wait("commit diff Alt+F5 jumped to hunk", UPD_MS, |f| {
+        f.p.line > 1
+    })?;
+    no_dialog(&ed)?;
+    ed.finish();
+    Ok(format!(
+        "Ctrl+Alt+H -> history ro tab ({ms_hist:.0} ms), re-run deduped (tabs={tabs_n}); line 1 Enter -> I-435; line 4 Enter -> commit_diff ({ms_cdiff:.0} ms, hunks={}), Alt+F5 -> line {}",
+        gi(&f3)?.diff_hunk_count,
+        f_jump.p.line
+    ))
+}
+
+/// E408（US3）：ファイル履歴の対象外ガード（未追跡・無題タブ `I-433`、非 Git フォルダ `I-404`）
+fn e408(g: &G) -> R {
+    let e = g.env;
+    // (1) Git リポジトリ内の未追跡ファイル・無題タブ → I-433
+    {
+        let d = e.std_repo("e408-git")?;
+        put(&d, "u.txt", "untracked\n")?;
+        let ed = g.launch(&d, &[])?;
+        wait_git(&ed, "git repo active", UPD_MS, |b| {
+            b.active && b.dirty_count == 1
+        })?;
+        let f_u = open_file(&ed, &d.join("u.txt"))?;
+        let n_u = f_u.tabs.len();
+        focus_editor(&ed)?;
+        ctrl_alt_h(&ed)?;
+        wait_notice(&ed, "I-433")?;
+        let f_after_u = ed.full()?;
+        ensure(
+            f_after_u.tabs.len() == n_u
+                && gi(&f_after_u)?.active_git_view == "none"
+                && gi(&f_after_u)?.history_opens_completed == 0,
+            || format!("untracked history opened tab: {}", f_after_u.brief()),
+        )?;
+        // 無題タブ（Ctrl+N）→ I-433
+        wait_notice_clear(&ed)?;
+        ed.fg()?;
+        input::chord(Mods::CTRL, VK_N);
+        ed.wait("untitled tab opened", WAIT_MS, |f| f.tabs.len() == n_u + 1)?;
+        ctrl_alt_h(&ed)?;
+        wait_notice(&ed, "I-433")?;
+        let f_after_new = ed.full()?;
+        ensure(
+            f_after_new.tabs.len() == n_u + 1
+                && gi(&f_after_new)?.active_git_view == "none"
+                && gi(&f_after_new)?.history_opens_completed == 0,
+            || format!("untitled history opened tab: {}", f_after_new.brief()),
+        )?;
+        no_dialog(&ed)?;
+        ed.finish();
+    }
+    // (2) 非 Git フォルダ → I-404（履歴要求による追加 runner_calls なし）
+    {
+        let plain = e.dir("e408-plain");
+        put(&plain, "p.txt", "plain\n")?;
+        let ed = g.launch(&plain, &[])?;
+        let (f_init, _) = wait_git(&ed, "non-git detected", UPD_MS, |b| {
+            !b.active && b.runner_calls >= 1
+        })?;
+        let before_calls = gi(&f_init)?.runner_calls;
+        let f_p = open_file(&ed, &plain.join("p.txt"))?;
+        let n_p = f_p.tabs.len();
+        focus_editor(&ed)?;
+        ctrl_alt_h(&ed)?;
+        wait_notice(&ed, "I-404")?;
+        let f_after = ed.full()?;
+        let b = gi(&f_after)?;
+        ensure(
+            f_after.tabs.len() == n_p
+                && b.active_git_view == "none"
+                && b.history_opens_completed == 0
+                && b.runner_calls == before_calls,
+            || format!("non-git history unexpected state: {}", b.brief()),
+        )?;
+        no_dialog(&ed)?;
+        ed.finish();
+    }
+    Ok("untracked -> I-433 (0 tabs added); untitled -> I-433 (0 tabs added); non-git -> I-404 (0 extra runner_calls)".into())
+}
+
+/// E409（US4）：オンデマンド Blame タブ（`Ctrl+Alt+B`）・元カーソル行同期・未コミット行 `I-435`・コミット行ドリルダウン・対象外 `I-434`
+fn e409(g: &G) -> R {
+    let e = g.env;
+    let d = e.std_repo("e409")?;
+    // 6 行目だけ未コミット変更し、未追跡ファイル u.txt も用意する
+    put(
+        &d,
+        "a.txt",
+        &lines("a", 10).replace("a 06", "a 06 uncommitted"),
+    )?;
+    put(&d, "u.txt", "untracked\n")?;
+
+    let ed = g.launch(&d, &[])?;
+    wait_git(&ed, "active with modified + untracked", UPD_MS, |b| {
+        b.active && b.dirty_count == 2
+    })?;
+    open_file(&ed, &d.join("a.txt"))?;
+    ctrl_home(&ed)?;
+    for _ in 0..5 {
+        input::tap(VK_DOWN);
+    }
+    wait_line(&ed, 6)?;
+    // 6 行目から Ctrl+Alt+B → Blame タブが開き 6 行目に同期される
+    ctrl_alt_b(&ed)?;
+    let t0 = Instant::now();
+    let f_blame = ed.wait("blame tab opened at line 6", WAIT_MS, |f| {
+        f.p.line == 6
+            && f.git
+                .as_ref()
+                .is_some_and(|b| b.active_git_view == "blame" && b.history_opens_completed == 1)
+    })?;
+    let ms_blame = t0.elapsed().as_secs_f64() * 1000.0;
+    let doc_b = f_blame.doc.as_ref().ok_or("blame tab missing doc")?;
+    ensure(
+        doc_b.name.contains("（Blame）") && doc_b.ro && !doc_b.dirty,
+        || format!("unexpected blame tab doc: {doc_b:?}"),
+    )?;
+    let tabs_n = f_blame.tabs.len();
+    // 未コミット行（6 行目）で Enter → I-435（タブ増えず）
+    ed.fg()?;
+    input::tap(VK_RETURN);
+    wait_notice(&ed, "I-435")?;
+    let f_uncom = ed.full()?;
+    ensure(
+        f_uncom.tabs.len() == tabs_n
+            && gi(&f_uncom)?.active_git_view == "blame"
+            && gi(&f_uncom)?.history_opens_completed == 1,
+        || format!("uncommitted blame Enter opened tab: {}", f_uncom.brief()),
+    )?;
+    // コミット済み行（2 行目）で Enter → コミット差分タブ
+    ctrl_home(&ed)?;
+    ed.fg()?;
+    input::tap(VK_DOWN);
+    wait_line(&ed, 2)?;
+    input::tap(VK_RETURN);
+    let (_, ms_cdiff) = wait_git(&ed, "commit diff opened from blame", WAIT_MS, |b| {
+        b.active_git_view == "commit_diff"
+            && b.history_opens_completed == 2
+            && b.diff_hunk_count >= 1
+    })?;
+    // 未追跡ファイル u.txt で Ctrl+Alt+B → I-434
+    open_file(&ed, &d.join("u.txt"))?;
+    focus_editor(&ed)?;
+    ctrl_alt_b(&ed)?;
+    wait_notice(&ed, "I-434")?;
+    let b_end = gb(&ed)?;
+    ensure(
+        b_end.active_git_view == "none" && b_end.history_opens_completed == 2,
+        || format!("untracked blame unexpected state: {}", b_end.brief()),
+    )?;
+    no_dialog(&ed)?;
+    ed.finish();
+    Ok(format!(
+        "Ctrl+Alt+B from line 6 -> blame ro tab synced to line 6 ({ms_blame:.0} ms); uncommitted Enter -> I-435; committed line 2 Enter -> commit_diff ({ms_cdiff:.0} ms); untracked -> I-434"
+    ))
+}
+
+/// E410（横断）：ダークテーマ `StashPicker` 描画・ワークスペース切替クリーンアップ・SCR-019 非波及・残存プロセス 0
+fn e410(g: &G) -> R {
+    let e = g.env;
+    let d = e.std_repo("e410")?;
+    e.set_identity(&d)?;
+    put(&d, "b.txt", &format!("{}stashed\n", lines("b", 8)))?;
+    e.git(&d, &["stash", "push", "-q", "-m", "dark stash"])?;
+    let plain = e.dir("e410-plain");
+    put(&plain, "p.txt", "plain\n")?;
+
+    // (1) ダークテーマ起動 → 履歴タブ＋StashPicker を開きスクリーンショットと暗色画素を検証
+    let mut ed = g.launch_dark(&d, &[])?;
+    ed.wait("dark theme and git active", WAIT_MS, |f| {
+        f.settings.as_ref().is_some_and(|s| s.dark) && f.git.as_ref().is_some_and(|b| b.active)
+    })?;
+    open_file(&ed, &d.join("a.txt"))?;
+    focus_editor(&ed)?;
+    ctrl_alt_h(&ed)?;
+    wait_git(&ed, "dark history tab opened", WAIT_MS, |b| {
+        b.active_git_view == "history" && b.history_opens_completed == 1
+    })?;
+    git_menu(&ed, VK_T)?;
+    wait_git(&ed, "dark stash picker opened", WAIT_MS, |b| {
+        b.stash_picker_open && b.stash_picker_count == 1
+    })?;
+    sleep(Duration::from_millis(300));
+    let (shot, sc) = ed.capture()?;
+    let px = |dip: f32| (dip * sc).round() as i32;
+    let x0 = shot.w / 4;
+    let x1 = (shot.w * 3) / 4;
+    let (y0, y1) = (px(40.0), px(180.0));
+    let dark_bg_px = shot.count_near(x0, y0, x1, y1, DARK.chrome_bg, TOL);
+    let dark_ink_px = shot.count_near(x0, y0, x1, y1, DARK.chrome_fg, INK_TOL);
+    ensure(dark_bg_px >= 200 && dark_ink_px >= 10, || {
+        format!("dark StashPicker overlay blank: bg {dark_bg_px}, ink {dark_ink_px}")
+    })?;
+    ed.save_shot("E410-dark", &shot);
+    ed.fg()?;
+    input::tap(VK_ESCAPE);
+    wait_git(&ed, "dark stash picker closed", WAIT_MS, |b| {
+        !b.stash_picker_open
+    })?;
+
+    // (2) 非 Git フォルダへワークスペース切替 → 履歴タブ自動閉鎖・StashPicker 閉鎖・状態リセット
+    ed.fg()?;
+    input::open_folder_keys();
+    dialog::pick_folder(&ed.ide, &plain)?;
+    let (f_reset, ms_reset) =
+        wait_git(&ed, "git views cleaned on workspace switch", WAIT_MS, |b| {
+            !b.active && !b.stash_picker_open && b.active_git_view == "none"
+        })?;
+    ensure(
+        !f_reset.tabs.iter().any(|t| t.name.contains("（履歴）")),
+        || {
+            format!(
+                "history tab remained after workspace switch: {}",
+                f_reset.tabs_brief()
+            )
+        },
+    )?;
+    no_dialog(&ed)?;
+    let main_pid = ed.ide.pid;
+    let main_closed = dialog::close_ide(&mut ed.ide, &ed.win);
+
+    // (3) ターミナル専用ウィンドウ（SCR-019）に Alt+G・Ctrl+Alt+H・Ctrl+Alt+B が非波及
+    let ds = d.to_string_lossy().into_owned();
+    let base = e.ide_env();
+    let mut env: Vec<(&str, &str)> = vec![(THEME_ENV, "dark")];
+    env.extend(base.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let ide = proc::launch_term_window(g.exe, &ds, &env)?;
+    let tw = term_ed(ide, g.shots)?;
+    tw.wait("terminal window answers", WAIT_MS, |f| f.git.is_some())?;
+    tw.fg()?;
+    if alt_g_is_free() {
+        input::chord(Mods::ALT, VK_G);
+    } else {
+        input::tap(VK_MENU);
+        sleep(Duration::from_millis(80));
+        input::tap(VK_G);
+    }
+    let git_popup_opened = tw.wait_popup(true, 400);
+    input::tap(VK_ESCAPE);
+    sleep(Duration::from_millis(100));
+    input::chord(CTRL_ALT, VK_H);
+    input::chord(CTRL_ALT, VK_B);
+    sleep(Duration::from_millis(400));
+    let tb = gb(&tw)?;
+    let tw_pid = tw.ide.pid;
+    let kids: Vec<u32> = descendants_of(tw_pid).iter().map(|x| x.0).collect();
+    let mut tw = tw;
+    let tw_closed = dialog::close_ide(&mut tw.ide, &tw.win);
+    for pid in kids {
+        let _ = crate::e2e_term::kill_pid(pid);
+    }
+    ensure(
+        !git_popup_opened
+            && !tb.stash_picker_open
+            && tb.active_git_view == "none"
+            && tb.remote_ops_completed == 0
+            && tb.stash_ops_completed == 0
+            && tb.history_opens_completed == 0
+            && tb.runner_calls == 0
+            && !tb.active,
+        || {
+            format!(
+                "SCR-019 leaked Git unit24 UI/ops (popup {git_popup_opened}): {}",
+                tb.brief()
+            )
+        },
+    )?;
+
+    // (4) 全ウィンドウ終了後 ORPHAN_MS 経過で残存プロセス 0
+    sleep(Duration::from_millis(ORPHAN_MS));
+    let all = proc::list_processes();
+    let main_alive = all.iter().any(|(p, _, _)| *p == main_pid);
+    let tw_alive = all.iter().any(|(p, _, _)| *p == tw_pid);
+    let mut left: Vec<String> = descendants_of(main_pid)
+        .into_iter()
+        .chain(descendants_of(tw_pid))
+        .map(|(p, n)| format!("{n}({p})"))
+        .collect();
+    left.sort();
+    left.dedup();
+    ensure(
+        main_closed && tw_closed && !main_alive && !tw_alive && left.is_empty(),
+        || {
+            format!(
+                "leftover processes: main_closed {main_closed} alive {main_alive}, tw_closed {tw_closed} alive {tw_alive}, children {left:?}"
+            )
+        },
+    )?;
+    Ok(format!(
+        "dark StashPicker pixels (bg {dark_bg_px}, ink {dark_ink_px}); workspace switch closed history/picker in {ms_reset:.0} ms; SCR-019 isolated (runner_calls=0); 0 orphan processes after {ORPHAN_MS} ms"
+    ))
+}
+
+// ---------------------------------------------------------------------------------------------
 // 実行
 
 fn git_available() -> bool {
@@ -3089,7 +4000,7 @@ pub fn run(exe: &Path, shots: Option<&Path>) -> Result<Vec<Step>, String> {
         env: &env,
     };
     type F = fn(&G) -> R;
-    let table: [(&'static str, F); 40] = [
+    let table: [(&'static str, F); 52] = [
         ("E359", e359),
         ("E360", e360),
         ("E361", e361),
@@ -3130,6 +4041,18 @@ pub fn run(exe: &Path, shots: Option<&Path>) -> Result<Vec<Step>, String> {
         ("E396", e396),
         ("E397", e397),
         ("E398", e398),
+        ("E399", e399),
+        ("E400", e400),
+        ("E401", e401),
+        ("E402", e402),
+        ("E403", e403),
+        ("E404", e404),
+        ("E405", e405),
+        ("E406", e406),
+        ("E407", e407),
+        ("E408", e408),
+        ("E409", e409),
+        ("E410", e410),
     ];
     let mut out = Vec::new();
     let only = std::env::var("ULIDE_E2E_GIT_ONLY").unwrap_or_default(); // 手元の調整用（カンマ区切りの ID）
@@ -3154,8 +4077,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn steps_are_e359_to_e398_in_order() {
-        assert_eq!(STEP_IDS.len(), 40);
+    fn steps_are_e359_to_e410_in_order() {
+        assert_eq!(STEP_IDS.len(), 52);
         for (i, id) in STEP_IDS.iter().enumerate() {
             assert_eq!(*id, format!("E{}", 359 + i));
         }

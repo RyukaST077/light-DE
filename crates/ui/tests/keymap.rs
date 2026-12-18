@@ -791,7 +791,7 @@ fn k108_next_and_prev_do_nothing_with_a_single_terminal() {
 fn kw01_ctrl_alt_shift_oem3_opens_a_terminal_window_everywhere() {
     use ulide_ui::keymap::{BINDINGS, shortcut_text};
     matrix(0xC0, "CAS", |_| run(TerminalNewWindow));
-    assert_eq!(BINDINGS.len(), 51);
+    assert_eq!(BINDINGS.len(), 53);
     assert_eq!(TerminalNewWindow.name(), "terminal.new_window");
     assert_eq!(
         shortcut_text(TerminalNewWindow).as_deref(),
@@ -850,6 +850,8 @@ fn kw02_term_window_runs_only_the_listed_keys() {
         (0x47, "CS"),
         (0x45, "CS"),
         (0x42, "CS"),
+        (0x48, "CA"),
+        (0x42, "CA"),
     ] {
         assert_eq!(
             term_window_lookup(chord(v, m), false),
@@ -947,6 +949,35 @@ fn git_source_control_and_branch_shortcuts_are_editor_or_tree_only() {
         GitUnstageAll,
         GitCommit,
     ] {
+        assert_eq!(shortcut_text(cmd), None, "{}", cmd.name());
+    }
+}
+
+#[test]
+fn git_history_and_blame_shortcuts_are_editor_or_tree_only() {
+    use ulide_ui::keymap::{shortcut_text, term_window_lookup, vk};
+    for (v, cmd, text) in [
+        (vk::H, GitFileHistory, "Ctrl+Alt+H"),
+        (vk::B, GitBlame, "Ctrl+Alt+B"),
+    ] {
+        matrix(v, "CA", |a| {
+            if a == Terminal {
+                KeyAction::PassToShell
+            } else {
+                run(cmd)
+            }
+        });
+        assert_eq!(
+            term_window_lookup(chord(v, "CA"), false),
+            KeyAction::PassToShell
+        );
+        assert_eq!(
+            term_window_lookup(chord(v, "CA"), true),
+            KeyAction::PassToView
+        );
+        assert_eq!(shortcut_text(cmd).as_deref(), Some(text));
+    }
+    for cmd in [GitFetch, GitPull, GitPush, GitStash] {
         assert_eq!(shortcut_text(cmd), None, "{}", cmd.name());
     }
 }

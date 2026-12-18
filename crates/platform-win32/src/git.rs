@@ -1,4 +1,4 @@
-//! 許可された Git 操作の Win32 実装（単位 #21・#22・#23、contracts/git-platform.md §2、ASM-031・BRL-017）。
+//! 許可された Git 操作の Win32 実装（単位 #21・#22・#23・#24、contracts/git-platform.md §2、ASM-031・BRL-017）。
 //!
 //! 許可された `GitOp` のみを、カレントディレクトリを参照しない `PATH` 探索で見つけた `git.exe` の絶対パスで
 //! 非表示起動する。`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` で継承ハンドルを `NUL` と stdout パイプ書き込み端だけに
@@ -112,17 +112,26 @@ fn output_cap(op: &GitOp) -> usize {
         | GitOp::UnstageAll { .. }
         | GitOp::Commit { .. }
         | GitOp::SwitchBranch { .. }
-        | GitOp::CreateBranch { .. } => CAP_REV_PARSE,
-        GitOp::ListBranches => CAP_BRANCHES,
+        | GitOp::CreateBranch { .. }
+        | GitOp::Fetch
+        | GitOp::Pull
+        | GitOp::Push
+        | GitOp::StashPush { .. }
+        | GitOp::StashApply { .. }
+        | GitOp::StashPop { .. }
+        | GitOp::StashDrop { .. } => CAP_REV_PARSE,
+        GitOp::ListBranches | GitOp::ListStashes | GitOp::FileLog { .. } => CAP_BRANCHES,
         GitOp::Status => CAP_STATUS,
         GitOp::DiffHead { .. }
         | GitOp::DiffUnifiedHead { .. }
         | GitOp::DiffUnifiedStaged { .. }
-        | GitOp::DiffUnifiedUnstaged { .. } => CAP_DIFF_HEAD,
+        | GitOp::DiffUnifiedUnstaged { .. }
+        | GitOp::Blame { .. }
+        | GitOp::ShowCommitDiff { .. } => CAP_DIFF_HEAD,
     }
 }
 
-/// 書き込み・ブランチ操作のみ stderr を既存の stdout パイプへ合流させる（GP14）。
+/// 書き込み・ブランチ・リモート・スタッシュ更新操作のみ stderr を既存の stdout パイプへ合流させる（GP14）。
 /// 読み取り専用の構造化出力操作は `NUL` へ捨て、パース対象を汚さない。
 fn merge_stderr(op: &GitOp) -> bool {
     match op {
@@ -132,7 +141,11 @@ fn merge_stderr(op: &GitOp) -> bool {
         | GitOp::DiffUnifiedHead { .. }
         | GitOp::DiffUnifiedStaged { .. }
         | GitOp::DiffUnifiedUnstaged { .. }
-        | GitOp::ListBranches => false,
+        | GitOp::ListBranches
+        | GitOp::ListStashes
+        | GitOp::FileLog { .. }
+        | GitOp::Blame { .. }
+        | GitOp::ShowCommitDiff { .. } => false,
         GitOp::DiscardFile { .. }
         | GitOp::DiscardWorktree { .. }
         | GitOp::StageFile { .. }
@@ -141,7 +154,14 @@ fn merge_stderr(op: &GitOp) -> bool {
         | GitOp::UnstageAll { .. }
         | GitOp::Commit { .. }
         | GitOp::SwitchBranch { .. }
-        | GitOp::CreateBranch { .. } => true,
+        | GitOp::CreateBranch { .. }
+        | GitOp::Fetch
+        | GitOp::Pull
+        | GitOp::Push
+        | GitOp::StashPush { .. }
+        | GitOp::StashApply { .. }
+        | GitOp::StashPop { .. }
+        | GitOp::StashDrop { .. } => true,
     }
 }
 
@@ -196,9 +216,35 @@ fn validate_commit_message(msg: &str) -> bool {
     !trimmed.is_empty() && trimmed.chars().count() <= 500
 }
 
+/// スタッシュ参照の厳格検証（GP17）。`stash@{<1..=6 ASCII digits>}` のみを許可する。
+fn validate_stash_ref(s: &str) -> bool {
+    let Some(inner) = s.strip_prefix("stash@{").and_then(|r| r.strip_suffix('}')) else {
+        return false;
+    };
+    (1..=6).contains(&inner.len()) && inner.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// スタッシュメッセージの厳格検証（GP18）。NUL・改行・500 文字超を拒否する（空文字は許可し `-m` を省略）。
+fn validate_stash_message(msg: &str) -> bool {
+    !msg.contains(['\0', '\r', '\n']) && msg.trim().chars().count() <= 500
+}
+
+/// コミット OID の厳格検証（GP19）。7〜40 桁の ASCII 16 進数かつ全 0 でないことのみ許可する。
+fn validate_commit_oid(oid: &str) -> bool {
+    (7..=40).contains(&oid.len())
+        && oid.bytes().all(|b| b.is_ascii_hexdigit())
+        && oid.bytes().any(|b| b != b'0')
+}
+
 fn validate_op(op: &GitOp) -> Result<(), GitError> {
     let ok = match op {
-        GitOp::RevParse | GitOp::Status | GitOp::ListBranches => true,
+        GitOp::RevParse
+        | GitOp::Status
+        | GitOp::ListBranches
+        | GitOp::Fetch
+        | GitOp::Pull
+        | GitOp::Push
+        | GitOp::ListStashes => true,
         GitOp::DiffHead { repo_rel }
         | GitOp::DiffUnifiedHead { repo_rel }
         | GitOp::DiffUnifiedStaged { repo_rel }
@@ -206,12 +252,21 @@ fn validate_op(op: &GitOp) -> Result<(), GitError> {
         | GitOp::DiscardFile { repo_rel }
         | GitOp::DiscardWorktree { repo_rel }
         | GitOp::StageFile { repo_rel }
-        | GitOp::UnstageFile { repo_rel, .. } => validate_repo_rel(repo_rel),
+        | GitOp::UnstageFile { repo_rel, .. }
+        | GitOp::FileLog { repo_rel }
+        | GitOp::Blame { repo_rel } => validate_repo_rel(repo_rel),
         GitOp::StageAll { scope_rel } | GitOp::UnstageAll { scope_rel, .. } => {
             scope_rel.as_deref().is_none_or(validate_repo_rel)
         }
         GitOp::Commit { message } => validate_commit_message(message),
         GitOp::SwitchBranch { name } | GitOp::CreateBranch { name } => validate_branch_name(name),
+        GitOp::StashPush { message } => message.as_deref().is_none_or(validate_stash_message),
+        GitOp::StashApply { stash_ref }
+        | GitOp::StashPop { stash_ref }
+        | GitOp::StashDrop { stash_ref } => validate_stash_ref(stash_ref),
+        GitOp::ShowCommitDiff { oid, repo_rel } => {
+            validate_commit_oid(oid) && validate_repo_rel(repo_rel)
+        }
     };
     if ok {
         Ok(())
@@ -326,7 +381,7 @@ fn push_quoted_str(out: &mut Vec<u16>, s: &str) {
     push_quoted_wide(out, &wide);
 }
 
-/// `git_exe` と固定の安全引数・`GitOp` から NUL 終端 UTF-16 コマンドラインを組み立てる（GP02・GP09〜GP11）。
+/// `git_exe` と固定の安全引数・`GitOp` から NUL 終端 UTF-16 コマンドラインを組み立てる（GP02・GP09〜GP11・GP15〜GP19）。
 #[inline(never)]
 fn build_command_line(git_exe: &Path, op: &GitOp) -> Result<Vec<u16>, GitError> {
     validate_op(op)?;
@@ -337,40 +392,55 @@ fn build_command_line(git_exe: &Path, op: &GitOp) -> Result<Vec<u16>, GitError> 
     push_utf16(&mut cmd, SAFE_PREFIX_ARGS);
     cmd.push(b' ' as u16);
     // リポジトリ内・設定由来の任意フック実行を封じ込めるため、書き込み系は予約デバイス名 `NUL` を core.hooksPath に指定（GP07）。
-    let (prefix, arg): (&str, Option<&str>) = match op {
-        GitOp::RevParse => ("rev-parse --show-toplevel --git-dir --show-prefix", None),
+    let (prefix, arg, tail): (&str, Option<&str>, Option<(&str, &str)>) = match op {
+        GitOp::RevParse => (
+            "rev-parse --show-toplevel --git-dir --show-prefix",
+            None,
+            None,
+        ),
         GitOp::Status => (
             "status --porcelain=v2 --branch --ignored=matching -unormal -z",
+            None,
             None,
         ),
         GitOp::DiffHead { repo_rel } => (
             "diff --no-color --no-ext-diff --no-textconv --unified=0 HEAD -- ",
             Some(repo_rel.as_str()),
+            None,
         ),
         GitOp::DiffUnifiedHead { repo_rel } => (
             "diff --no-ext-diff --no-color --unified=3 HEAD -- ",
             Some(repo_rel.as_str()),
+            None,
         ),
         GitOp::DiffUnifiedStaged { repo_rel } => (
             "diff --no-ext-diff --no-color --unified=3 --cached -- ",
             Some(repo_rel.as_str()),
+            None,
         ),
         GitOp::DiffUnifiedUnstaged { repo_rel } => (
             "diff --no-ext-diff --no-color --unified=3 -- ",
             Some(repo_rel.as_str()),
+            None,
         ),
         GitOp::DiscardFile { repo_rel } => (
             "-c core.hooksPath=NUL checkout HEAD -- ",
             Some(repo_rel.as_str()),
+            None,
         ),
         GitOp::DiscardWorktree { repo_rel } => (
             "-c core.hooksPath=NUL checkout -- ",
             Some(repo_rel.as_str()),
+            None,
         ),
-        GitOp::StageFile { repo_rel } => ("-c core.hooksPath=NUL add -- ", Some(repo_rel.as_str())),
+        GitOp::StageFile { repo_rel } => (
+            "-c core.hooksPath=NUL add -- ",
+            Some(repo_rel.as_str()),
+            None,
+        ),
         GitOp::StageAll { scope_rel } => match scope_rel {
-            Some(s) => ("-c core.hooksPath=NUL add -A -- ", Some(s.as_str())),
-            None => ("-c core.hooksPath=NUL add -A", None),
+            Some(s) => ("-c core.hooksPath=NUL add -A -- ", Some(s.as_str()), None),
+            None => ("-c core.hooksPath=NUL add -A", None, None),
         },
         GitOp::UnstageFile { repo_rel, initial } => (
             if *initial {
@@ -379,27 +449,96 @@ fn build_command_line(git_exe: &Path, op: &GitOp) -> Result<Vec<u16>, GitError> 
                 "-c core.hooksPath=NUL reset HEAD -- "
             },
             Some(repo_rel.as_str()),
+            None,
         ),
         GitOp::UnstageAll { scope_rel, initial } => match (*initial, scope_rel) {
-            (true, Some(s)) => ("-c core.hooksPath=NUL rm --cached -r -- ", Some(s.as_str())),
-            (true, None) => ("-c core.hooksPath=NUL rm --cached -r -- .", None),
-            (false, Some(s)) => ("-c core.hooksPath=NUL reset HEAD -- ", Some(s.as_str())),
-            (false, None) => ("-c core.hooksPath=NUL reset HEAD", None),
+            (true, Some(s)) => (
+                "-c core.hooksPath=NUL rm --cached -r -- ",
+                Some(s.as_str()),
+                None,
+            ),
+            (true, None) => ("-c core.hooksPath=NUL rm --cached -r -- .", None, None),
+            (false, Some(s)) => (
+                "-c core.hooksPath=NUL reset HEAD -- ",
+                Some(s.as_str()),
+                None,
+            ),
+            (false, None) => ("-c core.hooksPath=NUL reset HEAD", None, None),
         },
         GitOp::Commit { message } => (
             "-c core.hooksPath=NUL -c core.editor=true -c commit.gpgsign=false commit --no-edit -m ",
             Some(message.trim()),
+            None,
         ),
         GitOp::ListBranches => (
             "for-each-ref --format=%(HEAD)%09%(refname:short) refs/heads",
             None,
+            None,
         ),
-        GitOp::SwitchBranch { name } => ("-c core.hooksPath=NUL checkout ", Some(name.as_str())),
-        GitOp::CreateBranch { name } => ("-c core.hooksPath=NUL checkout -b ", Some(name.as_str())),
+        GitOp::SwitchBranch { name } => {
+            ("-c core.hooksPath=NUL checkout ", Some(name.as_str()), None)
+        }
+        GitOp::CreateBranch { name } => (
+            "-c core.hooksPath=NUL checkout -b ",
+            Some(name.as_str()),
+            None,
+        ),
+        GitOp::Fetch => (
+            "-c core.hooksPath=NUL -c credential.interactive=never fetch",
+            None,
+            None,
+        ),
+        GitOp::Pull => (
+            "-c core.hooksPath=NUL -c credential.interactive=never pull --ff-only",
+            None,
+            None,
+        ),
+        GitOp::Push => (
+            "-c core.hooksPath=NUL -c credential.interactive=never push",
+            None,
+            None,
+        ),
+        GitOp::ListStashes => ("stash list --format=%gd%x09%ci%x09%gs", None, None),
+        GitOp::StashPush { message } => {
+            match message.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(m) => ("-c core.hooksPath=NUL stash push -m ", Some(m), None),
+                None => ("-c core.hooksPath=NUL stash push", None, None),
+            }
+        }
+        GitOp::StashApply { stash_ref } => (
+            "-c core.hooksPath=NUL stash apply ",
+            Some(stash_ref.as_str()),
+            None,
+        ),
+        GitOp::StashPop { stash_ref } => (
+            "-c core.hooksPath=NUL stash pop ",
+            Some(stash_ref.as_str()),
+            None,
+        ),
+        GitOp::StashDrop { stash_ref } => (
+            "-c core.hooksPath=NUL stash drop ",
+            Some(stash_ref.as_str()),
+            None,
+        ),
+        GitOp::FileLog { repo_rel } => (
+            "log --follow --max-count=100 --date=short --format=%H%x09%h%x09%ad%x09%an%x09%s -- ",
+            Some(repo_rel.as_str()),
+            None,
+        ),
+        GitOp::Blame { repo_rel } => ("blame --porcelain -- ", Some(repo_rel.as_str()), None),
+        GitOp::ShowCommitDiff { oid, repo_rel } => (
+            "show --no-ext-diff --no-color --unified=3 --format=medium ",
+            Some(oid.as_str()),
+            Some((" -- ", repo_rel.as_str())),
+        ),
     };
     push_utf16(&mut cmd, prefix);
     if let Some(a) = arg {
         push_quoted_str(&mut cmd, a);
+    }
+    if let Some((sep, b)) = tail {
+        push_utf16(&mut cmd, sep);
+        push_quoted_str(&mut cmd, b);
     }
     cmd.push(0);
     Ok(cmd)
@@ -2735,5 +2874,850 @@ mod tests {
             "local-uncommitted-edit\n",
             "uncommitted file must remain untouched on failed checkout"
         );
+    }
+
+    /// GP15: `Fetch` / `Pull` / `Push` のコマンドラインに `core.hooksPath=NUL` と
+    /// `credential.interactive=never` が必ず含まれ、`--force` を含まないことを検証する。
+    #[test]
+    fn gp15_remote_ops_safe_flags_and_no_force() {
+        let exe = Path::new(EXPECTED_SAFE_PREFIX[0]);
+        let cases: [(GitOp, &[&str]); 3] = [
+            (
+                GitOp::Fetch,
+                &[
+                    "-c",
+                    "core.hooksPath=NUL",
+                    "-c",
+                    "credential.interactive=never",
+                    "fetch",
+                ],
+            ),
+            (
+                GitOp::Pull,
+                &[
+                    "-c",
+                    "core.hooksPath=NUL",
+                    "-c",
+                    "credential.interactive=never",
+                    "pull",
+                    "--ff-only",
+                ],
+            ),
+            (
+                GitOp::Push,
+                &[
+                    "-c",
+                    "core.hooksPath=NUL",
+                    "-c",
+                    "credential.interactive=never",
+                    "push",
+                ],
+            ),
+        ];
+        for (op, suffix) in cases {
+            assert_eq!(output_cap(&op), CAP_REV_PARSE, "cap for {op:?}");
+            assert!(merge_stderr(&op), "merge_stderr for {op:?}");
+            let argv = split_cmdline(&build_command_line(exe, &op).unwrap());
+            assert_eq!(argv, [&EXPECTED_SAFE_PREFIX[..], suffix].concat());
+            assert!(argv.windows(2).any(|w| w == ["-c", "core.hooksPath=NUL"]));
+            assert!(
+                argv.windows(2)
+                    .any(|w| w == ["-c", "credential.interactive=never"])
+            );
+            assert!(
+                !argv.iter().any(|a| a == "--force" || a == "-f"),
+                "remote op must never include force flag: {argv:?}"
+            );
+        }
+    }
+
+    /// GP16: `Pull` が必ず `--ff-only` を含み、非 fast-forward 許可フラグを含まないことを検証する。
+    #[test]
+    fn gp16_pull_always_includes_ff_only() {
+        let exe = Path::new(EXPECTED_SAFE_PREFIX[0]);
+        let argv = split_cmdline(&build_command_line(exe, &GitOp::Pull).unwrap());
+        assert!(argv.iter().any(|a| a == "--ff-only"));
+        assert!(!argv.iter().any(|a| a == "--no-ff" || a == "--rebase"));
+        assert_eq!(&argv[argv.len() - 2..], &["pull", "--ff-only"]);
+    }
+
+    /// GP17: `ListStashes` と `StashApply` / `StashPop` / `StashDrop` の引数構成および
+    /// 不正な `stash_ref` のプロセス起動前拒否を検証する。
+    #[test]
+    fn gp17_stash_ref_validation_and_command_lines() {
+        let exe = Path::new(EXPECTED_SAFE_PREFIX[0]);
+
+        assert_eq!(output_cap(&GitOp::ListStashes), CAP_BRANCHES);
+        assert!(!merge_stderr(&GitOp::ListStashes));
+        assert_eq!(
+            split_cmdline(&build_command_line(exe, &GitOp::ListStashes).unwrap()),
+            [
+                &EXPECTED_SAFE_PREFIX[..],
+                &["stash", "list", "--format=%gd%x09%ci%x09%gs"],
+            ]
+            .concat()
+        );
+
+        for ok in ["stash@{0}", "stash@{12}", "stash@{999999}"] {
+            assert!(validate_stash_ref(ok), "should accept {ok:?}");
+            for (op, sub) in [
+                (
+                    GitOp::StashApply {
+                        stash_ref: ok.to_string(),
+                    },
+                    "apply",
+                ),
+                (
+                    GitOp::StashPop {
+                        stash_ref: ok.to_string(),
+                    },
+                    "pop",
+                ),
+                (
+                    GitOp::StashDrop {
+                        stash_ref: ok.to_string(),
+                    },
+                    "drop",
+                ),
+            ] {
+                assert_eq!(output_cap(&op), CAP_REV_PARSE);
+                assert!(merge_stderr(&op));
+                let argv = split_cmdline(&build_command_line(exe, &op).unwrap());
+                assert_eq!(
+                    argv,
+                    [
+                        &EXPECTED_SAFE_PREFIX[..],
+                        &["-c", "core.hooksPath=NUL", "stash", sub, ok],
+                    ]
+                    .concat()
+                );
+            }
+        }
+
+        let invalid_refs = [
+            "",
+            "stash@{}",
+            "stash@{1234567}",
+            "stash@{-1}",
+            "stash@{0} && calc",
+            "stash@{0};calc",
+            "-p",
+            "--index",
+            "HEAD",
+            "0",
+            " stash@{0}",
+            "stash@{0} ",
+            "stash@{0}\0",
+            "stash@{０}",
+        ];
+        let runner = Win32GitRunner::new();
+        let cancel = AtomicBool::new(false);
+        let non_existent = Path::new(r"C:\ulide-no-such-repo-dir-gp17");
+        for bad in invalid_refs {
+            assert!(!validate_stash_ref(bad), "should reject {bad:?}");
+            for op in [
+                GitOp::StashApply {
+                    stash_ref: bad.to_string(),
+                },
+                GitOp::StashPop {
+                    stash_ref: bad.to_string(),
+                },
+                GitOp::StashDrop {
+                    stash_ref: bad.to_string(),
+                },
+            ] {
+                assert_eq!(
+                    build_command_line(exe, &op).unwrap_err(),
+                    GitError::Failed(ERROR_INVALID_PARAMETER.0),
+                    "build_command_line should reject {op:?}"
+                );
+                assert_eq!(
+                    runner
+                        .run(non_existent, &op, Duration::from_secs(5), &cancel)
+                        .unwrap_err(),
+                    GitError::Failed(ERROR_INVALID_PARAMETER.0),
+                    "runner.run should reject before spawn for {op:?}"
+                );
+            }
+        }
+    }
+
+    /// GP18: `StashPush` のメッセージ検証と、空／空白のみメッセージ時の `-m` 省略を検証する。
+    #[test]
+    fn gp18_stash_push_message_validation_and_empty_omission() {
+        let exe = Path::new(EXPECTED_SAFE_PREFIX[0]);
+        let op_none = GitOp::StashPush { message: None };
+        assert_eq!(output_cap(&op_none), CAP_REV_PARSE);
+        assert!(merge_stderr(&op_none));
+
+        for empty_msg in [None, Some(String::new()), Some("   \t  ".to_string())] {
+            let op = GitOp::StashPush { message: empty_msg };
+            let argv = split_cmdline(&build_command_line(exe, &op).unwrap());
+            assert_eq!(
+                argv,
+                [
+                    &EXPECTED_SAFE_PREFIX[..],
+                    &["-c", "core.hooksPath=NUL", "stash", "push"],
+                ]
+                .concat()
+            );
+            assert!(!argv.iter().any(|a| a == "-m"));
+        }
+
+        let max_jp = "あ".repeat(500);
+        let valid_cases = [
+            ("wip", "wip"),
+            ("  trimmed stash  ", "trimmed stash"),
+            ("日本語スタッシュ #24", "日本語スタッシュ #24"),
+            (
+                r#"quote "inside" and \backslash\"#,
+                r#"quote "inside" and \backslash\"#,
+            ),
+            ("-leading-dash", "-leading-dash"),
+            (max_jp.as_str(), max_jp.as_str()),
+        ];
+        for (raw, expected) in valid_cases {
+            assert!(validate_stash_message(raw), "should accept {raw:?}");
+            let argv = split_cmdline(
+                &build_command_line(
+                    exe,
+                    &GitOp::StashPush {
+                        message: Some(raw.to_string()),
+                    },
+                )
+                .unwrap(),
+            );
+            assert_eq!(
+                argv,
+                [
+                    &EXPECTED_SAFE_PREFIX[..],
+                    &["-c", "core.hooksPath=NUL", "stash", "push", "-m", expected],
+                ]
+                .concat()
+            );
+        }
+
+        let too_long_ascii = "a".repeat(501);
+        let too_long_jp = "あ".repeat(501);
+        let invalid_messages = [
+            "line1\nline2",
+            "line1\rline2",
+            "line1\r\nline2",
+            "has\0nul",
+            too_long_ascii.as_str(),
+            too_long_jp.as_str(),
+        ];
+        let runner = Win32GitRunner::new();
+        let cancel = AtomicBool::new(false);
+        let non_existent = Path::new(r"C:\ulide-no-such-repo-dir-gp18");
+        for bad in invalid_messages {
+            assert!(!validate_stash_message(bad), "should reject {bad:?}");
+            let op = GitOp::StashPush {
+                message: Some(bad.to_string()),
+            };
+            assert_eq!(
+                build_command_line(exe, &op).unwrap_err(),
+                GitError::Failed(ERROR_INVALID_PARAMETER.0)
+            );
+            assert_eq!(
+                runner
+                    .run(non_existent, &op, Duration::from_secs(5), &cancel)
+                    .unwrap_err(),
+                GitError::Failed(ERROR_INVALID_PARAMETER.0)
+            );
+        }
+    }
+
+    /// GP19: `FileLog` / `Blame` / `ShowCommitDiff` の引数構成と OID・パス厳格検証を検証する。
+    #[test]
+    fn gp19_history_and_commit_diff_validation() {
+        let exe = Path::new(EXPECTED_SAFE_PREFIX[0]);
+
+        let log_op = GitOp::FileLog {
+            repo_rel: "src/main.rs".into(),
+        };
+        assert_eq!(output_cap(&log_op), CAP_BRANCHES);
+        assert!(!merge_stderr(&log_op));
+
+        let blame_op = GitOp::Blame {
+            repo_rel: "src/main.rs".into(),
+        };
+        assert_eq!(output_cap(&blame_op), CAP_DIFF_HEAD);
+        assert!(!merge_stderr(&blame_op));
+
+        let show_op = GitOp::ShowCommitDiff {
+            oid: "1234567".into(),
+            repo_rel: "src/main.rs".into(),
+        };
+        assert_eq!(output_cap(&show_op), CAP_DIFF_HEAD);
+        assert!(!merge_stderr(&show_op));
+
+        let valid_oids = [
+            "1234567",
+            "abcdef0",
+            "ABCDEF1",
+            "0123456789abcdef0123456789abcdef01234567",
+        ];
+        let tricky_paths = [
+            "src/main.rs",
+            "dir with spaces/file name.txt",
+            "日本語 フォルダ/設定.toml",
+            "-leading-dash.txt",
+            "quote\"inside.txt",
+            r"trailing\",
+        ];
+        for p in tricky_paths {
+            assert_eq!(
+                split_cmdline(
+                    &build_command_line(
+                        exe,
+                        &GitOp::FileLog {
+                            repo_rel: p.to_string(),
+                        },
+                    )
+                    .unwrap()
+                ),
+                [
+                    &EXPECTED_SAFE_PREFIX[..],
+                    &[
+                        "log",
+                        "--follow",
+                        "--max-count=100",
+                        "--date=short",
+                        "--format=%H%x09%h%x09%ad%x09%an%x09%s",
+                        "--",
+                        p,
+                    ],
+                ]
+                .concat()
+            );
+            assert_eq!(
+                split_cmdline(
+                    &build_command_line(
+                        exe,
+                        &GitOp::Blame {
+                            repo_rel: p.to_string(),
+                        },
+                    )
+                    .unwrap()
+                ),
+                [
+                    &EXPECTED_SAFE_PREFIX[..],
+                    &["blame", "--porcelain", "--", p]
+                ]
+                .concat()
+            );
+        }
+        for oid in valid_oids {
+            assert!(validate_commit_oid(oid), "should accept {oid:?}");
+            for p in ["src/main.rs", "-dash file.txt"] {
+                assert_eq!(
+                    split_cmdline(
+                        &build_command_line(
+                            exe,
+                            &GitOp::ShowCommitDiff {
+                                oid: oid.to_string(),
+                                repo_rel: p.to_string(),
+                            },
+                        )
+                        .unwrap()
+                    ),
+                    [
+                        &EXPECTED_SAFE_PREFIX[..],
+                        &[
+                            "show",
+                            "--no-ext-diff",
+                            "--no-color",
+                            "--unified=3",
+                            "--format=medium",
+                            oid,
+                            "--",
+                            p,
+                        ],
+                    ]
+                    .concat()
+                );
+            }
+        }
+
+        let too_long_oid = "a".repeat(41);
+        let all_zeros_40 = "0".repeat(40);
+        let invalid_oids = [
+            "",
+            "123456",
+            too_long_oid.as_str(),
+            "0000000",
+            all_zeros_40.as_str(),
+            "-p",
+            "--exec=calc",
+            "HEAD~1",
+            "123456g",
+            "1234 567",
+            "1234567\0",
+        ];
+        let invalid_paths = ["", "../escape", "/abs", r"\abs", "C:foo", "a\0b"];
+        let runner = Win32GitRunner::new();
+        let cancel = AtomicBool::new(false);
+        let non_existent = Path::new(r"C:\ulide-no-such-repo-dir-gp19");
+
+        for bad_oid in invalid_oids {
+            assert!(!validate_commit_oid(bad_oid), "should reject {bad_oid:?}");
+            let op = GitOp::ShowCommitDiff {
+                oid: bad_oid.to_string(),
+                repo_rel: "src/main.rs".into(),
+            };
+            assert_eq!(
+                build_command_line(exe, &op).unwrap_err(),
+                GitError::Failed(ERROR_INVALID_PARAMETER.0)
+            );
+            assert_eq!(
+                runner
+                    .run(non_existent, &op, Duration::from_secs(5), &cancel)
+                    .unwrap_err(),
+                GitError::Failed(ERROR_INVALID_PARAMETER.0)
+            );
+        }
+        for bad_path in invalid_paths {
+            for op in [
+                GitOp::FileLog {
+                    repo_rel: bad_path.to_string(),
+                },
+                GitOp::Blame {
+                    repo_rel: bad_path.to_string(),
+                },
+                GitOp::ShowCommitDiff {
+                    oid: "1234567".into(),
+                    repo_rel: bad_path.to_string(),
+                },
+            ] {
+                assert_eq!(
+                    build_command_line(exe, &op).unwrap_err(),
+                    GitError::Failed(ERROR_INVALID_PARAMETER.0)
+                );
+                assert_eq!(
+                    runner
+                        .run(non_existent, &op, Duration::from_secs(5), &cancel)
+                        .unwrap_err(),
+                    GitError::Failed(ERROR_INVALID_PARAMETER.0)
+                );
+            }
+        }
+    }
+
+    /// GP20: 実 `git` ローカル bare リモートに対して `Fetch` / `Pull`（`--ff-only` 成功と分岐時非破壊失敗）/ `Push` を検証する。
+    #[test]
+    fn gp20_real_git_remote_fetch_pull_push() {
+        let Some(git_exe) = resolve_git_exe() else {
+            return;
+        };
+        let tmp = TempDir::new("gp20");
+        let empty_cfg = tmp.path().join("empty.gitconfig");
+        fs::write(&empty_cfg, b"").unwrap();
+        let bare = tmp.path().join("remote.git");
+        let repo_a = tmp.path().join("repo_a");
+        let repo_b = tmp.path().join("repo_b");
+        fs::create_dir_all(&bare).unwrap();
+        fs::create_dir_all(&repo_a).unwrap();
+
+        run_git_isolated(&git_exe, &bare, &empty_cfg, &["init", "--bare"]);
+        run_git_isolated(&git_exe, &repo_a, &empty_cfg, &["init"]);
+        for (k, v) in [
+            ("user.name", "ULIDE Test"),
+            ("user.email", "test@example.invalid"),
+            ("core.autocrlf", "false"),
+        ] {
+            run_git_isolated(&git_exe, &repo_a, &empty_cfg, &["config", k, v]);
+        }
+        fs::write(repo_a.join("shared.txt"), "v1\n").unwrap();
+        run_git_isolated(&git_exe, &repo_a, &empty_cfg, &["add", "--", "shared.txt"]);
+        run_git_isolated(&git_exe, &repo_a, &empty_cfg, &["commit", "-m", "initial"]);
+        let bare_str = bare.to_string_lossy().into_owned();
+        run_git_isolated(
+            &git_exe,
+            &repo_a,
+            &empty_cfg,
+            &["remote", "add", "origin", &bare_str],
+        );
+        run_git_isolated(
+            &git_exe,
+            &repo_a,
+            &empty_cfg,
+            &["push", "-u", "origin", "HEAD"],
+        );
+
+        let repo_b_str = repo_b.to_string_lossy().into_owned();
+        run_git_isolated(
+            &git_exe,
+            tmp.path(),
+            &empty_cfg,
+            &["clone", &bare_str, &repo_b_str],
+        );
+        for (k, v) in [
+            ("user.name", "ULIDE Test"),
+            ("user.email", "test@example.invalid"),
+            ("core.autocrlf", "false"),
+        ] {
+            run_git_isolated(&git_exe, &repo_b, &empty_cfg, &["config", k, v]);
+        }
+
+        let cancel = AtomicBool::new(false);
+        let timeout = Duration::from_secs(10);
+        let run_in = |dir: &Path, op: &GitOp| {
+            run_op_with_env(dir, op, isolated_git_env(&empty_cfg), timeout, &cancel)
+                .expect("run_op_with_env")
+        };
+
+        // repo_a で追加コミットし、GitOp::Push で bare へ送信
+        fs::write(repo_a.join("shared.txt"), "v2-from-a\n").unwrap();
+        assert_eq!(
+            run_in(
+                &repo_a,
+                &GitOp::StageFile {
+                    repo_rel: "shared.txt".into(),
+                }
+            )
+            .exit_code,
+            0
+        );
+        assert_eq!(
+            run_in(
+                &repo_a,
+                &GitOp::Commit {
+                    message: "update from a".into(),
+                }
+            )
+            .exit_code,
+            0
+        );
+        let push = run_in(&repo_a, &GitOp::Push);
+        assert_eq!(
+            push.exit_code,
+            0,
+            "push failed: {}",
+            String::from_utf8_lossy(&push.stdout)
+        );
+
+        // repo_b で GitOp::Fetch → GitOp::Pull (--ff-only) 成功
+        let fetch = run_in(&repo_b, &GitOp::Fetch);
+        assert_eq!(
+            fetch.exit_code,
+            0,
+            "fetch failed: {}",
+            String::from_utf8_lossy(&fetch.stdout)
+        );
+        let pull = run_in(&repo_b, &GitOp::Pull);
+        assert_eq!(
+            pull.exit_code,
+            0,
+            "pull --ff-only failed: {}",
+            String::from_utf8_lossy(&pull.stdout)
+        );
+        assert_eq!(
+            fs::read_to_string(repo_b.join("shared.txt")).unwrap(),
+            "v2-from-a\n"
+        );
+
+        // 分岐を作成：repo_a から別コミットを push し、repo_b にもローカルコミットを作る
+        fs::write(repo_a.join("from_a.txt"), "a-only\n").unwrap();
+        assert_eq!(
+            run_in(&repo_a, &GitOp::StageAll { scope_rel: None }).exit_code,
+            0
+        );
+        assert_eq!(
+            run_in(
+                &repo_a,
+                &GitOp::Commit {
+                    message: "diverge a".into(),
+                }
+            )
+            .exit_code,
+            0
+        );
+        assert_eq!(run_in(&repo_a, &GitOp::Push).exit_code, 0);
+
+        fs::write(repo_b.join("from_b.txt"), "b-only\n").unwrap();
+        assert_eq!(
+            run_in(&repo_b, &GitOp::StageAll { scope_rel: None }).exit_code,
+            0
+        );
+        assert_eq!(
+            run_in(
+                &repo_b,
+                &GitOp::Commit {
+                    message: "diverge b".into(),
+                }
+            )
+            .exit_code,
+            0
+        );
+
+        // 分岐状態の GitOp::Pull (--ff-only) は非 0 で失敗し、ローカルの from_b.txt を破壊しない
+        let diverged_pull = run_in(&repo_b, &GitOp::Pull);
+        assert_ne!(
+            diverged_pull.exit_code, 0,
+            "diverged --ff-only pull must fail"
+        );
+        assert!(
+            !diverged_pull.stdout.is_empty(),
+            "merged stderr diagnostic should be present on diverged pull"
+        );
+        assert_eq!(
+            fs::read_to_string(repo_b.join("from_b.txt")).unwrap(),
+            "b-only\n"
+        );
+        assert!(
+            !repo_b.join("from_a.txt").exists(),
+            "diverged --ff-only pull must not merge remote changes"
+        );
+    }
+
+    /// GP21: 実 `git` リポジトリで `StashPush` → `ListStashes` → `StashApply` → `StashPop` → `StashDrop` の一連を検証する。
+    #[test]
+    fn gp21_real_git_stash_lifecycle() {
+        let Some(git_exe) = resolve_git_exe() else {
+            return;
+        };
+        let tmp = TempDir::new("gp21");
+        let empty_cfg = tmp.path().join("empty.gitconfig");
+        fs::write(&empty_cfg, b"").unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        run_git_isolated(&git_exe, &repo, &empty_cfg, &["init"]);
+        for (k, v) in [
+            ("user.name", "ULIDE Test"),
+            ("user.email", "test@example.invalid"),
+            ("core.autocrlf", "false"),
+        ] {
+            run_git_isolated(&git_exe, &repo, &empty_cfg, &["config", k, v]);
+        }
+        fs::write(repo.join("file.txt"), "v1\n").unwrap();
+        run_git_isolated(&git_exe, &repo, &empty_cfg, &["add", "--", "file.txt"]);
+        run_git_isolated(&git_exe, &repo, &empty_cfg, &["commit", "-m", "initial"]);
+
+        let cancel = AtomicBool::new(false);
+        let timeout = Duration::from_secs(5);
+        let run = |op: &GitOp| {
+            run_op_with_env(&repo, op, isolated_git_env(&empty_cfg), timeout, &cancel)
+                .expect("run_op_with_env")
+        };
+
+        // 1) メッセージ付き StashPush
+        fs::write(repo.join("file.txt"), "v2-wip\n").unwrap();
+        let push1 = run(&GitOp::StashPush {
+            message: Some("wip feature".into()),
+        });
+        assert_eq!(
+            push1.exit_code,
+            0,
+            "stash push1 failed: {}",
+            String::from_utf8_lossy(&push1.stdout)
+        );
+        assert_eq!(fs::read_to_string(repo.join("file.txt")).unwrap(), "v1\n");
+
+        // 2) メッセージなし StashPush
+        fs::write(repo.join("file.txt"), "v3-anon\n").unwrap();
+        let push2 = run(&GitOp::StashPush { message: None });
+        assert_eq!(
+            push2.exit_code,
+            0,
+            "stash push2 failed: {}",
+            String::from_utf8_lossy(&push2.stdout)
+        );
+        assert_eq!(fs::read_to_string(repo.join("file.txt")).unwrap(), "v1\n");
+
+        // 3) ListStashes（タブ区切り 3 列、2 件）
+        let list1 = run(&GitOp::ListStashes);
+        assert_eq!(list1.exit_code, 0);
+        let list1_txt = String::from_utf8(list1.stdout).unwrap();
+        let lines1: Vec<&str> = list1_txt.lines().collect();
+        assert_eq!(lines1.len(), 2, "expected 2 stashes: {list1_txt:?}");
+        assert!(lines1[0].starts_with("stash@{0}\t"));
+        assert!(lines1[1].starts_with("stash@{1}\t"));
+        assert!(lines1[1].contains("wip feature"));
+        assert_eq!(lines1[0].split('\t').count(), 3);
+        assert_eq!(lines1[1].split('\t').count(), 3);
+
+        // 4) StashApply（stash@{1} を適用してもリスト件数は 2 のまま）
+        let apply = run(&GitOp::StashApply {
+            stash_ref: "stash@{1}".into(),
+        });
+        assert_eq!(
+            apply.exit_code,
+            0,
+            "stash apply failed: {}",
+            String::from_utf8_lossy(&apply.stdout)
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("file.txt")).unwrap(),
+            "v2-wip\n"
+        );
+        let list_after_apply = String::from_utf8(run(&GitOp::ListStashes).stdout).unwrap();
+        assert_eq!(list_after_apply.lines().count(), 2);
+
+        // 作業ツリーを HEAD へ戻してから StashPop（stash@{0} を復元して削除）
+        assert_eq!(
+            run(&GitOp::DiscardWorktree {
+                repo_rel: "file.txt".into(),
+            })
+            .exit_code,
+            0
+        );
+        assert_eq!(fs::read_to_string(repo.join("file.txt")).unwrap(), "v1\n");
+
+        let pop = run(&GitOp::StashPop {
+            stash_ref: "stash@{0}".into(),
+        });
+        assert_eq!(
+            pop.exit_code,
+            0,
+            "stash pop failed: {}",
+            String::from_utf8_lossy(&pop.stdout)
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("file.txt")).unwrap(),
+            "v3-anon\n"
+        );
+        let list_after_pop = String::from_utf8(run(&GitOp::ListStashes).stdout).unwrap();
+        let lines_after_pop: Vec<&str> = list_after_pop.lines().collect();
+        assert_eq!(lines_after_pop.len(), 1);
+        assert!(lines_after_pop[0].starts_with("stash@{0}\t"));
+        assert!(lines_after_pop[0].contains("wip feature"));
+
+        // 5) StashDrop（残り 1 件を削除して空になる）
+        let drop_res = run(&GitOp::StashDrop {
+            stash_ref: "stash@{0}".into(),
+        });
+        assert_eq!(
+            drop_res.exit_code,
+            0,
+            "stash drop failed: {}",
+            String::from_utf8_lossy(&drop_res.stdout)
+        );
+        let list_final = run(&GitOp::ListStashes);
+        assert_eq!(list_final.exit_code, 0);
+        assert!(list_final.stdout.is_empty());
+    }
+
+    /// GP22: 実 `git` リポジトリで `FileLog`（リネーム追跡）・`Blame`（コミット済み＋未コミット行）・`ShowCommitDiff` を検証する。
+    #[test]
+    fn gp22_real_git_file_log_blame_and_show_commit_diff() {
+        let Some(git_exe) = resolve_git_exe() else {
+            return;
+        };
+        let tmp = TempDir::new("gp22");
+        let empty_cfg = tmp.path().join("empty.gitconfig");
+        fs::write(&empty_cfg, b"").unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        run_git_isolated(&git_exe, &repo, &empty_cfg, &["init"]);
+        for (k, v) in [
+            ("user.name", "ULIDE Test"),
+            ("user.email", "test@example.invalid"),
+            ("core.autocrlf", "false"),
+        ] {
+            run_git_isolated(&git_exe, &repo, &empty_cfg, &["config", k, v]);
+        }
+
+        // コミット 1: old_name.txt 作成
+        fs::write(repo.join("old_name.txt"), "alpha\nbeta\ngamma\ndelta\n").unwrap();
+        run_git_isolated(&git_exe, &repo, &empty_cfg, &["add", "--", "old_name.txt"]);
+        run_git_isolated(
+            &git_exe,
+            &repo,
+            &empty_cfg,
+            &["commit", "-m", "first commit"],
+        );
+
+        // コミット 2: new_name.txt へリネーム＋一部編集（--follow で追跡されること）
+        run_git_isolated(
+            &git_exe,
+            &repo,
+            &empty_cfg,
+            &["mv", "old_name.txt", "new_name.txt"],
+        );
+        fs::write(
+            repo.join("new_name.txt"),
+            "alpha\nbeta-edited\ngamma\ndelta\n",
+        )
+        .unwrap();
+        run_git_isolated(&git_exe, &repo, &empty_cfg, &["add", "--", "new_name.txt"]);
+        run_git_isolated(
+            &git_exe,
+            &repo,
+            &empty_cfg,
+            &["commit", "-m", "rename and edit"],
+        );
+
+        let cancel = AtomicBool::new(false);
+        let timeout = Duration::from_secs(5);
+        let run = |op: &GitOp| {
+            run_op_with_env(&repo, op, isolated_git_env(&empty_cfg), timeout, &cancel)
+                .expect("run_op_with_env")
+        };
+
+        // 1) FileLog (--follow でリネーム前後の 2 コミットが返る)
+        let log = run(&GitOp::FileLog {
+            repo_rel: "new_name.txt".into(),
+        });
+        assert_eq!(log.exit_code, 0);
+        let log_txt = String::from_utf8(log.stdout).unwrap();
+        let log_lines: Vec<&str> = log_txt.lines().collect();
+        assert_eq!(
+            log_lines.len(),
+            2,
+            "expected 2 commits with --follow: {log_txt:?}"
+        );
+        let fields_latest: Vec<&str> = log_lines[0].split('\t').collect();
+        let fields_first: Vec<&str> = log_lines[1].split('\t').collect();
+        assert_eq!(fields_latest.len(), 5, "log fields: {fields_latest:?}");
+        assert_eq!(fields_first.len(), 5, "log fields: {fields_first:?}");
+        let latest_oid = fields_latest[0];
+        let first_oid = fields_first[0];
+        assert!(validate_commit_oid(latest_oid) && latest_oid.len() == 40);
+        assert!(validate_commit_oid(first_oid) && first_oid.len() == 40);
+        assert_eq!(fields_latest[3], "ULIDE Test");
+        assert_eq!(fields_latest[4], "rename and edit");
+        assert_eq!(fields_first[4], "first commit");
+
+        // 2) Blame (--porcelain: コミット済み行 + 未コミット行の 0000...0000 が含まれる)
+        fs::write(
+            repo.join("new_name.txt"),
+            "alpha\nbeta-edited\ngamma\ndelta\nuncommitted-line\n",
+        )
+        .unwrap();
+        let blame = run(&GitOp::Blame {
+            repo_rel: "new_name.txt".into(),
+        });
+        assert_eq!(blame.exit_code, 0);
+        let blame_txt = String::from_utf8(blame.stdout).unwrap();
+        assert!(
+            blame_txt.contains(first_oid),
+            "blame should reference first commit: {blame_txt:?}"
+        );
+        assert!(
+            blame_txt.contains(latest_oid),
+            "blame should reference latest commit: {blame_txt:?}"
+        );
+        assert!(
+            blame_txt.contains("0000000000000000000000000000000000000000"),
+            "blame should contain zero OID for uncommitted line: {blame_txt:?}"
+        );
+        assert!(blame_txt.contains("\tuncommitted-line"));
+
+        // 3) ShowCommitDiff (特定コミットのヘッダ＋ unified=3 差分が返る)
+        let show = run(&GitOp::ShowCommitDiff {
+            oid: latest_oid.to_string(),
+            repo_rel: "new_name.txt".into(),
+        });
+        assert_eq!(show.exit_code, 0);
+        let show_txt = String::from_utf8(show.stdout).unwrap();
+        assert!(
+            show_txt.contains(&format!("commit {latest_oid}")),
+            "show header missing oid: {show_txt:?}"
+        );
+        assert!(show_txt.contains("rename and edit"));
+        assert!(show_txt.contains("+beta-edited"));
     }
 }

@@ -3477,13 +3477,13 @@ mod tests {
         assert!(r.handled && r.repaint);
         assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 5 });
         let m = r.open_menu.expect("Git メニュー");
-        assert_eq!(m.items.len(), 21);
+        assert_eq!(m.items.len(), 28);
         assert_eq!(
             m.items
                 .iter()
                 .filter(|e| matches!(e, PopupEntry::Separator))
                 .count(),
-            4
+            5
         );
         assert_eq!(m.anchor.x, s.menu_title_ranges()[5].0);
         // 項目 1（ソース管理を表示）を実行してメニューを閉じる
@@ -3491,8 +3491,8 @@ mod tests {
         assert_eq!(out.commands, vec![Command::ViewSourceControl]);
         assert_eq!(s.menu_bar_state(), MenuBarState::Inactive);
 
-        // ワークスペース必須の項目（2, 3, 6, 7, 8）は workspace_open == false で無効
-        for id in [2, 3, 6, 7, 8] {
+        // ワークスペース必須の項目（2, 3, 4, 5, 6, 9, 10, 11, 12）は workspace_open == false で無効
+        for id in [2, 3, 4, 5, 6, 9, 10, 11, 12] {
             s.on_key_down(&key(0x47, "A"), &CX);
             let out = s.on_menu_result(MenuOutcome::Selected(id), &CX);
             assert!(
@@ -3501,25 +3501,31 @@ mod tests {
             );
         }
 
-        // 項目 1〜17 すべて（workspace_open == true）
+        // 項目 1〜23 すべて（workspace_open == true）
         for (id, cmd) in [
             (1, Command::ViewSourceControl),
             (2, Command::GitSwitchBranch),
             (3, Command::GitRefresh),
-            (4, Command::GitStageFile),
-            (5, Command::GitUnstageFile),
-            (6, Command::GitStageAll),
-            (7, Command::GitUnstageAll),
-            (8, Command::GitCommit),
-            (9, Command::GitShowDiff),
-            (10, Command::GitNextChange),
-            (11, Command::GitPrevChange),
-            (12, Command::GitNextConflict),
-            (13, Command::GitPrevConflict),
-            (14, Command::GitAcceptCurrent),
-            (15, Command::GitAcceptIncoming),
-            (16, Command::GitAcceptBoth),
-            (17, Command::GitDiscardFile),
+            (4, Command::GitFetch),
+            (5, Command::GitPull),
+            (6, Command::GitPush),
+            (7, Command::GitStageFile),
+            (8, Command::GitUnstageFile),
+            (9, Command::GitStageAll),
+            (10, Command::GitUnstageAll),
+            (11, Command::GitCommit),
+            (12, Command::GitStash),
+            (13, Command::GitShowDiff),
+            (14, Command::GitFileHistory),
+            (15, Command::GitBlame),
+            (16, Command::GitNextChange),
+            (17, Command::GitPrevChange),
+            (18, Command::GitNextConflict),
+            (19, Command::GitPrevConflict),
+            (20, Command::GitAcceptCurrent),
+            (21, Command::GitAcceptIncoming),
+            (22, Command::GitAcceptBoth),
+            (23, Command::GitDiscardFile),
         ] {
             s.on_key_down(&key(0x47, "A"), &ws);
             let out = s.on_menu_result(MenuOutcome::Selected(id), &ws);

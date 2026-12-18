@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-/// 許可された Git 操作のみ（任意コマンド実行の口を作らない：FR-003、ASM-031、単位 #22・#23）。
+/// 許可された Git 操作のみ（任意コマンド実行の口を作らない：FR-003、ASM-031、単位 #22・#23・#24）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GitOp {
     /// `rev-parse --show-toplevel --git-dir --show-prefix`
@@ -42,6 +42,28 @@ pub enum GitOp {
     SwitchBranch { name: String },
     /// `checkout -b <name>`（単位 #23）
     CreateBranch { name: String },
+    /// `fetch`（単位 #24）
+    Fetch,
+    /// `pull --ff-only`（単位 #24）
+    Pull,
+    /// `push`（単位 #24）
+    Push,
+    /// `stash list --format=%gd%x09%ci%x09%gs`（単位 #24）
+    ListStashes,
+    /// `stash push [-m <message>]`（単位 #24）
+    StashPush { message: Option<String> },
+    /// `stash apply <stash_ref>`（単位 #24）
+    StashApply { stash_ref: String },
+    /// `stash pop <stash_ref>`（単位 #24）
+    StashPop { stash_ref: String },
+    /// `stash drop <stash_ref>`（単位 #24）
+    StashDrop { stash_ref: String },
+    /// `log --follow --max-count=100 --date=short --format=%H%x09%h%x09%ad%x09%an%x09%s -- <repo_rel>`（単位 #24）
+    FileLog { repo_rel: String },
+    /// `blame --porcelain -- <repo_rel>`（単位 #24）
+    Blame { repo_rel: String },
+    /// `show --no-ext-diff --no-color --unified=3 --format=medium <oid> -- <repo_rel>`（単位 #24）
+    ShowCommitDiff { oid: String, repo_rel: String },
 }
 
 /// Git コマンドの標準出力結果。

@@ -1,0 +1,11 @@
+# Assumptions (auto mode)
+
+Decisions made without a human. Review in the PR and set Status to Approved or Rejected.
+
+| ID | Date | Skill | Decision point | Chosen | Rationale | Alternatives | Status |
+|----|------|-------|----------------|--------|-----------|--------------|--------|
+| A-001 | 2026-12-18 | feature-clarify | Pull / Push の安全方針（マージ戦略・強制プッシュ・上流未設定時の扱い） | Pull は早送り限定（`git pull --ff-only`）、Push は通常プッシュのみ（`git push`、強制不可、上流未設定時は `NoUpstream` として案内）。認証は非対話（`GIT_TERMINAL_PROMPT=0` + `-c credential.interactive=never`）で既存環境を利用し、自動フェッチは行わない | 非破壊・予測可能な挙動を守り、`pull.rebase` 未設定環境でも確実に動作させ、分岐時の意図しないマージコミットやハングを防ぐため（憲章原則 I・V、NFR-013） | `git pull --no-edit` で自動マージする、`git push -u origin <branch>` を自動推測する | Unreviewed |
+| A-002 | 2026-12-18 | feature-clarify | リモート同期のタイムアウト・進行通知・排他 | Fetch / Pull / Push はタイムアウト 30 秒（ローカル操作は 5 秒のまま）・キャンセル可能・Job Object 管理とし、実行中はステータスバーへ進行通知（`I-423`）を出して他の書き込み／同期操作を排他（`I-421`）する | ネットワーク往復は 5 秒を超え得る一方、無制限待機や多重起動によるロック競合・終了時プロセス残存（NFR-018）を防ぐため | ローカルと同じ 5 秒固定にする、タイムアウトなしにする | Unreviewed |
+| A-003 | 2026-12-18 | feature-clarify | Stash の保存対象・UI 形態・破壊的操作確認 | 遅延生成・閉鎖時即解放の軽量オーバーレイ `StashPicker` で、追跡済み変更の保存（`git stash push [-m <msg>]`）と一覧の Apply（`Enter`・非破壊）／Pop（`Shift+Enter`）／Drop（`Delete`・警告付き確認ダイアログ `C-012`・既定＝キャンセル）を提供する | 起動時・アイドル時コスト 0 とコードサイズ最小化を保ちつつ、未追跡ディレクトリの走査遅延や誤削除を防ぐため | ソース管理パネル内に常設セクションを追加する、`--include-untracked` を既定にする | Unreviewed |
+| A-004 | 2026-12-18 | feature-clarify | ファイル履歴・Blame の表示形式とコミット差分連携 | オンデマンド取得のみ（自動実行なし）で既存の読み取り専用仮想タブ（`{name}（履歴）`、`{name}（Blame）`、`{name}（{oid}）`）を再利用する。履歴は `--follow --max-count=100`、Blame は `--porcelain` で 1 対 1 行対応＋元カーソル行へ自動移動し、両タブから `Enter`／ダブルクリックでコミット差分タブへ遷移する | 常駐の行内 CodeLens・ホバーや専用タイムラインパネルを避け、通常編集の入力遅延・メモリ・exe サイズへの影響を最小化しつつ十分な調査導線を提供するため | エディタ行末に常時 Blame 注釈を描画する、専用履歴パネルを新設する | Unreviewed |
+| A-005 | 2026-12-18 | feature-clarify | メニュー構成とショートカット割り当て | Fetch / Pull / Push / Stash は誤実行防止のためグローバルショートカットを設けず［Git(G)］メニュー（アクセスキー `F`/`I`/`O`/`T`）とパネル上部ボタン（Pull/Push）で提供し、読み取り専用の履歴・Blame に `Ctrl+Alt+H`・`Ctrl+Alt+B`（`Scope::EditorOrTree`）を割り当てる | VS Code と同様にネットワーク・破壊系操作の誤打鍵を防ぎつつ、既存のキー・将来の全文検索（`Ctrl+Shift+F`/`H`）・ターミナルおよび専用ウィンドウ（SCR-019）と衝突しないため | Fetch/Pull/Push にも `Ctrl+Shift+*` を割り当てる、ショートカットを一切設けない | Unreviewed |

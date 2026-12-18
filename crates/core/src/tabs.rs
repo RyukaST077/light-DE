@@ -12,7 +12,7 @@ use ulide_platform::fs::{Baseline, Paths};
 use crate::buffer::{Buffer, Eol};
 use crate::editor::{EditorState, Selection};
 use crate::fileio::Loaded;
-use crate::git::{DiffLineKind, DiffScope};
+use crate::git::{CommitOid, DiffLineKind, DiffScope};
 use crate::syntax::Highlighter;
 
 /// ウィンドウタイトルの末尾（00_Screen_Common §3.1）。
@@ -62,7 +62,7 @@ pub struct ReloadApplied {
     pub col: usize,
 }
 
-/// 仮想差分タブの付帯データ（単位 #22・#23）。通常のファイルタブでは `None`。
+/// 仮想差分・履歴・Blame タブの付帯データ（単位 #22・#23・#24）。通常のファイルタブでは `None`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffTabData {
     pub source_path: PathBuf,
@@ -70,6 +70,8 @@ pub struct DiffTabData {
     pub scope: DiffScope,
     pub line_kinds: Vec<DiffLineKind>,
     pub hunk_lines: Vec<usize>,
+    /// History / Blame タブの各行に対応するコミット OID（通常差分タブは空 `Vec`）。
+    pub line_oids: Vec<CommitOid>,
     pub truncated: bool,
 }
 
@@ -230,6 +232,33 @@ impl Tab {
         hunk_lines: Vec<usize>,
         truncated: bool,
     ) -> Tab {
+        Self::from_git_view(
+            id,
+            source_path,
+            repo_rel,
+            scope,
+            text,
+            line_kinds,
+            hunk_lines,
+            Vec::new(),
+            truncated,
+        )
+    }
+
+    /// 仮想 Git ビュータブ（差分・履歴・Blame・コミット差分：単位 #22〜#24）。
+    /// 読み取り専用・未保存扱いしない・構文ハイライト無し。
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_git_view(
+        id: TabId,
+        source_path: PathBuf,
+        repo_rel: String,
+        scope: DiffScope,
+        text: &str,
+        line_kinds: Vec<DiffLineKind>,
+        hunk_lines: Vec<usize>,
+        line_oids: Vec<CommitOid>,
+        truncated: bool,
+    ) -> Tab {
         let display_override = Some(diff_display_name(&source_path, &repo_rel, scope));
         let editor = EditorState::from_loaded(Buffer::from_text(text, Eol::Lf), true);
         let saved_state = editor.undo.state_id();
@@ -256,6 +285,7 @@ impl Tab {
                 scope,
                 line_kinds,
                 hunk_lines,
+                line_oids,
                 truncated,
             }),
         }
@@ -323,13 +353,13 @@ impl Tab {
             && self.editor.buffer.is_empty()
     }
 
-    /// ツールチップ：フルパス、仮想差分タブは「{元パス}{scope.tab_suffix()}」、新規は「無題-n（未保存）」（FR-020）。
+    /// ツールチップ：フルパス、仮想差分・履歴・Blame タブは「{元パス}{scope.format_tab_suffix()}」、新規は「無題-n（未保存）」（FR-020）。
     pub fn tooltip(&self) -> String {
         if let Some(diff) = &self.diff_view {
             return format!(
                 "{}{}",
                 diff.source_path.to_string_lossy(),
-                diff.scope.tab_suffix()
+                diff.scope.format_tab_suffix()
             );
         }
         match (&self.path, self.untitled_no) {
@@ -512,6 +542,32 @@ impl Tabs {
         hunk_lines: Vec<usize>,
         truncated: bool,
     ) -> TabId {
+        self.open_or_update_git_view(
+            source_path,
+            repo_rel,
+            scope,
+            text,
+            line_kinds,
+            hunk_lines,
+            Vec::new(),
+            truncated,
+        )
+    }
+
+    /// 仮想 Git ビュータブ（差分・履歴・Blame・コミット差分）を開く、または同一 `(source_path, scope)` の
+    /// 既存タブを更新してアクティブ化する（単位 #22〜#24）。起動時の空「無題-1」は置き換えない。
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_or_update_git_view(
+        &mut self,
+        source_path: PathBuf,
+        repo_rel: String,
+        scope: DiffScope,
+        text: &str,
+        line_kinds: Vec<DiffLineKind>,
+        hunk_lines: Vec<usize>,
+        line_oids: Vec<CommitOid>,
+        truncated: bool,
+    ) -> TabId {
         if let Some(id) = self.find_diff_by_source_and_scope(&source_path, scope) {
             let display_name = diff_display_name(&source_path, &repo_rel, scope);
             if let Some(tab) = self.get_mut(id) {
@@ -528,6 +584,7 @@ impl Tabs {
                     scope,
                     line_kinds,
                     hunk_lines,
+                    line_oids,
                     truncated,
                 });
             }
@@ -535,7 +592,7 @@ impl Tabs {
             return id;
         }
         let id = self.alloc_id();
-        let tab = Tab::from_diff(
+        let tab = Tab::from_git_view(
             id,
             source_path,
             repo_rel,
@@ -543,6 +600,7 @@ impl Tabs {
             text,
             line_kinds,
             hunk_lines,
+            line_oids,
             truncated,
         );
         self.insert_and_activate(tab);
@@ -878,14 +936,14 @@ fn parent_label(p: &Path) -> Option<String> {
     })
 }
 
-/// 仮想差分タブの表示名（`{ファイル名}{scope.tab_suffix()}`、無ければ `repo_rel`）。
+/// 仮想差分・履歴・Blame タブの表示名（`{ファイル名}{scope.format_tab_suffix()}`、無ければ `repo_rel`）。
 fn diff_display_name(source_path: &Path, repo_rel: &str, scope: DiffScope) -> String {
     let name = source_path
         .file_name()
         .map(|n| n.to_string_lossy())
         .filter(|n| !n.is_empty())
         .unwrap_or(std::borrow::Cow::Borrowed(repo_rel));
-    format!("{name}{}", scope.tab_suffix())
+    format!("{name}{}", scope.format_tab_suffix())
 }
 
 fn split_extended(s: &str) -> (bool, &str) {
@@ -2372,6 +2430,152 @@ mod tests {
         assert!(closed_rest.contains(&b_staged));
         assert!(closed_rest.contains(&b_unstaged));
         assert_eq!(t.len(), 2);
+        assert!(t.iter().all(|tab| !tab.is_diff_view()));
+    }
+
+    #[test]
+    fn tb01_to_tb06_history_blame_commit_tabs_and_line_oids() {
+        let mut t = Tabs::empty();
+        let file_a = open(&mut t, r"C:\repo\src\main.rs");
+        let oid1 = CommitOid::parse("0123456789abcdef0123456789abcdef01234567").unwrap();
+        let oid2 = CommitOid::parse("fedcba9876543210fedcba9876543210fedcba98").unwrap();
+
+        // TB01: History タブの表示名・ツールチップ・line_oids・uses_diff_colors
+        let hist_id = t.open_or_update_git_view(
+            PathBuf::from(r"C:\repo\src\main.rs"),
+            "src/main.rs".into(),
+            DiffScope::History,
+            "# header\n# info\n\n01234567  2026-12-18  Alice  init",
+            vec![],
+            vec![],
+            vec![CommitOid::EMPTY, CommitOid::EMPTY, CommitOid::EMPTY, oid1],
+            false,
+        );
+        let hist = t.get(hist_id).unwrap();
+        assert_eq!(hist.display().name, "main.rs（履歴）");
+        assert_eq!(hist.tooltip(), r"C:\repo\src\main.rs（履歴）");
+        assert!(hist.display().read_only);
+        assert!(!hist.is_dirty());
+        let hd = hist.diff_view.as_ref().unwrap();
+        assert_eq!(hd.scope, DiffScope::History);
+        assert!(!hd.scope.uses_diff_colors());
+        assert!(hd.scope.supports_commit_drilldown());
+        assert_eq!(hd.line_oids.len(), 4);
+        assert_eq!(hd.line_oids[3], oid1);
+
+        // TB02: Blame タブは同一ファイルの History と別タブで併存する
+        let blame_id = t.open_or_update_git_view(
+            PathBuf::from(r"C:\repo\src\main.rs"),
+            "src/main.rs".into(),
+            DiffScope::Blame,
+            "01234567 2026-12-18 Alice        | fn main() {}\n00000000 (未コミット)            | // wip",
+            vec![],
+            vec![],
+            vec![oid1, CommitOid::EMPTY],
+            false,
+        );
+        assert_ne!(blame_id, hist_id);
+        let blame = t.get(blame_id).unwrap();
+        assert_eq!(blame.display().name, "main.rs（Blame）");
+        assert_eq!(blame.tooltip(), r"C:\repo\src\main.rs（Blame）");
+        let bd = blame.diff_view.as_ref().unwrap();
+        assert!(!bd.scope.uses_diff_colors());
+        assert!(bd.scope.supports_commit_drilldown());
+        assert_eq!(bd.line_oids, vec![oid1, CommitOid::EMPTY]);
+
+        // TB03: Commit(oid) タブの表示名・ツールチップ・色付けフラグ・異なる OID で併存
+        let c1_id = t.open_or_update_diff(
+            PathBuf::from(r"C:\repo\src\main.rs"),
+            "src/main.rs".into(),
+            DiffScope::Commit(oid1),
+            "+fn main() {}",
+            vec![DiffLineKind::Added],
+            vec![],
+            false,
+        );
+        let c2_id = t.open_or_update_diff(
+            PathBuf::from(r"C:\repo\src\main.rs"),
+            "src/main.rs".into(),
+            DiffScope::Commit(oid2),
+            "-fn main() {}",
+            vec![DiffLineKind::Deleted],
+            vec![],
+            false,
+        );
+        assert_ne!(c1_id, c2_id);
+        assert_ne!(c1_id, hist_id);
+        assert_ne!(c1_id, blame_id);
+        let c1 = t.get(c1_id).unwrap();
+        assert_eq!(c1.display().name, "main.rs（01234567）");
+        assert_eq!(c1.tooltip(), r"C:\repo\src\main.rs（01234567）");
+        assert!(c1.diff_view.as_ref().unwrap().scope.uses_diff_colors());
+        assert!(c1.diff_view.as_ref().unwrap().line_oids.is_empty());
+        assert_eq!(t.get(c2_id).unwrap().display().name, "main.rs（fedcba98）");
+
+        // TB04: 同一 (source_path, History) の再実行は既存タブを更新再利用し line_oids も更新される
+        let hist_again = t.open_or_update_git_view(
+            PathBuf::from(r"c:/REPO/SRC/MAIN.RS"),
+            "src/main.rs".into(),
+            DiffScope::History,
+            "# updated\n# info\n\nfedcba98  2026-12-19  Bob  fix",
+            vec![],
+            vec![],
+            vec![CommitOid::EMPTY, CommitOid::EMPTY, CommitOid::EMPTY, oid2],
+            true,
+        );
+        assert_eq!(hist_again, hist_id);
+        assert_eq!(t.active_id(), Some(hist_id));
+        let hd2 = t.get(hist_id).unwrap().diff_view.as_ref().unwrap();
+        assert_eq!(hd2.line_oids[3], oid2);
+        assert!(hd2.truncated);
+
+        // TB05: close_diff_for_source は History / Blame / Commit を含め対象ファイルの仮想タブをすべて閉じる
+        let other_hist = t.open_or_update_git_view(
+            PathBuf::from(r"C:\repo\src\lib.rs"),
+            "src/lib.rs".into(),
+            DiffScope::History,
+            "# other",
+            vec![],
+            vec![],
+            vec![CommitOid::EMPTY],
+            false,
+        );
+        let closed_main = t.close_diff_for_source(Path::new(r"C:\repo\src\main.rs"));
+        assert_eq!(closed_main.len(), 4);
+        assert!(closed_main.contains(&hist_id));
+        assert!(closed_main.contains(&blame_id));
+        assert!(closed_main.contains(&c1_id));
+        assert!(closed_main.contains(&c2_id));
+        assert!(t.get(file_a).is_some());
+        assert!(t.get(other_hist).is_some());
+
+        // TB06: close_all_diffs は残りの History / Blame / Commit タブもすべて閉じる
+        let other_blame = t.open_or_update_git_view(
+            PathBuf::from(r"C:\repo\src\lib.rs"),
+            "src/lib.rs".into(),
+            DiffScope::Blame,
+            "00000000 (未コミット)            | pub fn f() {}",
+            vec![],
+            vec![],
+            vec![CommitOid::EMPTY],
+            false,
+        );
+        let other_commit = t.open_or_update_diff(
+            PathBuf::from(r"C:\repo\src\lib.rs"),
+            "src/lib.rs".into(),
+            DiffScope::Commit(oid1),
+            "+pub fn f() {}",
+            vec![DiffLineKind::Added],
+            vec![],
+            false,
+        );
+        let closed_all = t.close_all_diffs();
+        assert_eq!(closed_all.len(), 3);
+        assert!(closed_all.contains(&other_hist));
+        assert!(closed_all.contains(&other_blame));
+        assert!(closed_all.contains(&other_commit));
+        assert_eq!(t.len(), 1);
+        assert!(t.get(file_a).is_some());
         assert!(t.iter().all(|tab| !tab.is_diff_view()));
     }
 }

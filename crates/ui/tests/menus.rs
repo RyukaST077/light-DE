@@ -60,7 +60,7 @@ fn item_counts_and_separator_positions() {
         (4, &[]),
         (9, &[3, 6]),
         (6, &[3]),
-        (21, &[3, 9, 13, 19]),
+        (28, &[3, 7, 14, 20, 26]),
     ];
     for (i, (n, seps)) in want.iter().enumerate() {
         assert_eq!(MENUS[i].items.len(), *n, "{}", MENUS[i].title);
@@ -129,13 +129,20 @@ fn item_labels_match_design() {
             Some("ブランチの切替／作成(B)..."),
             Some("状態の更新(R)"),
             None,
+            Some("フェッチ(F)"),
+            Some("プル(I)"),
+            Some("プッシュ(O)"),
+            None,
             Some("このファイルをステージ(A)"),
             Some("このファイルをアンステージ(U)"),
             Some("すべての変更をステージ(E)"),
             Some("すべての変更をアンステージ(L)"),
             Some("コミット(M)..."),
+            Some("Stash の保存／一覧(T)..."),
             None,
             Some("差分を表示(D)"),
+            Some("このファイルの履歴を表示(H)"),
+            Some("このファイルの Blame を表示(W)"),
             Some("次の変更箇所へ移動(N)"),
             Some("前の変更箇所へ移動(P)"),
             None,
@@ -279,6 +286,18 @@ fn shortcuts_match_bindings() {
     assert_eq!(shortcut_text(Command::GitStageAll), None);
     assert_eq!(shortcut_text(Command::GitUnstageAll), None);
     assert_eq!(shortcut_text(Command::GitCommit), None);
+    assert_eq!(shortcut_text(Command::GitFetch), None);
+    assert_eq!(shortcut_text(Command::GitPull), None);
+    assert_eq!(shortcut_text(Command::GitPush), None);
+    assert_eq!(shortcut_text(Command::GitStash), None);
+    assert_eq!(
+        shortcut_text(Command::GitFileHistory).as_deref(),
+        Some("Ctrl+Alt+H")
+    );
+    assert_eq!(
+        shortcut_text(Command::GitBlame).as_deref(),
+        Some("Ctrl+Alt+B")
+    );
     assert!(!BINDINGS.is_empty());
 }
 
@@ -339,6 +358,8 @@ fn only_twenty_items_enabled_in_this_unit() {
             Command::GitStageFile,
             Command::GitUnstageFile,
             Command::GitShowDiff,
+            Command::GitFileHistory,
+            Command::GitBlame,
             Command::GitNextChange,
             Command::GitPrevChange,
             Command::GitNextConflict,
@@ -489,6 +510,8 @@ fn popup_enabled_set_for_this_unit() {
             "このファイルをステージ(A)",
             "このファイルをアンステージ(U)",
             "差分を表示(D)",
+            "このファイルの履歴を表示(H)",
+            "このファイルの Blame を表示(W)",
             "次の変更箇所へ移動(N)",
             "前の変更箇所へ移動(P)",
             "次のコンフリクトへ移動(C)",

@@ -55,6 +55,7 @@ const SOURCES: &[(&str, &str)] = sources![
     "ui/src/overlays/find_bar.rs",
     "ui/src/overlays/goto_line.rs",
     "ui/src/overlays/quick_open.rs",
+    "ui/src/overlays/stash_picker.rs",
     "ui/src/overlays/text_input.rs",
     "ui/src/shell.rs",
     "ui/src/shell/menu.rs",

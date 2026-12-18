@@ -23,8 +23,8 @@ use ulide_core::editor::Selection;
 use ulide_core::errlog::{ErrLog, Level, Record};
 use ulide_core::fileio::{Loaded, SaveDecision, SaveTarget, plan_save};
 use ulide_core::git::{
-    BranchItem, ChangeKind, ChangeSection, ConflictChoice, DiffScope, UnifiedDiff, jump_line_list,
-    resolve_conflict_edit,
+    BlameLine, BranchItem, ChangeKind, ChangeSection, CommitOid, ConflictChoice, DiffScope,
+    FileLogEntry, StashEntry, UnifiedDiff, jump_line_list, resolve_conflict_edit,
 };
 use ulide_core::settings::{LoadResult, Notice as SettingsNotice, Settings};
 use ulide_core::tabs::{Tab, TabId, TabView, Tabs};
@@ -45,7 +45,9 @@ use ulide_platform::{ErrorKind, PlatformError};
 use ulide_ui::editor_view::{GitEditorOverlay, ImeAction, TIMER_SYNTAX, notify_highlighter};
 use ulide_ui::messages::{self, BTN_DISCARD_CLOSE, BTN_SAVE_CLOSE, ConfirmId, FileOp};
 use ulide_ui::overlays::find_bar::{FindBar, FindMode};
-use ulide_ui::overlays::{BranchPicker, BranchPickerAction, FIND_TIMER};
+use ulide_ui::overlays::{
+    BranchPicker, BranchPickerAction, FIND_TIMER, StashPicker, StashPickerAction,
+};
 use ulide_ui::shell::SidebarMode;
 use ulide_ui::{
     Area, Command, CommandContext, EditorView, GotoLine, InputResult, MenuBarState, NOTICE_MS,
@@ -59,9 +61,10 @@ use crate::file_flow::{
 };
 use crate::find_flow::{self, FindJob, FindMemory};
 use crate::git_flow::{
-    BranchesPlan, DiscardOutcome, DiscardPlan, GIT_DEBOUNCE_MS, GitAvailability, GitFlow,
-    GitStatusUpdate, RefreshAction, TIMER_GIT_REFRESH, UnifiedOutcome, UnifiedPlan, WriteOutcome,
-    WritePlan, error_cause_text,
+    BlameOutcome, BranchesPlan, DiscardOutcome, DiscardPlan, GIT_DEBOUNCE_MS, GitAvailability,
+    GitFlow, GitStatusUpdate, HistoryOutcome, RefreshAction, RemoteSyncKind, StashOpKind,
+    StashesPlan, TIMER_GIT_REFRESH, UnifiedOutcome, UnifiedPlan, WriteOutcome, WritePlan,
+    error_cause_text,
 };
 use crate::goto_flow;
 use crate::recovery_flow::{Out, RECOVERY_TAG, RecoveryFlow, TIMER_SNAPSHOT};
@@ -205,6 +208,8 @@ pub struct AppState {
     pub(crate) source_control: Option<SourceControlView>,
     /// ブランチ切替・作成オーバーレイ（単位 #23）。表示中だけ（起動時は `None`：原則 III）。
     pub(crate) branch_picker: Option<BranchPicker>,
+    /// Stash 保存・一覧オーバーレイ（単位 #24）。表示中だけ（起動時は `None`：原則 III）。
+    pub(crate) stash_picker: Option<StashPicker>,
     /// 表示中のソース管理パネル右クリックメニューの対象エントリ添字。
     sc_menu_entry: Option<usize>,
     /// ソース管理パネル上で左ボタン押下中（つまみ・入力欄のドラッグ継続用）。
@@ -360,6 +365,7 @@ impl AppState {
             goto: None,
             source_control: None,
             branch_picker: None,
+            stash_picker: None,
             sc_menu_entry: None,
             sc_mouse_down: false,
             closed_tabs: Vec::new(),
@@ -721,6 +727,7 @@ impl AppHandler {
             sc.reset_for_workspace();
         }
         let closed_bp = self.state.branch_picker.take().is_some();
+        let closed_sp = self.state.stash_picker.take().is_some();
         self.state.sc_menu_entry = None;
         self.state.sc_mouse_down = false;
         let ws_root = self
@@ -735,7 +742,7 @@ impl AppHandler {
             .git
             .reset_workspace(ws_root, self.state.settings.git_status);
         self.sync_source_control();
-        if closed_bp {
+        if closed_bp || closed_sp {
             win.invalidate(None);
         } else if (had_status || self.state.shell.is_source_control_visible())
             && let Some(r) = self.state.shell.tree_rect()
@@ -1323,6 +1330,20 @@ impl AppHandler {
         }
     }
 
+    fn close_all_git_diffs(&mut self, win: &dyn Window) {
+        let prev_active = self.state.tabs.active_id();
+        let closed_diffs = self.state.tabs.close_all_diffs();
+        let active_diff_closed = prev_active.is_some_and(|id| closed_diffs.contains(&id));
+        for &id in &closed_diffs {
+            self.cleanup_closed_diff_tab(id, win);
+        }
+        if active_diff_closed {
+            self.after_active_changed_inner(win, false);
+        } else if !closed_diffs.is_empty() {
+            self.tabs_changed(win);
+        }
+    }
+
     fn toggle_branch_picker(&mut self, win: &dyn Window) {
         if self.state.shell.term_only() {
             return;
@@ -1337,6 +1358,7 @@ impl AppHandler {
             BranchesPlan::Dispatch(job) => {
                 workspace_flow::close_quick_open(self, win, true);
                 goto_flow::close(self, win, true);
+                self.close_stash_picker(win, false);
                 if self.state.view.is_composing() {
                     win.ime().complete();
                 }
@@ -1458,6 +1480,264 @@ impl AppHandler {
         }
     }
 
+    // ---- リモート同期・Stash・ファイル履歴・Blame（単位 #24）-----------------------------
+
+    fn run_git_remote_sync(&mut self, win: &dyn Window, kind: RemoteSyncKind) {
+        if self.state.shell.term_only() {
+            return;
+        }
+        match self
+            .state
+            .git
+            .plan_remote_sync(kind, self.state.settings.git_status)
+        {
+            WritePlan::Dispatch(job) => {
+                self.submit_git(win, job);
+                self.sync_source_control();
+                if self.state.shell.is_source_control_visible()
+                    && let Some(r) = self.state.shell.tree_rect()
+                {
+                    win.invalidate(Some(r));
+                }
+                let progress = match kind {
+                    RemoteSyncKind::Fetch => messages::I423_FETCHING,
+                    RemoteSyncKind::Pull => messages::I423_PULLING,
+                    RemoteSyncKind::Push => messages::I423_PUSHING,
+                };
+                self.show_git_notice(win, messages::NOTICE_I423, progress);
+            }
+            WritePlan::Notice(id, text) => self.show_git_notice(win, id, text),
+        }
+    }
+
+    fn toggle_stash_picker(&mut self, win: &dyn Window) {
+        if self.state.shell.term_only() {
+            return;
+        }
+        if self.state.stash_picker.is_some() {
+            self.close_stash_picker(win, true);
+            self.sync_ime(win);
+            return;
+        }
+        match self
+            .state
+            .git
+            .plan_list_stashes(self.state.settings.git_status)
+        {
+            StashesPlan::Notice(id, text) => self.show_git_notice(win, id, text),
+            StashesPlan::Dispatch(job) => {
+                workspace_flow::close_quick_open(self, win, true);
+                goto_flow::close(self, win, true);
+                self.close_branch_picker(win, false);
+                if self.state.view.is_composing() {
+                    win.ime().complete();
+                }
+                self.submit_git(win, job);
+                let mut sp =
+                    StashPicker::open(self.state.shell.focus(), self.state.git.can_save_stash());
+                let top = self.state.shell.current_layout().editor.y;
+                sp.layout(win.client_size(), top);
+                self.state.stash_picker = Some(sp);
+                win.invalidate(None);
+                self.sync_ime(win);
+            }
+        }
+    }
+
+    fn close_stash_picker(&mut self, win: &dyn Window, restore: bool) {
+        let Some(sp) = self.state.stash_picker.take() else {
+            return;
+        };
+        self.state.git.cancel_stashes();
+        if restore {
+            self.state.shell.set_focus(sp.prev_area());
+        }
+        win.invalidate(None);
+    }
+
+    fn handle_stash_picker_action(&mut self, win: &dyn Window, action: StashPickerAction) {
+        let enabled = self.state.settings.git_status;
+        match action {
+            StashPickerAction::Close | StashPickerAction::CloseAndPass => {
+                self.close_stash_picker(win, true);
+            }
+            StashPickerAction::Save(msg) => {
+                self.close_stash_picker(win, true);
+                let plan = self.state.git.plan_stash_push(msg, enabled);
+                self.apply_git_write_plan(win, plan);
+            }
+            StashPickerAction::Apply(stash_ref) => {
+                self.close_stash_picker(win, true);
+                let plan = self.state.git.plan_stash_apply(&stash_ref, enabled);
+                self.apply_git_write_plan(win, plan);
+            }
+            StashPickerAction::Pop(stash_ref) => {
+                self.close_stash_picker(win, true);
+                let plan = self.state.git.plan_stash_pop(&stash_ref, enabled);
+                self.apply_git_write_plan(win, plan);
+            }
+            StashPickerAction::Drop { stash_ref, message } => {
+                self.close_stash_picker(win, true);
+                if self.has_dialog(messages::GIT_STASH_CONFIRM_TAG) {
+                    return;
+                }
+                match self
+                    .state
+                    .git
+                    .begin_stash_drop_confirm(stash_ref, message, enabled)
+                {
+                    Ok((r, m)) => {
+                        let spec = messages::c012_stash_drop_task(&r, &m);
+                        let req = DialogRequest::Task {
+                            spec,
+                            tag: messages::GIT_STASH_CONFIRM_TAG,
+                        };
+                        self.request_dialog(win, req, Some("C-012"), None, &r);
+                    }
+                    Err((id, text)) => self.show_git_notice(win, id, text),
+                }
+            }
+        }
+    }
+
+    fn sp_key(&mut self, win: &dyn Window, e: &KeyEvent) -> bool {
+        if self.state.stash_picker.is_none() {
+            return false;
+        }
+        if (e.alt && e.vk == ulide_ui::keymap::vk::F4) || e.vk == ulide_ui::keymap::vk::F6 {
+            return false;
+        }
+        let before = self.state.stash_picker.as_ref().map(StashPicker::rect);
+        let action = self
+            .state
+            .stash_picker
+            .as_mut()
+            .and_then(|sp| sp.on_key(e, win.clipboard()));
+        if let Some(r) = before {
+            win.invalidate(Some(r));
+        }
+        if let Some(r) = self.state.stash_picker.as_ref().map(StashPicker::rect) {
+            win.invalidate(Some(r));
+        }
+        if let Some(action) = action {
+            self.handle_stash_picker_action(win, action);
+        }
+        true
+    }
+
+    fn sp_char(&mut self, win: &dyn Window, text: &str) -> bool {
+        let Some(sp) = self.state.stash_picker.as_mut() else {
+            return false;
+        };
+        let before = sp.rect();
+        if sp.on_char(text) {
+            win.invalidate(Some(before));
+            win.invalidate(Some(sp.rect()));
+        }
+        true
+    }
+
+    fn sp_ime(&mut self, win: &dyn Window, ev: &ImeEvent) -> bool {
+        let Some(sp) = self.state.stash_picker.as_mut() else {
+            return false;
+        };
+        let before = sp.rect();
+        if sp.on_ime(ev) {
+            win.invalidate(Some(before));
+            win.invalidate(Some(sp.rect()));
+        }
+        true
+    }
+
+    fn sp_mouse(&mut self, win: &dyn Window, e: &MouseEvent) -> bool {
+        let Some(sp) = self.state.stash_picker.as_mut() else {
+            return false;
+        };
+        let before = sp.rect();
+        let inside = sp.contains(e.pos) || sp.is_dragging();
+        let action = sp.on_mouse(e, win.shaper());
+        match action {
+            Some(StashPickerAction::CloseAndPass) => {
+                win.invalidate(Some(before));
+                self.close_stash_picker(win, true);
+                false
+            }
+            Some(action) => {
+                win.invalidate(Some(before));
+                self.handle_stash_picker_action(win, action);
+                true
+            }
+            None => {
+                if inside {
+                    win.invalidate(Some(before));
+                    if let Some(sp) = self.state.stash_picker.as_ref() {
+                        win.invalidate(Some(sp.rect()));
+                    }
+                }
+                inside
+            }
+        }
+    }
+
+    fn show_git_file_history(&mut self, win: &dyn Window) {
+        if self.state.shell.term_only() {
+            return;
+        }
+        match self.state.git.plan_file_history(
+            self.state.tabs.active(),
+            self.state.settings.git_status,
+            &*self.state.paths,
+        ) {
+            UnifiedPlan::Dispatch(job) => self.submit_git(win, job),
+            UnifiedPlan::Notice(id, text) => self.show_git_notice(win, id, text),
+        }
+    }
+
+    fn show_git_blame(&mut self, win: &dyn Window) {
+        if self.state.shell.term_only() {
+            return;
+        }
+        match self.state.git.plan_blame(
+            self.state.tabs.active(),
+            self.state.settings.git_status,
+            &*self.state.paths,
+        ) {
+            UnifiedPlan::Dispatch(job) => self.submit_git(win, job),
+            UnifiedPlan::Notice(id, text) => self.show_git_notice(win, id, text),
+        }
+    }
+
+    fn try_open_commit_at_cursor(&mut self, win: &dyn Window) -> bool {
+        if self.state.shell.term_only() {
+            return false;
+        }
+        let Some((source_path, repo_rel, oid)) = self.state.tabs.active().and_then(|tab| {
+            let diff = tab.diff_view.as_ref()?;
+            if !diff.scope.supports_commit_drilldown() {
+                return None;
+            }
+            let line = tab.editor.cursor_line_col().0;
+            let oid = diff
+                .line_oids
+                .get(line)
+                .copied()
+                .unwrap_or(CommitOid::EMPTY);
+            Some((diff.source_path.clone(), diff.repo_rel.clone(), oid))
+        }) else {
+            return false;
+        };
+        match self.state.git.plan_commit_diff(
+            source_path,
+            repo_rel,
+            oid,
+            self.state.settings.git_status,
+        ) {
+            UnifiedPlan::Dispatch(job) => self.submit_git(win, job),
+            UnifiedPlan::Notice(id, text) => self.show_git_notice(win, id, text),
+        }
+        true
+    }
+
     /// ソース管理パネルへフォーカスがあるときのキー前処理（`Shell::on_key_down` より前）。
     fn sc_key(&mut self, win: &dyn Window, e: &KeyEvent) -> bool {
         if self.state.shell.focus() != Area::Tree || !self.state.shell.is_source_control_visible() {
@@ -1495,6 +1775,8 @@ impl AppHandler {
         match action {
             ScAction::SwitchToExplorer => self.open_explorer_sidebar(win),
             ScAction::Refresh => self.dispatch_git_refresh(win, true),
+            ScAction::Pull => self.run_git_remote_sync(win, RemoteSyncKind::Pull),
+            ScAction::Push => self.run_git_remote_sync(win, RemoteSyncKind::Push),
             ScAction::SwitchBranch => self.toggle_branch_picker(win),
             ScAction::Commit(msg) => {
                 let plan = self.state.git.plan_commit(&msg);
@@ -1711,6 +1993,145 @@ impl AppHandler {
         }
     }
 
+    fn on_git_stashes_done(
+        &mut self,
+        win: &dyn Window,
+        req: u64,
+        repo_gen: u64,
+        result: Result<Vec<StashEntry>, GitOpErrorKind>,
+    ) {
+        let Some(result) = self.state.git.on_stashes_done(req, repo_gen, result) else {
+            return;
+        };
+        match result {
+            Ok(stashes) => {
+                let can_save = self.state.git.can_save_stash();
+                if let Some(sp) = self.state.stash_picker.as_mut() {
+                    let before = sp.rect();
+                    sp.set_stashes(stashes, can_save);
+                    win.invalidate(Some(before));
+                    win.invalidate(Some(sp.rect()));
+                }
+            }
+            Err(GitOpErrorKind::Cancelled) => {
+                self.close_stash_picker(win, true);
+            }
+            Err(err) => {
+                self.close_stash_picker(win, true);
+                let cause = error_cause_text(err);
+                let req = DialogRequest::Task {
+                    spec: messages::e408_stash_task(cause),
+                    tag: messages::GIT_STASH_ERROR_TAG,
+                };
+                self.request_dialog(win, req, Some("E-408"), None, "");
+            }
+        }
+    }
+
+    fn on_git_file_history_done(
+        &mut self,
+        win: &dyn Window,
+        req: u64,
+        repo_gen: u64,
+        source_path: PathBuf,
+        repo_rel: String,
+        result: Result<(Vec<FileLogEntry>, bool), GitError>,
+    ) {
+        let Some(outcome) =
+            self.state
+                .git
+                .on_file_history_done(req, repo_gen, source_path, repo_rel, result)
+        else {
+            return;
+        };
+        match outcome {
+            HistoryOutcome::OpenHistory {
+                source_path,
+                repo_rel,
+                text,
+                line_oids,
+                truncated,
+            } => {
+                self.save_active_view();
+                let id = self.state.tabs.open_or_update_git_view(
+                    source_path,
+                    repo_rel,
+                    DiffScope::History,
+                    &text,
+                    Vec::new(),
+                    Vec::new(),
+                    line_oids,
+                    truncated,
+                );
+                win.shaper()
+                    .forget_owner(ulide_platform::ui::layout_owner::text_owner(id.0));
+                if self.state.shell.focus() != Area::Editor {
+                    self.state.shell.set_focus(Area::Editor);
+                    win.invalidate(None);
+                    tree_ops::check_blur(self, win);
+                }
+                self.after_active_changed_inner(win, false);
+            }
+            HistoryOutcome::Notice(id, text) => self.show_git_notice(win, id, text),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_git_blame_done(
+        &mut self,
+        win: &dyn Window,
+        req: u64,
+        repo_gen: u64,
+        source_path: PathBuf,
+        repo_rel: String,
+        target_line: usize,
+        result: Result<(Vec<BlameLine>, bool), GitError>,
+    ) {
+        let Some(outcome) =
+            self.state
+                .git
+                .on_blame_done(req, repo_gen, source_path, repo_rel, target_line, result)
+        else {
+            return;
+        };
+        match outcome {
+            BlameOutcome::OpenBlame {
+                source_path,
+                repo_rel,
+                text,
+                line_oids,
+                target_line,
+                truncated,
+            } => {
+                self.save_active_view();
+                let id = self.state.tabs.open_or_update_git_view(
+                    source_path,
+                    repo_rel,
+                    DiffScope::Blame,
+                    &text,
+                    Vec::new(),
+                    Vec::new(),
+                    line_oids,
+                    truncated,
+                );
+                win.shaper()
+                    .forget_owner(ulide_platform::ui::layout_owner::text_owner(id.0));
+                if self.state.shell.focus() != Area::Editor {
+                    self.state.shell.set_focus(Area::Editor);
+                    win.invalidate(None);
+                    tree_ops::check_blur(self, win);
+                }
+                self.after_active_changed_inner(win, false);
+                let line = self.state.tabs.get(id).map_or(0, |t| {
+                    target_line.min(t.editor.buffer.line_count().saturating_sub(1))
+                });
+                self.edit(EditCmd::GotoLine { line, col: Some(0) }, win);
+                win.invalidate(Some(self.state.shell.current_layout().editor));
+            }
+            BlameOutcome::Notice(id, text) => self.show_git_notice(win, id, text),
+        }
+    }
+
     fn on_git_write_done(
         &mut self,
         win: &dyn Window,
@@ -1745,17 +2166,7 @@ impl AppHandler {
                 }
             }
             WriteOutcome::BranchSwitched { name, created } => {
-                let prev_active = self.state.tabs.active_id();
-                let closed_diffs = self.state.tabs.close_all_diffs();
-                let active_diff_closed = prev_active.is_some_and(|id| closed_diffs.contains(&id));
-                for &id in &closed_diffs {
-                    self.cleanup_closed_diff_tab(id, win);
-                }
-                if active_diff_closed {
-                    self.after_active_changed_inner(win, false);
-                } else if !closed_diffs.is_empty() {
-                    self.tabs_changed(win);
-                }
+                self.close_all_git_diffs(win);
                 if created {
                     self.show_git_notice(win, messages::NOTICE_I419, &messages::i419(&name));
                 } else {
@@ -1768,8 +2179,53 @@ impl AppHandler {
                     win.invalidate(Some(r));
                 }
             }
+            WriteOutcome::RemoteOk(kind) => {
+                if kind == RemoteSyncKind::Pull {
+                    self.close_all_git_diffs(win);
+                }
+                let (id, text) = match kind {
+                    RemoteSyncKind::Fetch => (messages::NOTICE_I424, messages::I424_TEXT),
+                    RemoteSyncKind::Pull => (messages::NOTICE_I425, messages::I425_TEXT),
+                    RemoteSyncKind::Push => (messages::NOTICE_I426, messages::I426_TEXT),
+                };
+                self.show_git_notice(win, id, text);
+                self.dispatch_git_refresh(win, false);
+                if self.state.shell.is_source_control_visible()
+                    && let Some(r) = self.state.shell.tree_rect()
+                {
+                    win.invalidate(Some(r));
+                }
+            }
+            WriteOutcome::StashOk(kind) => {
+                if matches!(
+                    kind,
+                    StashOpKind::Push | StashOpKind::Apply | StashOpKind::Pop
+                ) {
+                    self.close_all_git_diffs(win);
+                }
+                let (id, text) = match kind {
+                    StashOpKind::Push => (messages::NOTICE_I429, messages::I429_TEXT),
+                    StashOpKind::Apply => (messages::NOTICE_I430, messages::I430_TEXT),
+                    StashOpKind::Pop => (messages::NOTICE_I431, messages::I431_TEXT),
+                    StashOpKind::Drop => (messages::NOTICE_I432, messages::I432_TEXT),
+                };
+                self.show_git_notice(win, id, text);
+                self.dispatch_git_refresh(win, false);
+                if self.state.shell.is_source_control_visible()
+                    && let Some(r) = self.state.shell.tree_rect()
+                {
+                    win.invalidate(Some(r));
+                }
+            }
             WriteOutcome::Failed { op, err } => {
                 let cause = error_cause_text(err);
+                let refresh_on_fail = matches!(
+                    op,
+                    GitWriteOp::StashPush { .. }
+                        | GitWriteOp::StashApply { .. }
+                        | GitWriteOp::StashPop { .. }
+                        | GitWriteOp::StashDrop { .. }
+                );
                 let (tag, code, spec) = match op {
                     GitWriteOp::Commit { .. } => (
                         messages::GIT_COMMIT_ERROR_TAG,
@@ -1789,7 +2245,33 @@ impl AppHandler {
                         "E-406",
                         messages::e406_task(cause),
                     ),
+                    GitWriteOp::Fetch => (
+                        messages::GIT_REMOTE_ERROR_TAG,
+                        "E-407",
+                        messages::e407_remote_task("フェッチ", cause),
+                    ),
+                    GitWriteOp::Pull => (
+                        messages::GIT_REMOTE_ERROR_TAG,
+                        "E-407",
+                        messages::e407_remote_task("プル", cause),
+                    ),
+                    GitWriteOp::Push => (
+                        messages::GIT_REMOTE_ERROR_TAG,
+                        "E-407",
+                        messages::e407_remote_task("プッシュ", cause),
+                    ),
+                    GitWriteOp::StashPush { .. }
+                    | GitWriteOp::StashApply { .. }
+                    | GitWriteOp::StashPop { .. }
+                    | GitWriteOp::StashDrop { .. } => (
+                        messages::GIT_STASH_ERROR_TAG,
+                        "E-408",
+                        messages::e408_stash_task(cause),
+                    ),
                 };
+                if refresh_on_fail {
+                    self.dispatch_git_refresh(win, false);
+                }
                 self.request_dialog(win, DialogRequest::Task { spec, tag }, Some(code), None, "");
                 if self.state.shell.is_source_control_visible()
                     && let Some(r) = self.state.shell.tree_rect()
@@ -1985,6 +2467,17 @@ impl AppHandler {
             && l.menu.w > 0.0
         {
             bp.layout(
+                SizeDip {
+                    w: l.menu.w,
+                    h: l.status.bottom(),
+                },
+                e.y,
+            );
+        }
+        if let Some(sp) = self.state.stash_picker.as_mut()
+            && l.menu.w > 0.0
+        {
+            sp.layout(
                 SizeDip {
                     w: l.menu.w,
                     h: l.status.bottom(),
@@ -2437,6 +2930,12 @@ impl AppHandler {
                 }
             }
             Command::GitSwitchBranch => self.toggle_branch_picker(win),
+            Command::GitFetch => self.run_git_remote_sync(win, RemoteSyncKind::Fetch),
+            Command::GitPull => self.run_git_remote_sync(win, RemoteSyncKind::Pull),
+            Command::GitPush => self.run_git_remote_sync(win, RemoteSyncKind::Push),
+            Command::GitStash => self.toggle_stash_picker(win),
+            Command::GitFileHistory => self.show_git_file_history(win),
+            Command::GitBlame => self.show_git_blame(win),
             Command::GitRefresh => self.dispatch_git_refresh(win, true),
             Command::GitNextChange => self.jump_git_change(true, win),
             Command::GitPrevChange => self.jump_git_change(false, win),
@@ -2979,13 +3478,25 @@ impl AppHandler {
     /// `Shell` にはキャレットの矩形を毎回渡す（メモリへの代入だけ）。
     pub(crate) fn sync_ime(&mut self, win: &dyn Window) {
         let st = &mut self.state;
-        // ブランチ切替・行へ移動・ファイル名検索の表示中は入力欄（領域・タブの有無によらない）
+        // ブランチ切替・Stash・行へ移動・ファイル名検索の表示中は入力欄（領域・タブの有無によらない）
         if let Some(bp) = st.branch_picker.as_ref() {
             if !st.ime_enabled {
                 st.ime_enabled = true;
                 win.ime().enable(true);
             }
             let rects = (bp.ime_caret_rect(), bp.input_rect());
+            if st.last_caret != Some(rects) {
+                st.last_caret = Some(rects);
+                win.ime().set_caret(rects.0, rects.1);
+            }
+            return;
+        }
+        if let Some(sp) = st.stash_picker.as_ref() {
+            if !st.ime_enabled {
+                st.ime_enabled = true;
+                win.ime().enable(true);
+            }
+            let rects = (sp.ime_caret_rect(), sp.input_rect());
             if st.last_caret != Some(rects) {
                 st.last_caret = Some(rects);
                 win.ime().set_caret(rects.0, rects.1);
@@ -3150,7 +3661,8 @@ impl WindowHandler for AppHandler {
         // バーの入力欄にフォーカスがある間は、エディタのキャレットを出さない（`focused` を false に）
         let focused = st.shell.focus() == Area::Editor
             && st.find.as_ref().is_none_or(|b| b.focus.is_none())
-            && st.branch_picker.is_none();
+            && st.branch_picker.is_none()
+            && st.stash_picker.is_none();
         // 本文が左へはみ出してもツリー等を汚さないよう、背景 → 本文 → 周りの領域の順に描く。
         // 専用ウィンドウにエディタは無いので、本文も案内も描かない（020）
         if st.term_cwd.is_none() {
@@ -3164,7 +3676,11 @@ impl WindowHandler for AppHandler {
                         } else {
                             &[]
                         },
-                        diff_lines: tab.diff_view.as_ref().map(|d| d.line_kinds.as_slice()),
+                        diff_lines: tab
+                            .diff_view
+                            .as_ref()
+                            .filter(|d| d.scope.uses_diff_colors())
+                            .map(|d| d.line_kinds.as_slice()),
                         conflicts: if git_enabled {
                             st.git.conflicts_for_tab(tab.id)
                         } else {
@@ -3201,7 +3717,8 @@ impl WindowHandler for AppHandler {
             let focused = st.shell.focus() == Area::Tree
                 && st.quick_open.is_none()
                 && st.goto.is_none()
-                && st.branch_picker.is_none();
+                && st.branch_picker.is_none()
+                && st.stash_picker.is_none();
             if st.shell.is_source_control_visible() {
                 if let Some(sc) = st.source_control.as_mut() {
                     sc.paint(r, win.shaper(), theme, focused);
@@ -3237,6 +3754,11 @@ impl WindowHandler for AppHandler {
         {
             bp.paint(r, win.shaper(), theme);
         }
+        if let Some(sp) = st.stash_picker.as_mut()
+            && sp.rect().intersects(&dirty)
+        {
+            sp.paint(r, win.shaper(), theme);
+        }
         // 最初の描画が終わってから測定用のフォルダ・ファイルを開く（M-54）
         workspace_flow::fire_perf_workspace(self, win);
         self.fire_perf_open(win);
@@ -3261,6 +3783,10 @@ impl WindowHandler for AppHandler {
                 let top = self.state.shell.current_layout().editor.y;
                 bp.layout(size, top);
             }
+            if let Some(sp) = self.state.stash_picker.as_mut() {
+                let top = self.state.shell.current_layout().editor.y;
+                sp.layout(size, top);
+            }
             self.state.view.ensure_metrics(win.shaper());
         }
         if !self.state.tabs_synced {
@@ -3278,8 +3804,14 @@ impl WindowHandler for AppHandler {
             return true;
         }
         self.dismiss_tooltip(win);
-        // ブランチ切替・行へ移動・ファイル名検索の表示中は最優先で受ける（Alt+F4・F6 だけ従来へ）
+        // ブランチ切替・Stash・行へ移動・ファイル名検索の表示中は最優先で受ける（Alt+F4・F6 だけ従来へ）
         if self.bp_key(win, &e) {
+            self.state.shell.key_taken(e.vk);
+            self.sync_status(win);
+            self.sync_ime(win);
+            return true;
+        }
+        if self.sp_key(win, &e) {
             self.state.shell.key_taken(e.vk);
             self.sync_status(win);
             self.sync_ime(win);
@@ -3329,6 +3861,17 @@ impl WindowHandler for AppHandler {
         let mut handled = self.apply_input(res, win);
         if !handled
             && !e.composing
+            && !e.ctrl
+            && !e.shift
+            && !e.alt
+            && e.vk == ulide_ui::keymap::vk::RETURN
+            && self.state.shell.focus() == Area::Editor
+            && self.try_open_commit_at_cursor(win)
+        {
+            handled = true;
+        }
+        if !handled
+            && !e.composing
             && self.state.shell.focus() == Area::Editor
             && !self.state.tabs.is_empty()
             && let Some(cmd) = self.state.view.on_key(&e)
@@ -3373,6 +3916,10 @@ impl WindowHandler for AppHandler {
         }
         self.dismiss_tooltip(win);
         if self.bp_char(win, text) {
+            self.sync_ime(win);
+            return;
+        }
+        if self.sp_char(win, text) {
             self.sync_ime(win);
             return;
         }
@@ -3425,8 +3972,12 @@ impl WindowHandler for AppHandler {
         if exit_flow::blocks_input(&self.state) {
             return;
         }
-        // ブランチ切替・行へ移動・ファイル名検索の表示中：画面の上はこの画面。外の押下は閉じてから従来の経路へ
+        // ブランチ切替・Stash・行へ移動・ファイル名検索の表示中：画面の上はこの画面。外の押下は閉じてから従来の経路へ
         if self.bp_mouse(win, &e) {
+            self.sync_ime(win);
+            return;
+        }
+        if self.sp_mouse(win, &e) {
             self.sync_ime(win);
             return;
         }
@@ -3546,6 +4097,9 @@ impl WindowHandler for AppHandler {
                 if let Some(tab) = st.tabs.active_mut() {
                     st.view.on_mouse(&e, &mut tab.editor, win);
                 }
+                if e.kind == MouseKind::DoubleClick && e.button == MouseButton::Left {
+                    self.try_open_commit_at_cursor(win);
+                }
             } else if for_view {
                 // ターミナルの本体：ホイールでスクロールバック、左ドラッグ・ダブルクリックで選択（TV14〜TV16）
                 terminal_flow::on_mouse(&mut self.state, win, &e);
@@ -3607,6 +4161,14 @@ impl WindowHandler for AppHandler {
             .branch_picker
             .as_ref()
             .and_then(|b| b.cursor_at(p))
+        {
+            return c;
+        }
+        if let Some(c) = self
+            .state
+            .stash_picker
+            .as_ref()
+            .and_then(|s| s.cursor_at(p))
         {
             return c;
         }
@@ -3716,8 +4278,12 @@ impl WindowHandler for AppHandler {
                 ImeEvent::Composition(_) => st.ime_orphan = false,
             }
         }
-        // ブランチ切替・行へ移動・ファイル名検索の入力欄（タブが無くても使える）
+        // ブランチ切替・Stash・行へ移動・ファイル名検索の入力欄（タブが無くても使える）
         if self.bp_ime(win, &ev) {
+            self.sync_ime(win);
+            return;
+        }
+        if self.sp_ime(win, &ev) {
             self.sync_ime(win);
             return;
         }
@@ -3783,6 +4349,9 @@ impl WindowHandler for AppHandler {
         let st = &self.state;
         if let Some(bp) = st.branch_picker.as_ref() {
             return bp.ime_char_rect(byte);
+        }
+        if let Some(sp) = st.stash_picker.as_ref() {
+            return sp.ime_char_rect(byte);
         }
         if let Some(g) = st.goto.as_ref() {
             return g.ime_char_rect(byte);
@@ -3938,6 +4507,12 @@ impl WindowHandler for AppHandler {
             p.branch_picker_count = bpp.count;
             p.branch_picker_can_create = bpp.can_create;
             p.branch_picker_invalid = bpp.invalid_name;
+        }
+        if let Some(sp) = self.state.stash_picker.as_ref() {
+            let spp = sp.probe();
+            p.stash_picker_open = spp.open;
+            p.stash_picker_count = spp.count;
+            p.stash_picker_can_save = spp.can_save;
         }
         p.status_git_rect = self
             .state
@@ -4134,7 +4709,7 @@ impl WindowHandler for AppHandler {
         if let Some(i) = self.state.dialogs.iter().position(|p| p.tag == tag) {
             self.state.dialogs.remove(i);
         }
-        // Git 変更破棄・書き込みエラーダイアログ（単位 #22・#23：tag 22〜26）
+        // Git 変更破棄・Stash 削除確認・書き込みエラーダイアログ（単位 #22〜#24：tag 22〜29）
         if tag == messages::GIT_DISCARD_CONFIRM_TAG {
             match result {
                 DialogResult::Button(messages::BTN_GIT_DISCARD) => {
@@ -4153,12 +4728,30 @@ impl WindowHandler for AppHandler {
             self.sync_ime(win);
             return;
         }
+        if tag == messages::GIT_STASH_CONFIRM_TAG {
+            match result {
+                DialogResult::Button(messages::BTN_GIT_STASH_DROP) => {
+                    if let Some(plan) = self
+                        .state
+                        .git
+                        .confirm_stash_drop(self.state.settings.git_status)
+                    {
+                        self.apply_git_write_plan(win, plan);
+                    }
+                }
+                _ => self.state.git.cancel_stash_drop(),
+            }
+            self.sync_ime(win);
+            return;
+        }
         if matches!(
             tag,
             messages::GIT_DISCARD_ERROR_TAG
                 | messages::GIT_COMMIT_ERROR_TAG
                 | messages::GIT_BRANCH_ERROR_TAG
                 | messages::GIT_STAGE_ERROR_TAG
+                | messages::GIT_REMOTE_ERROR_TAG
+                | messages::GIT_STASH_ERROR_TAG
         ) {
             self.sync_ime(win);
             return;
@@ -4698,6 +5291,43 @@ impl AppHandler {
                 result,
             } => {
                 self.on_git_branches_done(win, req, repo_gen, result);
+                return;
+            }
+            Notify::GitStashes {
+                req,
+                repo_gen,
+                result,
+            } => {
+                self.on_git_stashes_done(win, req, repo_gen, result);
+                return;
+            }
+            Notify::GitFileHistory {
+                req,
+                repo_gen,
+                source_path,
+                repo_rel,
+                result,
+            } => {
+                self.on_git_file_history_done(win, req, repo_gen, source_path, repo_rel, result);
+                return;
+            }
+            Notify::GitBlame {
+                req,
+                repo_gen,
+                source_path,
+                repo_rel,
+                target_line,
+                result,
+            } => {
+                self.on_git_blame_done(
+                    win,
+                    req,
+                    repo_gen,
+                    source_path,
+                    repo_rel,
+                    target_line,
+                    result,
+                );
                 return;
             }
             n => n,

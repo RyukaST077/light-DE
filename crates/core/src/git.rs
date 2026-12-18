@@ -5,6 +5,7 @@
 //! ガター差分のハンク移動・編集追従、マージコンフリクト検出・移動・簡易解決、
 //! `.git` 監視パス判定、ステータスバー整形を行う。
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
@@ -105,22 +106,121 @@ impl DirStatus {
     }
 }
 
-/// 仮想差分タブの比較種別（単位 #23）。
+/// 検証済みコミット ID（41 バイト・`Copy`・ヒープ確保 0：単位 #24）。
+///
+/// `len == 0` は空／未コミット（[`CommitOid::EMPTY`]）、`7..=40` は有効な ASCII 16 進文字列。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CommitOid {
+    bytes: [u8; 40],
+    len: u8,
+}
+
+impl Default for CommitOid {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl CommitOid {
+    /// 空／未コミットを表す定数（`len == 0`）。
+    pub const EMPTY: Self = Self {
+        bytes: [0; 40],
+        len: 0,
+    };
+
+    /// `7..=40` バイトの ASCII 16 進文字列（全 `'0'` は不可）を検証して [`CommitOid`] を生成する。
+    pub fn parse(s: &str) -> Option<Self> {
+        let raw = s.as_bytes();
+        if !(7..=40).contains(&raw.len()) {
+            return None;
+        }
+        if !raw.iter().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        if raw.iter().all(|&b| b == b'0') {
+            return None;
+        }
+        let mut bytes = [0u8; 40];
+        bytes[..raw.len()].copy_from_slice(raw);
+        Some(Self {
+            bytes,
+            len: raw.len() as u8,
+        })
+    }
+
+    /// 空／未コミットか。
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// 完全な OID 文字列（空の場合は `""`）。
+    pub fn as_str(&self) -> &str {
+        let n = (self.len as usize).min(40);
+        std::str::from_utf8(&self.bytes[..n]).unwrap_or("")
+    }
+
+    /// 表示用の短縮 OID（先頭最大 8 バイト）。
+    pub fn short(&self) -> &str {
+        let s = self.as_str();
+        &s[..s.len().min(8)]
+    }
+}
+
+/// 仮想差分・履歴・Blame タブの種別（単位 #23・#24）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum DiffScope {
     #[default]
     Head,
     Staged,
     Unstaged,
+    History,
+    Blame,
+    Commit(CommitOid),
 }
 
 impl DiffScope {
-    /// 仮想差分タブの表示名・ツールチップ末尾に付ける接尾辞。
+    /// 仮想タブの表示名・ツールチップ末尾に付ける固定接尾辞。
+    ///
+    /// `Commit(oid)` の短縮 OID を含む動的接尾辞が必要な場合は [`Self::format_tab_suffix`] を使う。
     pub fn tab_suffix(self) -> &'static str {
         match self {
             DiffScope::Head => "（差分）",
             DiffScope::Staged => "（ステージ差分）",
             DiffScope::Unstaged => "（作業差分）",
+            DiffScope::History => "（履歴）",
+            DiffScope::Blame => "（Blame）",
+            DiffScope::Commit(_) => "（差分）",
+        }
+    }
+
+    /// 仮想タブの表示名・ツールチップ末尾に付ける接尾辞（`Commit(oid)` は `（{oid.short()}）`）。
+    pub fn format_tab_suffix(self) -> Cow<'static, str> {
+        match self {
+            DiffScope::Commit(oid) if !oid.is_empty() => Cow::Owned(format!("（{}）", oid.short())),
+            _ => Cow::Borrowed(self.tab_suffix()),
+        }
+    }
+
+    /// ユニファイド差分の行色付け（追加・削除・ハンク・ヘッダ）を適用するか。
+    pub const fn uses_diff_colors(self) -> bool {
+        matches!(
+            self,
+            DiffScope::Head | DiffScope::Staged | DiffScope::Unstaged | DiffScope::Commit(_)
+        )
+    }
+
+    /// Enter / ダブルクリックによるコミット差分ドリルダウンに対応するか。
+    pub const fn supports_commit_drilldown(self) -> bool {
+        matches!(self, DiffScope::History | DiffScope::Blame)
+    }
+
+    /// テスト用プローブ（`GitProbe::active_git_view`）へ出力する識別名。
+    pub const fn probe_view_name(self) -> &'static str {
+        match self {
+            DiffScope::Head | DiffScope::Staged | DiffScope::Unstaged => "diff",
+            DiffScope::History => "history",
+            DiffScope::Blame => "blame",
+            DiffScope::Commit(_) => "commit_diff",
         }
     }
 }
@@ -1755,6 +1855,425 @@ pub fn validate_commit_message(raw: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.to_string())
+}
+
+// ---- Stash・ファイル履歴・Blame 解析／整形（単位 #24）-----------------------
+
+/// 出力上限到達時に履歴・Blame タブ末尾へ付加する案内行。
+const GIT_VIEW_TRUNCATED_NOTICE: &str = "# （出力上限に達したため末尾を省略しました）";
+
+/// `git stash list` の 1 エントリ。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StashEntry {
+    /// 例: `"stash@{0}"`（[`validate_stash_ref`] 通過済み）
+    pub reference: String,
+    /// 例: `"2026-12-18 12:34"`（`%ci` 先頭 16 文字）
+    pub date: String,
+    /// 例: `"WIP on main: ..."` または `"On main: my msg"`
+    pub message: String,
+}
+
+/// Stash 参照（`stash@{<1..=6 ASCII digits>}`）として妥当か厳格に検証する。
+pub fn validate_stash_ref(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("stash@{") else {
+        return false;
+    };
+    let Some(digits) = rest.strip_suffix('}') else {
+        return false;
+    };
+    (1..=6).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Stash メッセージを検証する（`\0` / `\r` / `\n` 不可、trim 後 500 文字以下。空文字は既定メッセージとして許可）。
+pub fn validate_stash_message(msg: &str) -> bool {
+    !msg.contains(['\0', '\r', '\n']) && msg.trim().chars().count() <= 500
+}
+
+/// `git stash list --format=%gd%x09%ci%x09%gs` の標準出力を解析する。
+///
+/// [`validate_stash_ref`] に通らない不正行・空行は無視し、`date` は先頭 16 文字（`YYYY-MM-DD HH:MM`）へ整形する。
+pub fn parse_stash_list(bytes: &[u8]) -> Vec<StashEntry> {
+    let mut out = Vec::new();
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        let line_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line_bytes.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(line_bytes);
+        let mut parts = line.splitn(3, '\t');
+        let (Some(reference), Some(raw_date), Some(message)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if !validate_stash_ref(reference) {
+            continue;
+        }
+        let date: String = raw_date.trim().chars().take(16).collect();
+        out.push(StashEntry {
+            reference: reference.to_string(),
+            date: date.trim().to_string(),
+            message: message.to_string(),
+        });
+    }
+    out
+}
+
+/// `stashes` を `reference` または `message` に対する大文字小文字非区別（`search::fold`）部分一致で絞り込む。
+///
+/// `query.trim()` が空なら全インデックス `0..stashes.len()` を返す。
+pub fn filter_stashes(stashes: &[StashEntry], query: &str) -> Vec<usize> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return (0..stashes.len()).collect();
+    }
+    let needle = fold_str(trimmed);
+    stashes
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            fold_str(&s.reference).contains(&needle) || fold_str(&s.message).contains(&needle)
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// `git log --follow` の 1 コミットエントリ。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileLogEntry {
+    pub oid: CommitOid,
+    pub short_oid: String,
+    pub date: String,
+    pub author: String,
+    pub subject: String,
+}
+
+/// `git log --format=%H%x09%h%x09%ad%x09%an%x09%s` の標準出力を解析する。
+///
+/// [`CommitOid::parse`] に通らない行やフィールド不足行はスキップする。
+pub fn parse_file_log(bytes: &[u8]) -> Vec<FileLogEntry> {
+    let mut out = Vec::new();
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        let line_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line_bytes.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(line_bytes);
+        let mut parts = line.splitn(5, '\t');
+        let (Some(full_oid), Some(short_oid), Some(date), Some(author), Some(subject)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            continue;
+        };
+        let Some(oid) = CommitOid::parse(full_oid) else {
+            continue;
+        };
+        let short = if short_oid.is_empty() {
+            oid.short().to_string()
+        } else {
+            short_oid.to_string()
+        };
+        out.push(FileLogEntry {
+            oid,
+            short_oid: short,
+            date: date.to_string(),
+            author: author.to_string(),
+            subject: subject.to_string(),
+        });
+    }
+    out
+}
+
+/// ファイル履歴エントリ一覧を仮想タブ表示用テキストと各行対応 [`CommitOid`] 列へ整形する。
+///
+/// 常に `text.split('\n').count() == line_oids.len()` を満たす。
+pub fn format_file_history(
+    repo_rel: &str,
+    entries: &[FileLogEntry],
+    truncated: bool,
+) -> (String, Vec<CommitOid>) {
+    let extra_lines = if truncated { 5 } else { 3 };
+    let mut text = String::with_capacity(160 + entries.len() * 80);
+    let mut line_oids = Vec::with_capacity(entries.len() + extra_lines);
+
+    let _ = write!(
+        text,
+        "# ファイル履歴: {}（{} 件）",
+        escape_display(repo_rel),
+        entries.len()
+    );
+    line_oids.push(CommitOid::EMPTY);
+
+    text.push_str(
+        "\n# コミット行で Enter またはダブルクリックすると、そのコミットの差分を表示します。",
+    );
+    line_oids.push(CommitOid::EMPTY);
+
+    text.push('\n');
+    line_oids.push(CommitOid::EMPTY);
+
+    for entry in entries {
+        text.push('\n');
+        let short_esc = escape_display(&entry.short_oid);
+        let date_esc = escape_display(&entry.date);
+        let author_esc = escape_display(&entry.author);
+        let subject_esc = escape_display(&entry.subject);
+        let _ = write!(
+            text,
+            "{short_esc:<8}  {date_esc}  {author_esc}  {subject_esc}"
+        );
+        line_oids.push(entry.oid);
+    }
+
+    if truncated {
+        text.push('\n');
+        line_oids.push(CommitOid::EMPTY);
+        text.push('\n');
+        text.push_str(GIT_VIEW_TRUNCATED_NOTICE);
+        line_oids.push(CommitOid::EMPTY);
+    }
+
+    (text, line_oids)
+}
+
+/// `git blame --porcelain` の 1 行分の解析結果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlameLine {
+    /// 未コミット行は [`CommitOid::EMPTY`]。
+    pub oid: CommitOid,
+    pub date: String,
+    pub author: String,
+    pub content: String,
+}
+
+/// Git のタイムゾーン表記（`+0900` / `-0530` 等）を UTC からのオフセット秒へ変換する。不正時は `0`。
+pub fn parse_tz_offset(s: &str) -> i64 {
+    let b = s.trim().as_bytes();
+    if b.len() != 5 {
+        return 0;
+    }
+    let sign: i64 = match b[0] {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return 0,
+    };
+    if !b[1..].iter().all(|c| c.is_ascii_digit()) {
+        return 0;
+    }
+    let hours = ((b[1] - b'0') as i64) * 10 + ((b[2] - b'0') as i64);
+    let mins = ((b[3] - b'0') as i64) * 10 + ((b[4] - b'0') as i64);
+    if hours > 23 || mins > 59 {
+        return 0;
+    }
+    sign * (hours * 3600 + mins * 60)
+}
+
+/// Unix エポック秒とタイムゾーンオフセット秒から `YYYY-MM-DD` 文字列へ変換する（Howard Hinnant アルゴリズム）。
+pub fn unix_secs_to_ymd(unix_secs: i64, tz_offset_secs: i64) -> String {
+    let local_secs = unix_secs.saturating_add(tz_offset_secs);
+    let days = local_secs.div_euclid(86_400);
+    let z = days.saturating_add(719_468);
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// `git blame --porcelain` の標準出力を解析する。
+///
+/// 同一コミットの 2 回目以降の出現（メタデータ行省略）はハッシュ単位キャッシュから `author` / `date` を補完し、
+/// 全 `'0'` の 40 桁ハッシュは未コミット行（`oid = CommitOid::EMPTY`）として扱う。
+pub fn parse_blame_porcelain(bytes: &[u8]) -> Vec<BlameLine> {
+    #[derive(Default)]
+    struct CommitMeta {
+        author: String,
+        date: String,
+    }
+
+    let mut out = Vec::new();
+    let mut cache: HashMap<CommitOid, CommitMeta> = HashMap::new();
+
+    let mut in_stanza = false;
+    let mut cur_oid = CommitOid::EMPTY;
+    let mut cur_author: Option<String> = None;
+    let mut cur_time: Option<i64> = None;
+    let mut cur_tz: Option<i64> = None;
+
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        if !in_stanza {
+            let line_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+            if line_bytes.is_empty() {
+                continue;
+            }
+            let Ok(line) = std::str::from_utf8(line_bytes) else {
+                continue;
+            };
+            let mut parts = line.split(' ');
+            let (Some(hash), Some(orig_ln), Some(final_ln)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if hash.len() != 40
+                || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+                || orig_ln.is_empty()
+                || !orig_ln.bytes().all(|b| b.is_ascii_digit())
+                || final_ln.is_empty()
+                || !final_ln.bytes().all(|b| b.is_ascii_digit())
+            {
+                continue;
+            }
+            cur_oid = if hash.bytes().all(|b| b == b'0') {
+                CommitOid::EMPTY
+            } else if let Some(oid) = CommitOid::parse(hash) {
+                oid
+            } else {
+                continue;
+            };
+            in_stanza = true;
+            cur_author = None;
+            cur_time = None;
+            cur_tz = None;
+            continue;
+        }
+
+        if let Some(rest) = raw_line.strip_prefix(b"\t") {
+            let content_bytes = rest.strip_suffix(b"\r").unwrap_or(rest);
+            let content = String::from_utf8_lossy(content_bytes).into_owned();
+
+            let entry = cache.entry(cur_oid).or_default();
+            if let Some(a) = cur_author.take() {
+                entry.author = a;
+            }
+            if let Some(t) = cur_time.take() {
+                entry.date = unix_secs_to_ymd(t, cur_tz.unwrap_or(0));
+            }
+            let author = entry.author.clone();
+            let date = entry.date.clone();
+
+            out.push(BlameLine {
+                oid: cur_oid,
+                date,
+                author,
+                content,
+            });
+            in_stanza = false;
+            cur_tz = None;
+            continue;
+        }
+
+        let line_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let line = String::from_utf8_lossy(line_bytes);
+        if let Some(a) = line.strip_prefix("author ") {
+            cur_author = Some(a.to_string());
+        } else if let Some(t) = line.strip_prefix("author-time ") {
+            if let Ok(secs) = t.trim().parse::<i64>() {
+                cur_time = Some(secs);
+            }
+        } else if let Some(tz) = line.strip_prefix("author-tz ") {
+            cur_tz = Some(parse_tz_offset(tz));
+        }
+    }
+
+    out
+}
+
+/// Blame 行列を元ファイルと 1 対 1 対応する表示用テキストと [`CommitOid`] 列へ整形する（先頭ヘッダ行なし）。
+pub fn format_blame(lines: &[BlameLine], truncated: bool) -> (String, Vec<CommitOid>) {
+    let mut text = String::with_capacity(lines.len() * 64 + if truncated { 64 } else { 0 });
+    let mut line_oids = Vec::with_capacity(lines.len() + usize::from(truncated));
+
+    for (idx, line) in lines.iter().enumerate() {
+        if idx > 0 {
+            text.push('\n');
+        }
+        if line.oid.is_empty() {
+            text.push_str("00000000 (未コミット)            | ");
+        } else {
+            let short = line.oid.short();
+            let date_esc = escape_display(&line.date);
+            let author_esc = escape_display(&line.author);
+            let author_col = fit_display_column(&author_esc, 12);
+            let _ = write!(text, "{short:<8} {date_esc:<10} {author_col} | ");
+        }
+        push_blame_content(&mut text, &line.content);
+        line_oids.push(line.oid);
+    }
+
+    if truncated {
+        if !line_oids.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(GIT_VIEW_TRUNCATED_NOTICE);
+        line_oids.push(CommitOid::EMPTY);
+    }
+
+    (text, line_oids)
+}
+
+fn push_blame_content(out: &mut String, content: &str) {
+    if !content.contains(['\r', '\n']) {
+        out.push_str(content);
+        return;
+    }
+    for c in content.chars() {
+        match c {
+            '\r' => {}
+            '\n' => out.push(' '),
+            _ => out.push(c),
+        }
+    }
+}
+
+/// 文字列を等幅表示幅 `width` カラムへ切り詰め＋半角空白パディングする（CJK・全角＝2、その他＝1）。
+fn fit_display_column(s: &str, width: usize) -> String {
+    let mut out = String::with_capacity(width);
+    let mut used = 0usize;
+    for c in s.chars() {
+        let w = char_display_width(c);
+        if used + w > width {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    while used < width {
+        out.push(' ');
+        used += 1;
+    }
+    out
+}
+
+fn char_display_width(c: char) -> usize {
+    let u = c as u32;
+    if matches!(
+        u,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3040..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x3FFFD
+    ) {
+        2
+    } else {
+        1
+    }
 }
 
 #[cfg(test)]
@@ -3788,5 +4307,315 @@ mod tests {
         assert_eq!(DiffScope::Head.tab_suffix(), "（差分）");
         assert_eq!(DiffScope::Staged.tab_suffix(), "（ステージ差分）");
         assert_eq!(DiffScope::Unstaged.tab_suffix(), "（作業差分）");
+        assert_eq!(DiffScope::History.tab_suffix(), "（履歴）");
+        assert_eq!(DiffScope::Blame.tab_suffix(), "（Blame）");
+        let oid = CommitOid::parse("0123456789abcdef").unwrap();
+        assert_eq!(DiffScope::Commit(oid).tab_suffix(), "（差分）");
+        assert_eq!(DiffScope::Commit(oid).format_tab_suffix(), "（01234567）");
+        assert_eq!(
+            DiffScope::Commit(CommitOid::EMPTY).format_tab_suffix(),
+            "（差分）"
+        );
+        assert_eq!(DiffScope::History.format_tab_suffix(), "（履歴）");
+        assert_eq!(DiffScope::Blame.format_tab_suffix(), "（Blame）");
+
+        assert!(DiffScope::Head.uses_diff_colors());
+        assert!(DiffScope::Staged.uses_diff_colors());
+        assert!(DiffScope::Unstaged.uses_diff_colors());
+        assert!(DiffScope::Commit(oid).uses_diff_colors());
+        assert!(!DiffScope::History.uses_diff_colors());
+        assert!(!DiffScope::Blame.uses_diff_colors());
+
+        assert!(!DiffScope::Head.supports_commit_drilldown());
+        assert!(!DiffScope::Staged.supports_commit_drilldown());
+        assert!(!DiffScope::Unstaged.supports_commit_drilldown());
+        assert!(!DiffScope::Commit(oid).supports_commit_drilldown());
+        assert!(DiffScope::History.supports_commit_drilldown());
+        assert!(DiffScope::Blame.supports_commit_drilldown());
+
+        assert_eq!(DiffScope::Head.probe_view_name(), "diff");
+        assert_eq!(DiffScope::Staged.probe_view_name(), "diff");
+        assert_eq!(DiffScope::Unstaged.probe_view_name(), "diff");
+        assert_eq!(DiffScope::History.probe_view_name(), "history");
+        assert_eq!(DiffScope::Blame.probe_view_name(), "blame");
+        assert_eq!(DiffScope::Commit(oid).probe_view_name(), "commit_diff");
+    }
+
+    // ---- 単位 #24（T002）：CommitOid / Stash / FileLog / Blame --------------
+
+    #[test]
+    fn oid01_to_oid06_commit_oid_parse_and_layout() {
+        // OID01: 固定サイズ 41 B と EMPTY / Default
+        assert_eq!(std::mem::size_of::<CommitOid>(), 41);
+        assert_eq!(CommitOid::default(), CommitOid::EMPTY);
+        assert!(CommitOid::EMPTY.is_empty());
+        assert_eq!(CommitOid::EMPTY.as_str(), "");
+        assert_eq!(CommitOid::EMPTY.short(), "");
+
+        // OID02: 7 桁〜40 桁の有効な小文字・大文字 16 進
+        let o7 = CommitOid::parse("1234567").unwrap();
+        assert!(!o7.is_empty());
+        assert_eq!(o7.as_str(), "1234567");
+        assert_eq!(o7.short(), "1234567");
+
+        let o40_str = "0123456789abcdefABCDEF0123456789abcdef01";
+        let o40 = CommitOid::parse(o40_str).unwrap();
+        assert_eq!(o40.as_str(), o40_str);
+        assert_eq!(o40.short(), "01234567");
+
+        // OID03: 全 '0'（7 桁・40 桁）は未コミット扱いとして None
+        assert_eq!(CommitOid::parse("0000000"), None);
+        assert_eq!(
+            CommitOid::parse("0000000000000000000000000000000000000000"),
+            None
+        );
+
+        // OID04〜OID06: 長さ境界・空白・ハイフン・改行・非 ASCII・非 16 進を拒否
+        let invalid = [
+            "",
+            "123456",
+            "0123456789abcdef0123456789abcdef012345678",
+            " 1234567",
+            "1234567 ",
+            "-1234567",
+            "1234567\n",
+            "1234567\0",
+            "123456g",
+            "１２３４５６７",
+            "HEAD~10",
+        ];
+        for s in invalid {
+            assert_eq!(CommitOid::parse(s), None, "should reject {s:?}");
+        }
+    }
+
+    #[test]
+    fn st01_to_st08_stash_validation_parse_and_filter() {
+        // ST01〜ST03: validate_stash_ref
+        for ok in ["stash@{0}", "stash@{1}", "stash@{42}", "stash@{999999}"] {
+            assert!(validate_stash_ref(ok), "should accept {ok:?}");
+        }
+        for ng in [
+            "",
+            "stash@{}",
+            "stash@{1234567}",
+            "stash@{-1}",
+            "-stash@{0}",
+            "stash@{0} extra",
+            " stash@{0}",
+            "stash@{0a}",
+            "stash@{０}",
+            "refs/stash",
+            "--all",
+        ] {
+            assert!(!validate_stash_ref(ng), "should reject {ng:?}");
+        }
+
+        // ST04〜ST05: validate_stash_message
+        assert!(validate_stash_message(""));
+        assert!(validate_stash_message("   "));
+        assert!(validate_stash_message("WIP: login form"));
+        assert!(validate_stash_message(&"あ".repeat(500)));
+        assert!(!validate_stash_message(&"あ".repeat(501)));
+        assert!(!validate_stash_message("line1\nline2"));
+        assert!(!validate_stash_message("line1\rline2"));
+        assert!(!validate_stash_message("a\0b"));
+
+        // ST06〜ST07: parse_stash_list（CRLF 混在・不正行スキップ・タブ含むメッセージ・日付 16 文字）
+        let raw = concat!(
+            "stash@{0}\t2026-12-18 12:34:56 +0900\tOn main: fix\ttab\r\n",
+            "invalid@{1}\t2026-12-18 10:00:00 +0900\tignored\n",
+            "malformed_no_tabs\n",
+            "\n",
+            "stash@{1}\t2026-12-17 09:05:11 -0500\tWIP on feat/auth: login\n",
+        );
+        let stashes = parse_stash_list(raw.as_bytes());
+        assert_eq!(stashes.len(), 2);
+        assert_eq!(
+            stashes[0],
+            StashEntry {
+                reference: "stash@{0}".into(),
+                date: "2026-12-18 12:34".into(),
+                message: "On main: fix\ttab".into(),
+            }
+        );
+        assert_eq!(
+            stashes[1],
+            StashEntry {
+                reference: "stash@{1}".into(),
+                date: "2026-12-17 09:05".into(),
+                message: "WIP on feat/auth: login".into(),
+            }
+        );
+
+        // ST08: filter_stashes（空／空白のみ・大文字小文字非区別・reference / message 一致）
+        assert_eq!(filter_stashes(&stashes, ""), vec![0, 1]);
+        assert_eq!(filter_stashes(&stashes, "   \t "), vec![0, 1]);
+        assert_eq!(filter_stashes(&stashes, "LOGIN"), vec![1]);
+        assert_eq!(filter_stashes(&stashes, "STASH@{0}"), vec![0]);
+        assert_eq!(filter_stashes(&stashes, "on"), vec![0, 1]);
+        assert_eq!(filter_stashes(&stashes, "nonexistent"), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn hl01_to_hl06_file_log_parse_and_format() {
+        // HL01〜HL02: parse_file_log（正常・CRLF・不正 OID・フィールド不足スキップ・タブ含む件名）
+        let raw = concat!(
+            "1111111111111111111111111111111111111111\t1111111\t2026-12-18\tAlice\tfeat: add\thistory\r\n",
+            "0000000000000000000000000000000000000000\t0000000\t2026-12-18\tZero\tinvalid\n",
+            "bad_oid\tbad\t2026-12-18\tBob\tinvalid\n",
+            "missing\tfields\n",
+            "2222222222222222222222222222222222222222\t\t2026-12-17\tBob\u{202E}X\tfix\x07bell\n",
+        );
+        let entries = parse_file_log(raw.as_bytes());
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries[0].oid,
+            CommitOid::parse("1111111111111111111111111111111111111111").unwrap()
+        );
+        assert_eq!(entries[0].short_oid, "1111111");
+        assert_eq!(entries[0].subject, "feat: add\thistory");
+        // short_oid が空の場合は oid.short() へフォールバック
+        assert_eq!(entries[1].short_oid, "22222222");
+
+        // HL03〜HL05: format_file_history（ヘッダ 3 行・行数一致・Bidi/制御文字エスケープ）
+        let (text, oids) = format_file_history("src/a\u{202E}.rs", &entries, false);
+        let lines: Vec<&str> = text.split('\n').collect();
+        assert_eq!(lines.len(), oids.len());
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0], "# ファイル履歴: src/a\\u{202E}.rs（2 件）");
+        assert!(lines[1].starts_with("# コミット行で Enter"));
+        assert_eq!(lines[2], "");
+        assert_eq!(oids[0], CommitOid::EMPTY);
+        assert_eq!(oids[1], CommitOid::EMPTY);
+        assert_eq!(oids[2], CommitOid::EMPTY);
+        assert_eq!(oids[3], entries[0].oid);
+        assert_eq!(oids[4], entries[1].oid);
+        assert!(lines[3].contains("1111111 "));
+        assert!(lines[3].contains("Alice"));
+        assert!(lines[3].contains("feat: add\\u{0009}history"));
+        assert!(lines[4].contains("Bob\\u{202E}X"));
+        assert!(lines[4].contains("fix\\u{0007}bell"));
+
+        // HL06: truncated == true と entries 空ケース
+        let (text_trunc, oids_trunc) = format_file_history("src/lib.rs", &entries, true);
+        let lines_trunc: Vec<&str> = text_trunc.split('\n').collect();
+        assert_eq!(lines_trunc.len(), oids_trunc.len());
+        assert_eq!(lines_trunc.len(), 7);
+        assert_eq!(lines_trunc[5], "");
+        assert_eq!(lines_trunc[6], GIT_VIEW_TRUNCATED_NOTICE);
+        assert_eq!(oids_trunc[5], CommitOid::EMPTY);
+        assert_eq!(oids_trunc[6], CommitOid::EMPTY);
+
+        let (text_empty, oids_empty) = format_file_history("empty.rs", &[], false);
+        assert_eq!(text_empty.split('\n').count(), oids_empty.len());
+        assert_eq!(oids_empty.len(), 3);
+    }
+
+    #[test]
+    fn bl01_to_bl08_blame_date_parse_and_format() {
+        // BL01〜BL03: parse_tz_offset & unix_secs_to_ymd（エポック・うるう年・TZ 繰り上がり・負タイムスタンプ）
+        assert_eq!(parse_tz_offset("+0900"), 9 * 3600);
+        assert_eq!(parse_tz_offset("-0530"), -(5 * 3600 + 30 * 60));
+        assert_eq!(parse_tz_offset("+0000"), 0);
+        assert_eq!(parse_tz_offset("invalid"), 0);
+        assert_eq!(parse_tz_offset("+2500"), 0);
+        assert_eq!(parse_tz_offset("+0960"), 0);
+
+        assert_eq!(unix_secs_to_ymd(0, 0), "1970-01-01");
+        assert_eq!(unix_secs_to_ymd(-1, 0), "1969-12-31");
+        assert_eq!(unix_secs_to_ymd(16 * 3600, 9 * 3600), "1970-01-02");
+        assert_eq!(unix_secs_to_ymd(951_782_400, 0), "2000-02-29");
+        assert_eq!(unix_secs_to_ymd(1_709_164_800, 0), "2024-02-29");
+        assert_eq!(unix_secs_to_ymd(1_709_251_200, 0), "2024-03-01");
+
+        // BL04〜BL06: parse_blame_porcelain（同一コミットのキャッシュ補完・未コミット・CRLF・空行）
+        let h1 = "abcdef0123456789abcdef0123456789abcdef01";
+        let h0 = "0000000000000000000000000000000000000000";
+        let raw = format!(
+            concat!(
+                "{h1} 1 1 2\n",
+                "author A\u{202E}B\n",
+                "author-mail <alice@example.com>\n",
+                "author-time 1709164800\n",
+                "author-tz +0900\n",
+                "committer Alice\n",
+                "summary init\n",
+                "filename src/main.rs\n",
+                "\tfn main() {{\r\n",
+                "{h1} 2 2\n",
+                "\t    println!(\"hi\");\n",
+                "{h0} 3 3 1\n",
+                "author Not Committed Yet\n",
+                "author-time 1709251200\n",
+                "author-tz +0000\n",
+                "filename src/main.rs\n",
+                "\t// wip\n",
+                "{h1} 4 4\n",
+                "\t\n",
+            ),
+            h1 = h1,
+            h0 = h0,
+        );
+        let parsed = parse_blame_porcelain(raw.as_bytes());
+        assert_eq!(parsed.len(), 4);
+        let oid1 = CommitOid::parse(h1).unwrap();
+        assert_eq!(parsed[0].oid, oid1);
+        assert_eq!(parsed[0].date, "2024-02-29");
+        assert_eq!(parsed[0].author, "A\u{202E}B");
+        assert_eq!(parsed[0].content, "fn main() {");
+        // 2 回目はメタ省略だがキャッシュから復元
+        assert_eq!(parsed[1].oid, oid1);
+        assert_eq!(parsed[1].date, "2024-02-29");
+        assert_eq!(parsed[1].author, "A\u{202E}B");
+        assert_eq!(parsed[1].content, "    println!(\"hi\");");
+        // 未コミット行
+        assert_eq!(parsed[2].oid, CommitOid::EMPTY);
+        assert_eq!(parsed[2].content, "// wip");
+        // 空のソース行
+        assert_eq!(parsed[3].oid, oid1);
+        assert_eq!(parsed[3].content, "");
+
+        // BL07〜BL08: format_blame（元ファイルと 1 対 1 対応・未コミット表示・制御文字無害化・打ち切り）
+        let (text, oids) = format_blame(&parsed, false);
+        let lines: Vec<&str> = text.split('\n').collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(oids, vec![oid1, oid1, CommitOid::EMPTY, oid1]);
+        assert!(lines[0].starts_with("abcdef01 2024-02-29 "));
+        assert!(!lines[0].contains('\u{202E}'));
+        assert!(lines[0].contains("A\\u{202E}B"));
+        assert!(lines[0].ends_with(" | fn main() {"));
+        assert!(lines[1].ends_with(" |     println!(\"hi\");"));
+        assert!(lines[2].starts_with("00000000 (未コミット)"));
+        assert!(lines[2].ends_with(" | // wip"));
+        assert!(lines[3].ends_with(" | "));
+
+        // タブ等のソース内容は保持しつつ CJK 幅・長大作者名切り詰め・打ち切り行を確認
+        let with_tab = vec![
+            BlameLine {
+                oid: oid1,
+                date: "2026-12-18".into(),
+                author: "山田太郎".into(),
+                content: "\tlet x = 1;".into(),
+            },
+            BlameLine {
+                oid: oid1,
+                date: "2026-12-18".into(),
+                author: "VeryLongAuthorName".into(),
+                content: "let y = 2;".into(),
+            },
+        ];
+        let (t_trunc, o_trunc) = format_blame(&with_tab, true);
+        let lt: Vec<&str> = t_trunc.split('\n').collect();
+        assert_eq!(lt.len(), 3);
+        assert_eq!(o_trunc, vec![oid1, oid1, CommitOid::EMPTY]);
+        assert_eq!(lt[0], "abcdef01 2026-12-18 山田太郎     | \tlet x = 1;");
+        assert_eq!(lt[1], "abcdef01 2026-12-18 VeryLongAuth | let y = 2;");
+        assert_eq!(lt[2], GIT_VIEW_TRUNCATED_NOTICE);
+
+        // 空入力
+        let (t_empty, o_empty) = format_blame(&[], false);
+        assert!(t_empty.is_empty());
+        assert!(o_empty.is_empty());
     }
 }

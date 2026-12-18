@@ -3229,6 +3229,23 @@ struct FakeGitRunnerState {
     default_switch_branch: Result<GitOutput, GitError>,
     create_branches: HashMap<String, Result<GitOutput, GitError>>,
     default_create_branch: Result<GitOutput, GitError>,
+    fetch_result: Result<GitOutput, GitError>,
+    pull_result: Result<GitOutput, GitError>,
+    push_result: Result<GitOutput, GitError>,
+    list_stashes: Result<GitOutput, GitError>,
+    stash_push_result: Result<GitOutput, GitError>,
+    stash_apply_results: HashMap<String, Result<GitOutput, GitError>>,
+    default_stash_apply: Result<GitOutput, GitError>,
+    stash_pop_results: HashMap<String, Result<GitOutput, GitError>>,
+    default_stash_pop: Result<GitOutput, GitError>,
+    stash_drop_results: HashMap<String, Result<GitOutput, GitError>>,
+    default_stash_drop: Result<GitOutput, GitError>,
+    file_logs: HashMap<String, Result<GitOutput, GitError>>,
+    default_file_log: Result<GitOutput, GitError>,
+    blames: HashMap<String, Result<GitOutput, GitError>>,
+    default_blame: Result<GitOutput, GitError>,
+    commit_diffs: HashMap<(String, String), Result<GitOutput, GitError>>,
+    default_commit_diff: Result<GitOutput, GitError>,
     handler: Option<Arc<FakeGitHandler>>,
 }
 
@@ -3269,6 +3286,23 @@ impl Default for FakeGitRunnerState {
             default_switch_branch: Ok(GitOutput::ok(Vec::new())),
             create_branches: HashMap::new(),
             default_create_branch: Ok(GitOutput::ok(Vec::new())),
+            fetch_result: Ok(GitOutput::ok(Vec::new())),
+            pull_result: Ok(GitOutput::ok(Vec::new())),
+            push_result: Ok(GitOutput::ok(Vec::new())),
+            list_stashes: Ok(GitOutput::ok(Vec::new())),
+            stash_push_result: Ok(GitOutput::ok(Vec::new())),
+            stash_apply_results: HashMap::new(),
+            default_stash_apply: Ok(GitOutput::ok(Vec::new())),
+            stash_pop_results: HashMap::new(),
+            default_stash_pop: Ok(GitOutput::ok(Vec::new())),
+            stash_drop_results: HashMap::new(),
+            default_stash_drop: Ok(GitOutput::ok(Vec::new())),
+            file_logs: HashMap::new(),
+            default_file_log: Ok(GitOutput::ok(Vec::new())),
+            blames: HashMap::new(),
+            default_blame: Ok(GitOutput::ok(Vec::new())),
+            commit_diffs: HashMap::new(),
+            default_commit_diff: Ok(GitOutput::ok(Vec::new())),
             handler: None,
         }
     }
@@ -3484,6 +3518,110 @@ impl FakeGitRunner {
         self.st().default_create_branch = res;
     }
 
+    /// `GitOp::Fetch` の応答を設定する（単位 #24）。
+    pub fn set_fetch_result(&self, res: Result<GitOutput, GitError>) {
+        self.st().fetch_result = res;
+    }
+
+    /// `GitOp::Pull` の応答を設定する（単位 #24）。
+    pub fn set_pull_result(&self, res: Result<GitOutput, GitError>) {
+        self.st().pull_result = res;
+    }
+
+    /// `GitOp::Push` の応答を設定する（単位 #24）。
+    pub fn set_push_result(&self, res: Result<GitOutput, GitError>) {
+        self.st().push_result = res;
+    }
+
+    /// `GitOp::ListStashes` の応答を設定する（単位 #24）。
+    pub fn set_list_stashes(&self, res: Result<GitOutput, GitError>) {
+        self.st().list_stashes = res;
+    }
+
+    /// `GitOp::StashPush` の応答を設定する（単位 #24）。
+    pub fn set_stash_push_result(&self, res: Result<GitOutput, GitError>) {
+        self.st().stash_push_result = res;
+    }
+
+    /// 特定の `stash_ref` に対する `GitOp::StashApply` 応答を設定する（単位 #24）。
+    pub fn set_stash_apply_result(
+        &self,
+        stash_ref: impl Into<String>,
+        res: Result<GitOutput, GitError>,
+    ) {
+        self.st().stash_apply_results.insert(stash_ref.into(), res);
+    }
+
+    /// 個別未登録の `stash_ref` に対する `GitOp::StashApply` の既定応答を設定する（単位 #24）。
+    pub fn set_default_stash_apply_result(&self, res: Result<GitOutput, GitError>) {
+        self.st().default_stash_apply = res;
+    }
+
+    /// 特定の `stash_ref` に対する `GitOp::StashPop` 応答を設定する（単位 #24）。
+    pub fn set_stash_pop_result(
+        &self,
+        stash_ref: impl Into<String>,
+        res: Result<GitOutput, GitError>,
+    ) {
+        self.st().stash_pop_results.insert(stash_ref.into(), res);
+    }
+
+    /// 個別未登録の `stash_ref` に対する `GitOp::StashPop` の既定応答を設定する（単位 #24）。
+    pub fn set_default_stash_pop_result(&self, res: Result<GitOutput, GitError>) {
+        self.st().default_stash_pop = res;
+    }
+
+    /// 特定の `stash_ref` に対する `GitOp::StashDrop` 応答を設定する（単位 #24）。
+    pub fn set_stash_drop_result(
+        &self,
+        stash_ref: impl Into<String>,
+        res: Result<GitOutput, GitError>,
+    ) {
+        self.st().stash_drop_results.insert(stash_ref.into(), res);
+    }
+
+    /// 個別未登録の `stash_ref` に対する `GitOp::StashDrop` の既定応答を設定する（単位 #24）。
+    pub fn set_default_stash_drop_result(&self, res: Result<GitOutput, GitError>) {
+        self.st().default_stash_drop = res;
+    }
+
+    /// 特定の `repo_rel` に対する `GitOp::FileLog` 応答を設定する（単位 #24）。
+    pub fn set_file_log(&self, repo_rel: impl Into<String>, res: Result<GitOutput, GitError>) {
+        self.st().file_logs.insert(repo_rel.into(), res);
+    }
+
+    /// 個別未登録のパスに対する `GitOp::FileLog` の既定応答を設定する（単位 #24）。
+    pub fn set_default_file_log(&self, res: Result<GitOutput, GitError>) {
+        self.st().default_file_log = res;
+    }
+
+    /// 特定の `repo_rel` に対する `GitOp::Blame` 応答を設定する（単位 #24）。
+    pub fn set_blame(&self, repo_rel: impl Into<String>, res: Result<GitOutput, GitError>) {
+        self.st().blames.insert(repo_rel.into(), res);
+    }
+
+    /// 個別未登録のパスに対する `GitOp::Blame` の既定応答を設定する（単位 #24）。
+    pub fn set_default_blame(&self, res: Result<GitOutput, GitError>) {
+        self.st().default_blame = res;
+    }
+
+    /// 特定の `(oid, repo_rel)` に対する `GitOp::ShowCommitDiff` 応答を設定する（単位 #24）。
+    pub fn set_commit_diff(
+        &self,
+        oid: impl Into<String>,
+        repo_rel: impl Into<String>,
+        res: Result<GitOutput, GitError>,
+    ) {
+        self.st()
+            .commit_diffs
+            .insert((oid.into(), repo_rel.into()), res);
+    }
+
+    /// 個別未登録の `(oid, repo_rel)` に対する `GitOp::ShowCommitDiff` の既定応答を設定する（単位 #24）。
+    pub fn set_default_commit_diff(&self, res: Result<GitOutput, GitError>) {
+        self.st().default_commit_diff = res;
+    }
+
     /// すべての操作を `Err(GitError::NotInstalled)` に設定する（個別登録・キュー・ハンドラも解除）。
     pub fn set_not_installed(&self) {
         let mut st = self.st();
@@ -3515,6 +3653,23 @@ impl FakeGitRunner {
         st.default_switch_branch = Err(GitError::NotInstalled);
         st.create_branches.clear();
         st.default_create_branch = Err(GitError::NotInstalled);
+        st.fetch_result = Err(GitError::NotInstalled);
+        st.pull_result = Err(GitError::NotInstalled);
+        st.push_result = Err(GitError::NotInstalled);
+        st.list_stashes = Err(GitError::NotInstalled);
+        st.stash_push_result = Err(GitError::NotInstalled);
+        st.stash_apply_results.clear();
+        st.default_stash_apply = Err(GitError::NotInstalled);
+        st.stash_pop_results.clear();
+        st.default_stash_pop = Err(GitError::NotInstalled);
+        st.stash_drop_results.clear();
+        st.default_stash_drop = Err(GitError::NotInstalled);
+        st.file_logs.clear();
+        st.default_file_log = Err(GitError::NotInstalled);
+        st.blames.clear();
+        st.default_blame = Err(GitError::NotInstalled);
+        st.commit_diffs.clear();
+        st.default_commit_diff = Err(GitError::NotInstalled);
         st.handler = None;
     }
 
@@ -3638,6 +3793,53 @@ impl GitRunner for FakeGitRunner {
                             .get(name)
                             .cloned()
                             .unwrap_or_else(|| st.default_create_branch.clone()),
+                        None,
+                    ),
+                    GitOp::Fetch => (st.fetch_result.clone(), None),
+                    GitOp::Pull => (st.pull_result.clone(), None),
+                    GitOp::Push => (st.push_result.clone(), None),
+                    GitOp::ListStashes => (st.list_stashes.clone(), None),
+                    GitOp::StashPush { .. } => (st.stash_push_result.clone(), None),
+                    GitOp::StashApply { stash_ref } => (
+                        st.stash_apply_results
+                            .get(stash_ref)
+                            .cloned()
+                            .unwrap_or_else(|| st.default_stash_apply.clone()),
+                        None,
+                    ),
+                    GitOp::StashPop { stash_ref } => (
+                        st.stash_pop_results
+                            .get(stash_ref)
+                            .cloned()
+                            .unwrap_or_else(|| st.default_stash_pop.clone()),
+                        None,
+                    ),
+                    GitOp::StashDrop { stash_ref } => (
+                        st.stash_drop_results
+                            .get(stash_ref)
+                            .cloned()
+                            .unwrap_or_else(|| st.default_stash_drop.clone()),
+                        None,
+                    ),
+                    GitOp::FileLog { repo_rel } => (
+                        st.file_logs
+                            .get(repo_rel)
+                            .cloned()
+                            .unwrap_or_else(|| st.default_file_log.clone()),
+                        None,
+                    ),
+                    GitOp::Blame { repo_rel } => (
+                        st.blames
+                            .get(repo_rel)
+                            .cloned()
+                            .unwrap_or_else(|| st.default_blame.clone()),
+                        None,
+                    ),
+                    GitOp::ShowCommitDiff { oid, repo_rel } => (
+                        st.commit_diffs
+                            .get(&(oid.clone(), repo_rel.clone()))
+                            .cloned()
+                            .unwrap_or_else(|| st.default_commit_diff.clone()),
                         None,
                     ),
                 };
@@ -4212,6 +4414,133 @@ mod git_tests {
 
         // set_not_installed は全 10 バリアントとキューにも効く
         runner.push_response(Ok(GitOutput::ok(b"stale")));
+        runner.set_not_installed();
+        for op in &all_ops {
+            assert_eq!(
+                runner.run(&repo, op, timeout, &cancel),
+                Err(GitError::NotInstalled)
+            );
+        }
+    }
+
+    #[test]
+    fn fake_git_runner_supports_unit24_ops() {
+        let runner = FakeGitRunner::new();
+        let cancel = AtomicBool::new(false);
+        let timeout = Duration::from_secs(5);
+        let repo = PathBuf::from(r"C:\repo");
+
+        let all_ops = vec![
+            GitOp::Fetch,
+            GitOp::Pull,
+            GitOp::Push,
+            GitOp::ListStashes,
+            GitOp::StashPush {
+                message: Some("wip".to_owned()),
+            },
+            GitOp::StashApply {
+                stash_ref: "stash@{0}".to_owned(),
+            },
+            GitOp::StashPop {
+                stash_ref: "stash@{0}".to_owned(),
+            },
+            GitOp::StashDrop {
+                stash_ref: "stash@{0}".to_owned(),
+            },
+            GitOp::FileLog {
+                repo_rel: "src/main.rs".to_owned(),
+            },
+            GitOp::Blame {
+                repo_rel: "src/main.rs".to_owned(),
+            },
+            GitOp::ShowCommitDiff {
+                oid: "1234567".to_owned(),
+                repo_rel: "src/main.rs".to_owned(),
+            },
+        ];
+
+        // 既定応答はすべて空の正常終了
+        for op in &all_ops {
+            assert_eq!(
+                runner.run(&repo, op, timeout, &cancel).unwrap(),
+                GitOutput::ok(Vec::new())
+            );
+        }
+        assert_eq!(runner.call_count(), all_ops.len());
+
+        // 個別・既定応答の設定
+        runner.set_fetch_result(Ok(GitOutput::ok(b"fetched")));
+        runner.set_pull_result(Ok(GitOutput::ok(b"pulled")));
+        runner.set_push_result(Ok(GitOutput::ok(b"pushed")));
+        runner.set_list_stashes(Ok(GitOutput::ok(
+            b"stash@{0}\t2026-12-18 00:00:00 +0900\tOn main: wip\n",
+        )));
+        runner.set_stash_push_result(Ok(GitOutput::ok(b"saved")));
+        runner.set_stash_apply_result("stash@{0}", Ok(GitOutput::ok(b"applied")));
+        runner.set_default_stash_apply_result(Ok(GitOutput::ok(b"default-apply")));
+        runner.set_stash_pop_result("stash@{0}", Ok(GitOutput::ok(b"popped")));
+        runner.set_default_stash_pop_result(Ok(GitOutput::ok(b"default-pop")));
+        runner.set_stash_drop_result("stash@{0}", Ok(GitOutput::ok(b"dropped")));
+        runner.set_default_stash_drop_result(Ok(GitOutput::ok(b"default-drop")));
+        runner.set_file_log("src/main.rs", Ok(GitOutput::ok(b"log-entry")));
+        runner.set_default_file_log(Ok(GitOutput::ok(b"default-log")));
+        runner.set_blame("src/main.rs", Ok(GitOutput::ok(b"blame-data")));
+        runner.set_default_blame(Ok(GitOutput::ok(b"default-blame")));
+        runner.set_commit_diff("1234567", "src/main.rs", Ok(GitOutput::ok(b"commit-diff")));
+        runner.set_default_commit_diff(Ok(GitOutput::ok(b"default-commit-diff")));
+
+        let expected: [&[u8]; 11] = [
+            b"fetched",
+            b"pulled",
+            b"pushed",
+            b"stash@{0}\t2026-12-18 00:00:00 +0900\tOn main: wip\n",
+            b"saved",
+            b"applied",
+            b"popped",
+            b"dropped",
+            b"log-entry",
+            b"blame-data",
+            b"commit-diff",
+        ];
+        for (op, want) in all_ops.iter().zip(expected) {
+            assert_eq!(
+                runner.run(&repo, op, timeout, &cancel).unwrap().stdout,
+                want
+            );
+        }
+
+        // 未登録キーは既定応答へフォールバック
+        assert_eq!(
+            runner
+                .run(
+                    &repo,
+                    &GitOp::StashApply {
+                        stash_ref: "stash@{1}".to_owned()
+                    },
+                    timeout,
+                    &cancel
+                )
+                .unwrap()
+                .stdout,
+            b"default-apply"
+        );
+        assert_eq!(
+            runner
+                .run(
+                    &repo,
+                    &GitOp::ShowCommitDiff {
+                        oid: "abcdef1".to_owned(),
+                        repo_rel: "other.rs".to_owned(),
+                    },
+                    timeout,
+                    &cancel
+                )
+                .unwrap()
+                .stdout,
+            b"default-commit-diff"
+        );
+
+        // set_not_installed は新規 11 バリアントすべてに効く
         runner.set_not_installed();
         for op in &all_ops {
             assert_eq!(

@@ -299,7 +299,8 @@ pub struct LayoutKey {
 /// | `0xFFFF_FF05` | ステータスバーのカーソル位置（[`STATUS_CURSOR`]） | 調査項目（PWS の増加） |
 /// | `0xFFFF_FF06` | ソース管理パネルのコミットメッセージ入力欄（[`SC_COMMIT_INPUT`]） | #23 |
 /// | `0xFFFF_FF07` | ブランチ切替・作成オーバーレイの絞り込み入力欄（[`BRANCH_PICKER_INPUT`]） | #23 |
-/// | `0xFFFF_FFxx`（xx＝08〜FF） | 予約（UI の入力欄など。新しい値はここに足す） | — |
+/// | `0xFFFF_FF08` | Stash オーバーレイの入力欄（[`STASH_PICKER_INPUT`]） | #24 |
+/// | `0xFFFF_FFxx`（xx＝09〜FF） | 予約（UI の入力欄など。新しい値はここに足す） | — |
 ///
 /// タブの番号は上位 24 ビットの `1..=0xFF_FFFE` に折り返す（0xFF_FFFF は予約域なので使わない）ため、
 /// 本文の値が他の用途と重ならない。折り返しで同じ値になっても、同じキーに別のテキストが来たら
@@ -328,6 +329,8 @@ pub mod layout_owner {
     pub const SC_COMMIT_INPUT: u32 = 0xFFFF_FF06;
     /// ブランチ切替・作成オーバーレイの絞り込み入力欄（単位 #23）。
     pub const BRANCH_PICKER_INPUT: u32 = 0xFFFF_FF07;
+    /// Stash オーバーレイの入力欄（単位 #24）。
+    pub const STASH_PICKER_INPUT: u32 = 0xFFFF_FF08;
     /// UI の入力欄などの予約域の先頭（`0xFFFF_FF00..=0xFFFF_FFFF`）。本文の値はこの域に入らない。
     pub const RESERVED_UI_BASE: u32 = 0xFFFF_FF00;
 
@@ -368,7 +371,8 @@ pub mod layout_owner {
                         TREE_NAME_INPUT,
                         STATUS_CURSOR,
                         SC_COMMIT_INPUT,
-                        BRANCH_PICKER_INPUT
+                        BRANCH_PICKER_INPUT,
+                        STASH_PICKER_INPUT
                     ]
                     .contains(&o)
                 );
@@ -384,6 +388,7 @@ pub mod layout_owner {
                 STATUS_CURSOR,
                 SC_COMMIT_INPUT,
                 BRANCH_PICKER_INPUT,
+                STASH_PICKER_INPUT,
             ];
             for (i, a) in ui.iter().enumerate() {
                 assert!(*a > RESERVED_UI_BASE);
@@ -392,6 +397,7 @@ pub mod layout_owner {
             assert_eq!(TREE_NAME_INPUT, 0xFFFF_FF04);
             assert_eq!(SC_COMMIT_INPUT, 0xFFFF_FF06);
             assert_eq!(BRANCH_PICKER_INPUT, 0xFFFF_FF07);
+            assert_eq!(STASH_PICKER_INPUT, 0xFFFF_FF08);
             // ターミナル（単位 #12）：下位 8 ビット 0x04、本文（0x01）・予約域と重ならない
             for n in [0u32, 1, 2, 0x00FF_FFFD, 0x00FF_FFFE, 0x00FF_FFFF, u32::MAX] {
                 let o = terminal_owner(n);
@@ -1126,8 +1132,8 @@ pub trait WindowHandler {
     }
 }
 
-/// 測定時だけ：Git 状態表示の要約（単位 #21・#22・#23。パス・ファイル内容・コミット本文は含めない：原則 V）。
-#[derive(Clone, Debug, Default, PartialEq)]
+/// 測定時だけ：Git 状態表示の要約（単位 #21・#22・#23・#24。パス・ファイル内容・コミット本文・Stash 本文・認証情報は含めない：原則 V）。
+#[derive(Clone, Debug, PartialEq)]
 pub struct GitProbe {
     pub enabled: bool,
     pub active: bool,
@@ -1188,6 +1194,75 @@ pub struct GitProbe {
     pub branch_picker_invalid: bool,
     /// ステータスバーの Git 表示の矩形（DIP。非表示なら `(0.0, 0.0, 0.0, 0.0)`：単位 #23）
     pub status_git_rect: (f32, f32, f32, f32),
+    /// Fetch / Pull / Push 完了累計回数（単位 #24）
+    pub remote_ops_completed: u64,
+    /// リモート同期実行中か（単位 #24）
+    pub remote_busy: bool,
+    /// Stash Push / Apply / Pop / Drop 完了累計回数（単位 #24）
+    pub stash_ops_completed: u64,
+    /// Stash オーバーレイが開いているか（単位 #24）
+    pub stash_picker_open: bool,
+    /// Stash オーバーレイの絞り込み後 Stash 件数（単位 #24）
+    pub stash_picker_count: usize,
+    /// Stash オーバーレイで保存可能か（単位 #24）
+    pub stash_picker_can_save: bool,
+    /// 履歴／Blame／コミット差分表示の完了累計回数（単位 #24）
+    pub history_opens_completed: u64,
+    /// アクティブタブの仮想ビュー種別（`"none" | "diff" | "history" | "blame" | "commit_diff"`：単位 #24）
+    pub active_git_view: &'static str,
+}
+
+impl Default for GitProbe {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            active: false,
+            branch: String::new(),
+            detached: false,
+            initial: false,
+            operation: "none",
+            dirty_count: 0,
+            ahead: 0,
+            behind: 0,
+            status_text: String::new(),
+            tree_marked: 0,
+            hunks: 0,
+            hunk_added: 0,
+            hunk_modified: 0,
+            hunk_deleted: 0,
+            refreshes: 0,
+            diff_runs: 0,
+            runner_calls: 0,
+            active_is_diff: false,
+            diff_hunk_count: 0,
+            diff_truncated: false,
+            active_conflict_count: 0,
+            discard_completed_count: 0,
+            sidebar_sc: false,
+            sc_focused: false,
+            sc_input_focused: false,
+            staged_count: 0,
+            unstaged_count: 0,
+            conflict_count: 0,
+            commit_chars: 0,
+            commits_completed: 0,
+            stage_ops_completed: 0,
+            branch_switches_completed: 0,
+            branch_picker_open: false,
+            branch_picker_count: 0,
+            branch_picker_can_create: false,
+            branch_picker_invalid: false,
+            status_git_rect: (0.0, 0.0, 0.0, 0.0),
+            remote_ops_completed: 0,
+            remote_busy: false,
+            stash_ops_completed: 0,
+            stash_picker_open: false,
+            stash_picker_count: 0,
+            stash_picker_can_save: false,
+            history_opens_completed: 0,
+            active_git_view: "none",
+        }
+    }
 }
 
 /// 測定時だけ：ターミナルの要約（単位 #12。内容・パスは出さない：FR-040）。
@@ -1548,5 +1623,14 @@ mod tests {
         assert!(!probe.branch_picker_can_create);
         assert!(!probe.branch_picker_invalid);
         assert_eq!(probe.status_git_rect, (0.0, 0.0, 0.0, 0.0));
+        assert_eq!(probe.operation, "none");
+        assert_eq!(probe.remote_ops_completed, 0);
+        assert!(!probe.remote_busy);
+        assert_eq!(probe.stash_ops_completed, 0);
+        assert!(!probe.stash_picker_open);
+        assert_eq!(probe.stash_picker_count, 0);
+        assert!(!probe.stash_picker_can_save);
+        assert_eq!(probe.history_opens_completed, 0);
+        assert_eq!(probe.active_git_view, "none");
     }
 }

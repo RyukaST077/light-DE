@@ -834,7 +834,7 @@ mod tests {
             (0x57, 2, 4),
             (0x56, 3, 9),
             (0x54, 4, 6),
-            (0x47, 5, 21),
+            (0x47, 5, 28),
         ] {
             let mut s = shell();
             let r = down(&mut s, v, "A");
@@ -952,13 +952,13 @@ mod tests {
         down(&mut s, 0x54, "A"); // Alt+T（index 4）
         let r = s.on_menu_result(MenuOutcome::MoveRight, &CX);
         assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 5 });
-        assert_eq!(r.open_menu.expect("次のポップアップ").items.len(), 21);
+        assert_eq!(r.open_menu.expect("次のポップアップ").items.len(), 28);
         let r = s.on_menu_result(MenuOutcome::MoveRight, &CX);
         assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 0 });
         assert_eq!(r.open_menu.expect("次のポップアップ").items.len(), 13);
         let r = s.on_menu_result(MenuOutcome::MoveLeft, &CX);
         assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 5 });
-        assert_eq!(r.open_menu.expect("前のポップアップ").items.len(), 21);
+        assert_eq!(r.open_menu.expect("前のポップアップ").items.len(), 28);
         let r = s.on_menu_result(MenuOutcome::MoveLeft, &CX);
         assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 4 });
         assert_eq!(r.open_menu.expect("前のポップアップ").items.len(), 6);
@@ -1331,14 +1331,14 @@ mod tests {
     }
 
     #[test]
-    fn git_menu_popup_preserves_numeric_access_keys_and_dispatches_all_seventeen_commands() {
+    fn git_menu_popup_preserves_numeric_access_keys_and_dispatches_all_twenty_three_commands() {
         let cx = CommandContext {
             workspace_open: true,
             ..CX
         };
         let mut s = shell();
         let m = s.open_menu_at(5, &cx).expect("Git ポップアップ");
-        assert_eq!(m.items.len(), 21);
+        assert_eq!(m.items.len(), 28);
         let accesses: Vec<Option<char>> = m
             .items
             .iter()
@@ -1353,12 +1353,18 @@ mod tests {
                 Some('S'),
                 Some('B'),
                 Some('R'),
+                Some('F'),
+                Some('I'),
+                Some('O'),
                 Some('A'),
                 Some('U'),
                 Some('E'),
                 Some('L'),
                 Some('M'),
+                Some('T'),
                 Some('D'),
+                Some('H'),
+                Some('W'),
                 Some('N'),
                 Some('P'),
                 Some('C'),
@@ -1375,20 +1381,26 @@ mod tests {
             (1, Command::ViewSourceControl),
             (2, Command::GitSwitchBranch),
             (3, Command::GitRefresh),
-            (4, Command::GitStageFile),
-            (5, Command::GitUnstageFile),
-            (6, Command::GitStageAll),
-            (7, Command::GitUnstageAll),
-            (8, Command::GitCommit),
-            (9, Command::GitShowDiff),
-            (10, Command::GitNextChange),
-            (11, Command::GitPrevChange),
-            (12, Command::GitNextConflict),
-            (13, Command::GitPrevConflict),
-            (14, Command::GitAcceptCurrent),
-            (15, Command::GitAcceptIncoming),
-            (16, Command::GitAcceptBoth),
-            (17, Command::GitDiscardFile),
+            (4, Command::GitFetch),
+            (5, Command::GitPull),
+            (6, Command::GitPush),
+            (7, Command::GitStageFile),
+            (8, Command::GitUnstageFile),
+            (9, Command::GitStageAll),
+            (10, Command::GitUnstageAll),
+            (11, Command::GitCommit),
+            (12, Command::GitStash),
+            (13, Command::GitShowDiff),
+            (14, Command::GitFileHistory),
+            (15, Command::GitBlame),
+            (16, Command::GitNextChange),
+            (17, Command::GitPrevChange),
+            (18, Command::GitNextConflict),
+            (19, Command::GitPrevConflict),
+            (20, Command::GitAcceptCurrent),
+            (21, Command::GitAcceptIncoming),
+            (22, Command::GitAcceptBoth),
+            (23, Command::GitDiscardFile),
         ];
         for (id, cmd) in want {
             let mut s = shell();

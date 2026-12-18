@@ -167,11 +167,23 @@ pub enum Command {
     GitCommit,
     /// ローカルブランチの切替／作成オーバーレイを開く（Ctrl+Shift+B：023）。
     GitSwitchBranch,
+    /// リモートからフェッチする（024）。
+    GitFetch,
+    /// リモートから早送りプルする（024）。
+    GitPull,
+    /// リモートへプッシュする（024）。
+    GitPush,
+    /// Stash の保存／一覧オーバーレイを開く（024）。
+    GitStash,
+    /// アクティブファイルのコミット履歴を表示する（Ctrl+Alt+H：024）。
+    GitFileHistory,
+    /// アクティブファイルの Blame を表示する（Ctrl+Alt+B：024）。
+    GitBlame,
 }
 
 impl Command {
     /// 全列挙子（`ViewResizePanel`・`Tab*Id` は引数 0 の代表）。表駆動テスト・メニュー定義用。
-    pub const ALL: [Command; 68] = [
+    pub const ALL: [Command; 74] = [
         Command::FileNew,
         Command::FileOpen,
         Command::FileOpenFolder,
@@ -240,6 +252,12 @@ impl Command {
         Command::GitUnstageAll,
         Command::GitCommit,
         Command::GitSwitchBranch,
+        Command::GitFetch,
+        Command::GitPull,
+        Command::GitPush,
+        Command::GitStash,
+        Command::GitFileHistory,
+        Command::GitBlame,
     ];
 
     /// 内部コマンド名（07 共通 §5。ログ・テスト表示用）。
@@ -313,6 +331,12 @@ impl Command {
             Command::GitUnstageAll => "git.unstage_all",
             Command::GitCommit => "git.commit",
             Command::GitSwitchBranch => "git.switch_branch",
+            Command::GitFetch => "git.fetch",
+            Command::GitPull => "git.pull",
+            Command::GitPush => "git.push",
+            Command::GitStash => "git.stash",
+            Command::GitFileHistory => "git.file_history",
+            Command::GitBlame => "git.blame",
         }
     }
 
@@ -388,6 +412,12 @@ impl Command {
                 | Command::GitUnstageAll
                 | Command::GitCommit
                 | Command::GitSwitchBranch
+                | Command::GitFetch
+                | Command::GitPull
+                | Command::GitPush
+                | Command::GitStash
+                | Command::GitFileHistory
+                | Command::GitBlame
         ) || (TREE_OPS_WIRED
             && matches!(
                 self,
@@ -448,7 +478,11 @@ impl Command {
             | Command::GitStageAll
             | Command::GitUnstageAll
             | Command::GitCommit
-            | Command::GitSwitchBranch => cx.workspace_open,
+            | Command::GitSwitchBranch
+            | Command::GitFetch
+            | Command::GitPull
+            | Command::GitPush
+            | Command::GitStash => cx.workspace_open,
             Command::GitNextChange
             | Command::GitPrevChange
             | Command::GitShowDiff
@@ -459,7 +493,9 @@ impl Command {
             | Command::GitAcceptBoth
             | Command::GitDiscardFile
             | Command::GitStageFile
-            | Command::GitUnstageFile => cx.has_tabs,
+            | Command::GitUnstageFile
+            | Command::GitFileHistory
+            | Command::GitBlame => cx.has_tabs,
             _ => true,
         }
     }
@@ -539,6 +575,8 @@ mod tests {
                 Command::GitDiscardFile,
                 Command::GitStageFile,
                 Command::GitUnstageFile,
+                Command::GitFileHistory,
+                Command::GitBlame,
             ]
         );
         assert!(enabled.iter().all(Command::is_available));
@@ -714,7 +752,7 @@ mod tests {
 
     #[test]
     fn cm09_all_commands_have_unique_names() {
-        assert_eq!(Command::ALL.len(), 68);
+        assert_eq!(Command::ALL.len(), 74);
         let mut names: Vec<&str> = Command::ALL.iter().map(Command::name).collect();
         names.sort_unstable();
         names.dedup();
@@ -822,6 +860,10 @@ mod tests {
             (Command::GitUnstageAll, "git.unstage_all"),
             (Command::GitCommit, "git.commit"),
             (Command::GitSwitchBranch, "git.switch_branch"),
+            (Command::GitFetch, "git.fetch"),
+            (Command::GitPull, "git.pull"),
+            (Command::GitPush, "git.push"),
+            (Command::GitStash, "git.stash"),
         ];
         let git_tab_cmds = [
             (Command::GitNextChange, "git.next_change"),
@@ -835,6 +877,8 @@ mod tests {
             (Command::GitDiscardFile, "git.discard_file"),
             (Command::GitStageFile, "git.stage_file"),
             (Command::GitUnstageFile, "git.unstage_file"),
+            (Command::GitFileHistory, "git.file_history"),
+            (Command::GitBlame, "git.blame"),
         ];
         for (c, name) in view_always_cmds
             .into_iter()
@@ -892,6 +936,55 @@ mod tests {
         }
         for (c, name) in git_tab_cmds {
             assert!(c.is_enabled(&ws_ro_tab), "{name}");
+        }
+    }
+
+    #[test]
+    fn git_unit24_commands_availability_and_enabled_conditions() {
+        let ws_cmds = [
+            (Command::GitFetch, "git.fetch"),
+            (Command::GitPull, "git.pull"),
+            (Command::GitPush, "git.push"),
+            (Command::GitStash, "git.stash"),
+        ];
+        let tab_cmds = [
+            (Command::GitFileHistory, "git.file_history"),
+            (Command::GitBlame, "git.blame"),
+        ];
+        let no_ws_with_tab = CommandContext::for_this_unit();
+        let ws_no_tab = CommandContext {
+            has_tabs: false,
+            tab_count: 0,
+            workspace_open: true,
+            ..no_ws_with_tab
+        };
+        let neither = CommandContext {
+            has_tabs: false,
+            tab_count: 0,
+            workspace_open: false,
+            ..no_ws_with_tab
+        };
+        let both = CommandContext {
+            workspace_open: true,
+            ..no_ws_with_tab
+        };
+        for (cmd, name) in ws_cmds {
+            assert_eq!(cmd.name(), name);
+            assert!(cmd.is_available(), "{name}");
+            assert!(Command::ALL.contains(&cmd), "{name}");
+            assert!(!cmd.is_enabled(&no_ws_with_tab), "{name}");
+            assert!(cmd.is_enabled(&ws_no_tab), "{name}");
+            assert!(!cmd.is_enabled(&neither), "{name}");
+            assert!(cmd.is_enabled(&both), "{name}");
+        }
+        for (cmd, name) in tab_cmds {
+            assert_eq!(cmd.name(), name);
+            assert!(cmd.is_available(), "{name}");
+            assert!(Command::ALL.contains(&cmd), "{name}");
+            assert!(cmd.is_enabled(&no_ws_with_tab), "{name}");
+            assert!(!cmd.is_enabled(&ws_no_tab), "{name}");
+            assert!(!cmd.is_enabled(&neither), "{name}");
+            assert!(cmd.is_enabled(&both), "{name}");
         }
     }
 

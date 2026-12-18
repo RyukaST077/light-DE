@@ -226,7 +226,10 @@ impl From<Notify> for FlowIn {
             | Notify::GitDiffUnified { .. }
             | Notify::GitDiscard { .. }
             | Notify::GitWriteDone { .. }
-            | Notify::GitBranches { .. } => {
+            | Notify::GitBranches { .. }
+            | Notify::GitStashes { .. }
+            | Notify::GitFileHistory { .. }
+            | Notify::GitBlame { .. } => {
                 unreachable!("検索・ワークスペース・ツリー・Git 操作の通知は on_notify で処理済み")
             }
         }

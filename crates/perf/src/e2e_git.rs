@@ -2507,7 +2507,7 @@ fn e391(g: &G) -> R {
     Ok("unborn HEAD Alt+G E/L staged 2/0 then unstaged 0/2; normal repo Alt+G A/U staged 1/0 then unstaged 0/1".into())
 }
 
-/// E392（US2）：パネルからの変更破棄確認（未追跡 I-410 ガード・C-011 キャンセル・C-011 承認）
+/// E392（US2）：パネルからの変更破棄確認（未追跡 I-410 ガード・C-011 キャンセル・C-011 承認で作業ツリーのみ破棄しステージ済み保持：A-001）
 fn e392(g: &G) -> R {
     let e = g.env;
     let d = e.dir("e392");
@@ -2518,26 +2518,37 @@ fn e392(g: &G) -> R {
     put(&d, "tracked.txt", &head_text)?;
     e.git(&d, &["add", "tracked.txt"])?;
     e.git(&d, &["commit", "-q", "-m", "init"])?;
-    let mod_text = format!("{head_text}modified\n");
+    // tracked.txt を MM（ステージ済み + 作業ツリー編集）にして VS Code 同等のインデックス基準破棄も検証する
+    let staged_text = format!("{head_text}staged\n");
+    let mod_text = format!("{staged_text}worktree\n");
     let untracked_text = "untracked\n";
+    put(&d, "tracked.txt", &staged_text)?;
+    e.git(&d, &["add", "tracked.txt"])?;
     put(&d, "tracked.txt", &mod_text)?;
     put(&d, "new.txt", untracked_text)?;
 
     let ed = g.launch(&d, &[])?;
-    wait_git(&ed, "2 unstaged entries", UPD_MS, |b| {
-        b.active && b.staged_count == 0 && b.unstaged_count == 2
+    wait_git(&ed, "1 staged + 2 unstaged entries", UPD_MS, |b| {
+        b.active && b.staged_count == 1 && b.unstaged_count == 2
     })?;
     ctrl_shift_g(&ed)?;
     wait_git(&ed, "SC focused", WAIT_MS, |b| b.sidebar_sc && b.sc_focused)?;
-    // 昇順ソートにより先頭は new.txt（未追跡）→ Delete でダイアログなし I-410
+    // 先頭行は Staged の tracked.txt → Delete でダイアログなし I-410
     ed.fg()?;
     input::tap(VK_DELETE);
     wait_notice(&ed, "I-410")?;
     no_dialog(&ed)?;
+    // ↓ で Unstaged 先頭の new.txt（未追跡）→ Delete でダイアログなし I-410
+    ed.fg()?;
+    input::tap(VK_DOWN);
+    sleep(Duration::from_millis(80));
+    input::tap(VK_DELETE);
+    wait_notice(&ed, "I-410")?;
+    no_dialog(&ed)?;
     ensure(gb(&ed)?.discard_completed_count == 0, || {
-        "untracked Delete incremented discard_completed_count".into()
+        "staged/untracked Delete incremented discard_completed_count".into()
     })?;
-    // ↓ で tracked.txt を選択 → Delete → C-011 を Esc キャンセル（ハッシュ不変）
+    // ↓ で Unstaged の tracked.txt（MM）を選択 → Delete → C-011 を Esc キャンセル（ハッシュ不変）
     ed.fg()?;
     input::tap(VK_DOWN);
     sleep(Duration::from_millis(80));
@@ -2552,23 +2563,25 @@ fn e392(g: &G) -> R {
             && gb(&ed)?.discard_completed_count == 0,
         || "cancel changed tracked file or discard count".into(),
     )?;
-    // 再度 Delete → C-011 を Alt+D 承認 → HEAD 復元・unstaged_count == 1・new.txt 無傷
+    // 再度 Delete → C-011 を Alt+D 承認 → インデックス（staged_text）へ復元・staged_count == 1 保持・unstaged_count == 1・new.txt 無傷
     ed.fg()?;
     input::tap(VK_DELETE);
     confirm_c011(&ed)?;
-    wait_git(&ed, "panel discard completed", WAIT_MS, |b| {
-        b.discard_completed_count == 1 && b.unstaged_count == 1 && b.dirty_count == 1
+    wait_git(&ed, "panel worktree discard completed", WAIT_MS, |b| {
+        b.discard_completed_count == 1 && b.staged_count == 1 && b.unstaged_count == 1
     })?;
     let disk_after_ok =
         fs::read(d.join("tracked.txt")).map_err(|e| format!("read tracked: {e}"))?;
     let disk_untracked = fs::read(d.join("new.txt")).map_err(|e| format!("read untracked: {e}"))?;
     ensure(
-        fnv1a(&disk_after_ok) == fnv1a(head_text.as_bytes())
+        fnv1a(&disk_after_ok) == fnv1a(staged_text.as_bytes())
             && fnv1a(&disk_untracked) == fnv1a(untracked_text.as_bytes()),
-        || "after discard: tracked did not match HEAD or untracked was altered".into(),
+        || {
+            "after panel discard: tracked did not match staged index content or untracked was altered".into()
+        },
     )?;
     ed.finish();
-    Ok("untracked Delete -> I-410 (no dialog); tracked C-011 Esc -> hash unchanged (discards 0); tracked C-011 Alt+D -> reverted to HEAD (discards 1, unstaged 1, untracked intact)".into())
+    Ok("staged/untracked Delete -> I-410 (no dialog); MM C-011 Esc -> hash unchanged (discards 0); MM C-011 Alt+D -> reverted worktree to index preserving staged (discards 1, staged 1, unstaged 1, untracked intact)".into())
 }
 
 /// E393（US3）：コミット作成（日本語含むメッセージ・Ctrl+Enter）と自動同期・実 git log 検証

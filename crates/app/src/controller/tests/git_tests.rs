@@ -1949,10 +1949,11 @@ fn gx45_panel_discard_tracked_cancel_and_approve_and_ineligible_i410() {
     let r_hook = r.clone();
     r.set_discard_hook(move |_cwd, repo_rel| {
         assert_eq!(repo_rel, "a.rs");
-        fs_hook.put(a_path_hook.clone(), "restored_from_head\n");
+        fs_hook.put(a_path_hook.clone(), "restored_from_index\n");
         r_hook.set_status(Ok(GitOutput::ok(concat!(
             "# branch.oid 0123456789abcdef\0",
             "# branch.head main\0",
+            "1 M. N... 100644 100644 100644 1111111 2222222 a.rs\0",
             "u UU N... 100644 100644 100644 100644 1111111 2222222 3333333 c.rs\0",
             "? u.rs\0",
         ))));
@@ -2008,6 +2009,7 @@ fn gx45_panel_discard_tracked_cancel_and_approve_and_ineligible_i410() {
     assert_eq!(req.tag(), messages::GIT_DISCARD_CONFIRM_TAG);
     if let DialogRequest::Task { spec, .. } = req {
         assert_eq!(spec.default, messages::BTN_CANCEL);
+        assert!(spec.content.contains(messages::C011_SUB_WORKTREE));
     } else {
         panic!("expected Task dialog");
     }
@@ -2016,15 +2018,14 @@ fn gx45_panel_discard_tracked_cancel_and_approve_and_ineligible_i410() {
         messages::GIT_DISCARD_CONFIRM_TAG,
         DialogResult::Button(messages::BTN_CANCEL),
     );
-    assert!(
-        r.calls()
-            .iter()
-            .all(|(_, op)| !matches!(op, GitOp::DiscardFile { .. }))
-    );
+    assert!(r.calls().iter().all(|(_, op)| !matches!(
+        op,
+        GitOp::DiscardFile { .. } | GitOp::DiscardWorktree { .. }
+    )));
     assert!(h.state.tabs.get(staged_diff_id).is_some());
     assert!(h.state.tabs.get(unstaged_diff_id).is_some());
 
-    // 3. 再度 Delete → 承認で HEAD 復元・両差分タブ自動クローズ・I-411
+    // 3. 再度 Delete → 承認で DiscardWorktree（checkout --）実行・インデックス復元・ステージ済み保持・両差分タブ自動クローズ・I-411
     sc_select_entry(&mut h, &w, ChangeSection::Unstaged, "a.rs");
     assert!(h.key_down(&w, key(0x2E, false, false)));
     h.dialog_done(
@@ -2035,14 +2036,27 @@ fn gx45_panel_discard_tracked_cancel_and_approve_and_ineligible_i410() {
     wait(&mut h, &w, |h| {
         h.probe_git().unwrap().discard_completed_count == 1
     });
+    assert!(r.calls().iter().any(|(_, op)| *op
+        == GitOp::DiscardWorktree {
+            repo_rel: "a.rs".to_owned()
+        }));
+    assert!(
+        r.calls()
+            .iter()
+            .all(|(_, op)| !matches!(op, GitOp::DiscardFile { .. }))
+    );
     let a_tab = h.state.tabs.get(a_id).unwrap();
     assert_eq!(
         a_tab.editor.buffer.text_range(0..a_tab.editor.buffer.len()),
-        "restored_from_head\n"
+        "restored_from_index\n"
     );
     assert!(h.state.tabs.get(staged_diff_id).is_none());
     assert!(h.state.tabs.get(unstaged_diff_id).is_none());
     assert_eq!(h.state.shell.notice_id(), Some(messages::NOTICE_I411));
+    wait(&mut h, &w, |h| {
+        let p = h.probe_git().unwrap();
+        p.staged_count == 1 && p.unstaged_count == 1
+    });
 }
 
 // ---- T020（US3：コミット入力・事前検証・成功・失敗保持） ----

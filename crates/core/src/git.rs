@@ -371,6 +371,30 @@ impl RepoStatus {
         }
         tracked
     }
+
+    /// 指定のワークスペース相対パスが `checkout --` で作業ツリー変更のみ破棄可能か
+    /// （競合なし・未ステージ変更あり・未追跡でない）。
+    ///
+    /// VS Code のソース管理パネル「変更」セクションの破棄と同じく、インデックス（ステージ済み）
+    /// を基準に作業ツリーだけ戻すため、`MM` や `AM`（初期コミット前を含む）でも破棄可能となる。
+    pub fn can_discard_worktree_ws_rel(&self, ws_rel: &str) -> bool {
+        let norm = Self::normalize_rel(ws_rel);
+        if norm.is_empty() {
+            return false;
+        }
+        let mut unstaged_tracked = false;
+        for c in &self.changes {
+            if Self::normalize_rel(&c.ws_rel) == norm {
+                if c.section == ChangeSection::Conflict {
+                    return false;
+                }
+                if c.section == ChangeSection::Unstaged && c.kind != ChangeKind::Untracked {
+                    unstaged_tracked = true;
+                }
+            }
+        }
+        unstaged_tracked
+    }
 }
 
 fn slashed(c: char) -> char {
@@ -3581,14 +3605,34 @@ mod tests {
         let raw_init = concat!(
             "# branch.oid (initial)\0# branch.head main\0",
             "1 A. N... 000000 100644 100644 000 bbb sub/a.rs\0",
+            "1 AM N... 000000 100644 100644 000 bbb sub/am.rs\0",
             "1 .M N... 100644 100644 100644 aaa bbb sub/b.rs\0",
+            "? sub/u.rs\0",
         );
         let st_init = status_sub(raw_init.as_bytes(), "sub/");
         assert!(st_init.branch.initial);
-        assert_eq!(st_init.changes.len(), 2);
+        assert_eq!(st_init.changes.len(), 5);
         assert!(st_init.changes.iter().all(|c| !c.tracked_in_head));
         assert!(!st_init.can_discard_ws_rel("a.rs"));
+        assert!(!st_init.can_discard_ws_rel("am.rs"));
         assert!(!st_init.can_discard_ws_rel("b.rs"));
+        // 作業ツリー破棄（checkout --）はインデックス基準のため AM/.M は可、A./? は不可
+        assert!(!st_init.can_discard_worktree_ws_rel("a.rs"));
+        assert!(st_init.can_discard_worktree_ws_rel("am.rs"));
+        assert!(st_init.can_discard_worktree_ws_rel("b.rs"));
+        assert!(!st_init.can_discard_worktree_ws_rel("u.rs"));
+
+        // 競合ファイルは作業ツリー破棄でも必ず不可
+        let raw_conf = concat!(
+            "# branch.oid 1111\0# branch.head main\0",
+            "u UU N... 100644 100644 100644 100644 aaa bbb ccc conf.rs\0",
+            "1 MM N... 100644 100644 100644 aaa bbb both.rs\0",
+            "1 M. N... 100644 100644 100644 aaa bbb staged.rs\0",
+        );
+        let st_conf = status_sub(raw_conf.as_bytes(), "");
+        assert!(!st_conf.can_discard_worktree_ws_rel("conf.rs"));
+        assert!(st_conf.can_discard_worktree_ws_rel("both.rs"));
+        assert!(!st_conf.can_discard_worktree_ws_rel("staged.rs"));
     }
 
     #[test]

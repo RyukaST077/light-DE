@@ -2,8 +2,8 @@
 
 | 項目 | 内容 |
 | -- | -- |
-| 実施日 | 2026-12-17 |
-| 対象 | `target\release\ulide.exe` 2,593,280 B（`feature/023-git-source-control`） |
+| 実施日 | 2026-12-18（A-001 VS Code 準拠改修後に再検証） |
+| 対象 | `target\release\ulide.exe` 2,593,792 B（`feature/023-git-source-control`） |
 | 比較の相手 | 単位 #22 完了時点の Release ビルド 2,732,032 B（`target\ulide-perf\baseline-unit23-ulide.exe`、`feature/022-git-diff-conflict` `96404ed`） |
 | 環境 | 開発機（基準機ではない）：`RYUNOSUKENOWIND`、32,509 MB RAM、Windows 11 10.0.26300.10251、1920x1080@144 Hz 100%、12 論理 CPU、`dwrite_gdi` |
 
@@ -12,7 +12,7 @@
 - `cargo xtask ci`：**全 9 段合格**（`fmt` / `clippy` / `test` / `scan` 198 ファイル 0 件 / `deps-direction` 7 crate 0 件 / `decisions` 0 件 / `audit` 助言 0 件 / `build` / `package-check`）。
 - `ulide-perf e2e --only git`：**40/40 合格**（既存 E359〜E386 全 28 件＋新規 E387〜E398 全 12 件）。
 - `ulide-perf e2e`（全群）：初回 **380/381 合格**（`git` 40/40・`terminal` E263 含む）。唯一の失敗 E337 はホスト常駐プロセス `vgtray.exe`（Riot Vanguard Tray）の PID 再利用による誤検出だったため、`ulide-perf e2e --only termtabs` を再実行して **18/18 合格**（E337：`left after 4 s []`）。実質全 **381/381 合格**。
-- `ulide-perf gitperf --baseline target\ulide-perf\baseline-unit23-ulide.exe`：**GP1〜GP6 全 6 項目合格**（GP4 は初回 2 ms 台単発揺らぎのため ASM-051 規則に従い再測定し p50 `0.78 ms`・p95 `2.94 vs 2.89 ms` `+1.84%` で PASS。exe は `ulide-app` のみ `opt-level = "s"` 適用により `2,593,280 B`、ベースライン比 **`-138,752 B` = `-135.5 KiB` 削減** ≪ 上限 `+120 KiB`、全体 ≪ `10 MB`）。
+- `ulide-perf gitperf --baseline target\ulide-perf\baseline-unit23-ulide.exe`：**GP1〜GP6 全 6 項目合格**（GP4 は初回 2 ms 台単発揺らぎのため ASM-051 規則に従い再測定し p50 `0.78 ms`・p95 `2.94 vs 2.89 ms` `+1.84%` で PASS。exe は `ulide-app` のみ `opt-level = "s"` 適用により `2,593,792 B`、ベースライン比 **`-138,240 B` = `-135.0 KiB` 削減** ≪ 上限 `+120 KiB`、全体 ≪ `10 MB`）。
 - `ulide-perf run --kind auto --quick --no-push`：予算超過・回帰 **0 件**（管理者権限が必要なコールド起動を除く全指標が基準目標以内）。
 - 事前品質チェック（`quality-preflight`）関連ゲート確認：
   - `ulide-perf soak --minutes 3`：**PASS**（35 cycles、PWS `3.74 -> 3.72 MB`、比 `0.993 ≤ 1.10`、失敗 0、`INC-20261204-001`）。
@@ -36,7 +36,7 @@
 | E389 | PASS | `MM` ファイルで「ステージ済みの変更」→ステージ差分タブ、「変更」→作業差分タブが併存（タブ `2 -> 3`）；`O` キーで元ファイル表示（`active_is_diff=false`, タブ 4） |
 | E390 | PASS | `Space` で個別ステージ（`41 ms`, `ops=1`, `1/1`）・個別アンステージ（`41 ms`, `ops=2`, `0/2`）を実行し実 `git` インデックス／作業ツリーと完全一致 |
 | E391 | PASS | 初期コミット前（unborn HEAD）で `Alt+G E`/`L` 一括ステージ（`2/0`）→一括アンステージ（`0/2`, `rm --cached`）；通常リポジトリでアクティブタブの `Alt+G A`/`U` ステージ（`1/0`）→アンステージ（`0/1`） |
-| E392 | PASS | 未追跡で `Delete`→`I-410`（ダイアログなし）；追跡済み変更で `Delete`→`C-011`→`Esc` キャンセルでハッシュ不変（`discards=0`）；再実行 `Alt+D` 承認で HEAD 復元（`discards=1, unstaged=1`、未追跡ファイル保持） |
+| E392 | PASS | ステージ済み／未追跡で `Delete`→`I-410`（ダイアログなし）；`MM`（ステージ済み＋作業ツリー編集）で `Delete`→`C-011`→`Esc` キャンセルでハッシュ不変（`discards=0`）；再実行 `Alt+D` 承認でインデックス（ステージ済み）状態へ作業ツリーのみ復元しステージ済み保持（`discards=1, staged=1, unstaged=1`、未追跡ファイル保持：A-001） |
 | E393 | PASS | `Alt+G M`→19 文字入力（日本語含む）→`Ctrl+Enter`：`I-417`、`commits_completed=1`、`commit_chars=0`、`staged=0`、`dirty=0`（`41 ms`）；実 `git log -1 --format=%s` ハッシュ一致 |
 | E394 | PASS | 空メッセージ→`I-414`（`commits=0`）；ステージ 0 件→`I-415`（`commits=0`, `commit_chars=3` 保持）；マージコンフリクト中→`I-416`（`commits=0`, `commit_chars=3` 保持） |
 | E395 | PASS | `user.name`/`user.email` 未設定環境でコミット→`E-404` 表示・閉鎖後 `commits_completed=0`、`staged_count=1`、`commit_chars=7` 保持 |
@@ -58,7 +58,7 @@
 | GP3 | 変更あり Git 60 秒アイドル CPU / 画面更新 / 放置中更新 | `0.0000%` / `0 回` / `refreshes +0, runner_calls +0` | `≤ 0.1%` / `0 回` | **合格** |
 | GP4 | 変更済み `src/big.rs` 500 行目入力遅延（100 標本、再測定） | p50 `0.78 ms` / p95 `2.94 ms`（変更前 `2.89 ms`, `+1.84%`、失敗 0） | `≤ 16.7 ms`・`+10%` 以内 | **合格** |
 | GP5 | 自動更新遅延（各 5 回） | 保存後 最大 `442.3 ms`（中央値 `390.4 ms`）、外部 `checkout` 最大 `516.6 ms`（中央値 `452.2 ms`）、未保存中未実行 `true` | `≤ 2,000 ms` | **合格** |
-| GP6 | 実行ファイルサイズ増 / 全体サイズ | `2,593,280 B` vs `2,732,032 B`（増分 **`-138,752 B` = `-135.5 KiB`**） | 増分 `≤ 120 KiB`（`122,880 B`）・全体 `≤ 10 MB` | **合格** |
+| GP6 | 実行ファイルサイズ増 / 全体サイズ | `2,593,792 B` vs `2,732,032 B`（増分 **`-138,240 B` = `-135.0 KiB`**） | 増分 `≤ 120 KiB`（`122,880 B`）・全体 `≤ 10 MB` | **合格** |
 
 ### 3.2 `ulide-perf run --kind auto --quick --no-push`
 
@@ -72,11 +72,11 @@
 | `open_10mb_ms` (median) | S3 | `98.11 ms` | `≤ 500 ms` | **pass** |
 | `terminal_mem_delta_mb` | S4 | `+0.126 MB` | `≤ 10 MB` | **pass** |
 | `heavy_input_latency_ms` (p95) | H1 / H2 | `2.20 ms` / `0.76 ms`（応答なし `0`） | `≤ 100 ms` | **pass** |
-| `exe_size_bytes` / `install_size_bytes` | — | `2,593,280 B` / `2,610,019 B` | `≤ 10 MB` / `≤ 20 MB` | **pass** |
+| `exe_size_bytes` / `install_size_bytes` | — | `2,593,792 B` / `2,610,531 B` | `≤ 10 MB` / `≤ 20 MB` | **pass** |
 
 ※ `quick` の 30 標本 S2 入力遅延は p50 `0.79 ms` と非常に速いため V03 ばらつき規則（`p95 > median × 2`）により `indeterminate` 表記となったが、p95 `3.28 ms` は予算 `16.7 ms` の約 1/5 であり、100 標本の GP1（`2.44 ms`）・GP4（`2.94 ms`）とも PASS している。
 
 ## 4. 残る確認
 
 - **コールド起動（`startup --cold`）**: 管理者権限の端末または基準機（`inspiron14-5440`）での正式測定。
-- **PR レビューでの仮置き承認**: `specs/023-git-source-control/assumptions.md`（A-001〜A-005、Unreviewed）の確認。
+- **仮置き承認**: `specs/023-git-source-control/assumptions.md`（A-001〜A-005）および `specs/022-git-diff-conflict/assumptions.md`（A-001〜A-005）はいずれも VS Code 使用感基準＋憲章原則 I で 2026-12-18 に `Approved` 済み。

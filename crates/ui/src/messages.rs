@@ -1029,14 +1029,16 @@ pub const BTN_GIT_DISCARD_LABEL: &str = "変更を破棄(&D)";
 
 /// C-011 の補足（未保存編集が無いとき／有るとき）。
 pub const C011_SUB: &str = "変更は HEAD の状態に戻り、元に戻せません。";
+/// C-011 の補足（ソース管理パネル「変更」セクションからの作業ツリー破棄：単位 #23 A-001）。
+pub const C011_SUB_WORKTREE: &str =
+    "作業ツリーの変更はインデックス（ステージ済み）の状態に戻り、元に戻せません。";
 pub const C011_SUB_DIRTY: &str = "保存されていない編集も失われます。";
 
-/// C-011（変更破棄の確認）：警告アイコン、［変更を破棄(D)］［キャンセル］、既定・Esc＝キャンセル。
-pub fn c011_task(name: &str, dirty: bool) -> TaskSpec {
+fn c011_task_with_sub(name: &str, sub: &str, dirty: bool) -> TaskSpec {
     let content = if dirty {
-        format!("{C011_SUB}\n{C011_SUB_DIRTY}")
+        format!("{sub}\n{C011_SUB_DIRTY}")
     } else {
-        C011_SUB.to_string()
+        sub.to_string()
     };
     TaskSpec {
         icon: TaskIcon::Warning,
@@ -1051,6 +1053,16 @@ pub fn c011_task(name: &str, dirty: bool) -> TaskSpec {
         default: BTN_CANCEL,
         on_cancel: Some(BTN_CANCEL),
     }
+}
+
+/// C-011（変更破棄の確認・HEAD 基準）：警告アイコン、［変更を破棄(D)］［キャンセル］、既定・Esc＝キャンセル。
+pub fn c011_task(name: &str, dirty: bool) -> TaskSpec {
+    c011_task_with_sub(name, C011_SUB, dirty)
+}
+
+/// C-011（変更破棄の確認・インデックス基準・パネル「変更」セクション用：単位 #23 A-001）。
+pub fn c011_worktree_task(name: &str, dirty: bool) -> TaskSpec {
+    c011_task_with_sub(name, C011_SUB_WORKTREE, dirty)
 }
 
 /// E-403（変更破棄の失敗）：エラーアイコン、［OK］のみ。
@@ -2185,6 +2197,18 @@ mod tests {
         let evil = c011_task("a\u{202E}b.rs", false);
         assert!(!evil.main.contains('\u{202E}'));
         assert!(evil.main.contains(r"a\u{202E}b.rs"));
+
+        // パネル「変更」セクション用（作業ツリーのみ破棄・ステージ済み保持：A-001）
+        let wt = c011_worktree_task("main.rs", false);
+        assert_eq!(wt.icon, TaskIcon::Warning);
+        assert_eq!(wt.default, BTN_CANCEL);
+        assert_eq!(wt.on_cancel, Some(BTN_CANCEL));
+        assert_eq!(wt.content, C011_SUB_WORKTREE);
+        let wt_dirty = c011_worktree_task("main.rs", true);
+        assert_eq!(
+            wt_dirty.content,
+            format!("{C011_SUB_WORKTREE}\n{C011_SUB_DIRTY}")
+        );
     }
 
     #[test]

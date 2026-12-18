@@ -99,6 +99,7 @@ pub enum GitOp {
     DiffUnifiedStaged { repo_rel: String },
     DiffUnifiedUnstaged { repo_rel: String },
     DiscardFile { repo_rel: String },
+    DiscardWorktree { repo_rel: String },
     StageFile { repo_rel: String },
     StageAll { scope_rel: Option<String> },
     UnstageFile { repo_rel: String, initial: bool },

@@ -17,6 +17,8 @@ pub enum GitOp {
     DiffUnifiedHead { repo_rel: String },
     /// `checkout HEAD -- <repo_rel>`（確認付き変更破棄：単位 #22）
     DiscardFile { repo_rel: String },
+    /// `checkout -- <repo_rel>`（パネル「変更」セクションからの作業ツリー変更破棄・ステージ済み保持：単位 #23 A-001）
+    DiscardWorktree { repo_rel: String },
     /// `diff --no-ext-diff --no-color --unified=3 --cached -- <repo_rel>`（単位 #23）
     DiffUnifiedStaged { repo_rel: String },
     /// `diff --no-ext-diff --no-color --unified=3 -- <repo_rel>`（単位 #23）

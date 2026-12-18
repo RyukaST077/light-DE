@@ -3581,7 +3581,7 @@ impl GitRunner for FakeGitRunner {
                             .unwrap_or_else(|| st.default_unified_diff.clone()),
                         None,
                     ),
-                    GitOp::DiscardFile { repo_rel } => {
+                    GitOp::DiscardFile { repo_rel } | GitOp::DiscardWorktree { repo_rel } => {
                         let res = st
                             .discards
                             .get(repo_rel)
@@ -3647,7 +3647,11 @@ impl GitRunner for FakeGitRunner {
         if let Some(h) = handler {
             h(cwd, op, timeout, cancel)
         } else {
-            if let (Some(hook), GitOp::DiscardFile { repo_rel }) = (discard_hook, op) {
+            if let (
+                Some(hook),
+                GitOp::DiscardFile { repo_rel } | GitOp::DiscardWorktree { repo_rel },
+            ) = (discard_hook, op)
+            {
                 hook(cwd, repo_rel);
             }
             preset.unwrap_or(Err(GitError::NotInstalled))

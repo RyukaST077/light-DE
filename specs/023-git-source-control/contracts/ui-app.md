@@ -55,7 +55,7 @@
   2. `ファイルを開く(O)`（削除・ディレクトリ以外で有効）
   3. `ステージ(S)`（`Unstaged`・`Conflict` で有効）
   4. `アンステージ(U)`（`Staged` で有効）
-  5. `変更を破棄(X)...`（`Unstaged` かつ `tracked_in_head` で有効）
+  5. `変更を破棄(X)...`（`Unstaged` かつ未追跡でない追跡済み変更で有効：A-001）
 
 ## 6. App 結合動作契約（`controller/tests/git_tests.rs`）
 

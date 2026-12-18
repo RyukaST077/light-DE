@@ -8,6 +8,7 @@
 | -- | -- | --: | -- |
 | `DiffUnifiedStaged { repo_rel }` | `diff --no-ext-diff --no-color --unified=3 --cached -- <repo_rel>` | 4 MiB | なし（NUL） |
 | `DiffUnifiedUnstaged { repo_rel }` | `diff --no-ext-diff --no-color --unified=3 -- <repo_rel>` | 4 MiB | なし（NUL） |
+| `DiscardWorktree { repo_rel }` | `-c core.hooksPath=NUL checkout -- <repo_rel>`（パネル「変更」セクションからの作業ツリー破棄：A-001） | 64 KiB | あり（`pipe_write`） |
 | `StageFile { repo_rel }` | `-c core.hooksPath=NUL add -- <repo_rel>` | 64 KiB | あり（`pipe_write`） |
 | `StageAll { scope_rel }` | `-c core.hooksPath=NUL add -A`（`Some(s)` 時は末尾に ` -- <s>`） | 64 KiB | あり（`pipe_write`） |
 | `UnstageFile { repo_rel, initial: false }` | `-c core.hooksPath=NUL reset HEAD -- <repo_rel>` | 64 KiB | あり（`pipe_write`） |

@@ -105,6 +105,7 @@ fn output_cap(op: &GitOp) -> usize {
     match op {
         GitOp::RevParse
         | GitOp::DiscardFile { .. }
+        | GitOp::DiscardWorktree { .. }
         | GitOp::StageFile { .. }
         | GitOp::StageAll { .. }
         | GitOp::UnstageFile { .. }
@@ -133,6 +134,7 @@ fn merge_stderr(op: &GitOp) -> bool {
         | GitOp::DiffUnifiedUnstaged { .. }
         | GitOp::ListBranches => false,
         GitOp::DiscardFile { .. }
+        | GitOp::DiscardWorktree { .. }
         | GitOp::StageFile { .. }
         | GitOp::StageAll { .. }
         | GitOp::UnstageFile { .. }
@@ -202,6 +204,7 @@ fn validate_op(op: &GitOp) -> Result<(), GitError> {
         | GitOp::DiffUnifiedStaged { repo_rel }
         | GitOp::DiffUnifiedUnstaged { repo_rel }
         | GitOp::DiscardFile { repo_rel }
+        | GitOp::DiscardWorktree { repo_rel }
         | GitOp::StageFile { repo_rel }
         | GitOp::UnstageFile { repo_rel, .. } => validate_repo_rel(repo_rel),
         GitOp::StageAll { scope_rel } | GitOp::UnstageAll { scope_rel, .. } => {
@@ -358,6 +361,10 @@ fn build_command_line(git_exe: &Path, op: &GitOp) -> Result<Vec<u16>, GitError> 
         ),
         GitOp::DiscardFile { repo_rel } => (
             "-c core.hooksPath=NUL checkout HEAD -- ",
+            Some(repo_rel.as_str()),
+        ),
+        GitOp::DiscardWorktree { repo_rel } => (
+            "-c core.hooksPath=NUL checkout -- ",
             Some(repo_rel.as_str()),
         ),
         GitOp::StageFile { repo_rel } => ("-c core.hooksPath=NUL add -- ", Some(repo_rel.as_str())),
@@ -1522,6 +1529,38 @@ mod tests {
         assert!(
             !st_txt.contains("staged.txt"),
             "staged.txt still dirty in index or worktree: {st_txt:?}"
+        );
+
+        // A-001: DiscardWorktree（`checkout --`）は MM ファイルの作業ツリー変更のみ破棄し、ステージ済みを保持する
+        fs::write(repo.join("staged.txt"), "staged-v2\n").unwrap();
+        run_git_checked(&git_exe, &repo, &["add", "staged.txt"]);
+        fs::write(repo.join("staged.txt"), "staged-v2-and-wt\n").unwrap();
+        let out_wt_only = runner
+            .run(
+                &repo,
+                &GitOp::DiscardWorktree {
+                    repo_rel: "staged.txt".into(),
+                },
+                timeout,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(out_wt_only.exit_code, 0);
+        assert!(!out_wt_only.truncated);
+        assert_eq!(
+            fs::read_to_string(repo.join("staged.txt")).unwrap(),
+            "staged-v2\n",
+            "DiscardWorktree must restore worktree to index (staged) content"
+        );
+        assert!(
+            !repo.join("custom_hook_ran.txt").exists(),
+            "DiscardWorktree must also disable core.hooksPath"
+        );
+        let st_after_wt = runner.run(&repo, &GitOp::Status, timeout, &cancel).unwrap();
+        let st_after_txt = String::from_utf8_lossy(&st_after_wt.stdout);
+        assert!(
+            st_after_txt.contains("1 M. ") && st_after_txt.contains("staged.txt"),
+            "staged change must remain staged (M.) after DiscardWorktree: {st_after_txt:?}"
         );
     }
 

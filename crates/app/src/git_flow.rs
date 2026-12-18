@@ -240,7 +240,7 @@ pub(crate) fn error_cause_text(err: GitOpErrorKind) -> &'static str {
     }
 }
 
-/// 変更破棄確認ダイアログ（C-011）へ渡す対象情報（単位 #22）。
+/// 変更破棄確認ダイアログ（C-011）へ渡す対象情報（単位 #22・#23）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DiscardTarget {
     pub(crate) tab_id: TabId,
@@ -248,6 +248,9 @@ pub(crate) struct DiscardTarget {
     pub(crate) repo_rel: String,
     pub(crate) file_name: String,
     pub(crate) dirty: bool,
+    /// `true`: パネル「変更」セクションからの作業ツリー破棄（`checkout --`、ステージ済み保持）。
+    /// `false`: ［Git(G)］メニューからの HEAD 基準破棄（`checkout HEAD --`）。
+    pub(crate) worktree_only: bool,
 }
 
 /// 変更破棄コマンドの判定結果（単位 #22）。
@@ -1343,6 +1346,7 @@ impl GitFlow {
             repo_rel,
             file_name,
             dirty: tab.is_dirty(),
+            worktree_only: false,
         };
         self.pending_discard = Some(target.clone());
         DiscardPlan::Confirm(target)
@@ -1377,6 +1381,7 @@ impl GitFlow {
             repo_root,
             repo_rel: target.repo_rel,
             path: target.path,
+            worktree_only: target.worktree_only,
             cancel,
         })
     }
@@ -1623,7 +1628,10 @@ impl GitFlow {
         self.dispatch_write(repo_root, GitWriteOp::UnstageAll { scope_rel, initial })
     }
 
-    /// ソース管理パネルからの確認付き変更破棄を計画する（未ステージかつ HEAD 追跡済みのみ許可：T015）。
+    /// ソース管理パネル「変更」セクションからの確認付き変更破棄を計画する（単位 #23 A-001）。
+    ///
+    /// VS Code と同様にインデックス（ステージ済み）基準の `checkout --` で作業ツリー変更のみ破棄する。
+    /// 競合中・未追跡・ステージ済みセクションは拒否（`I-410`）。
     pub(crate) fn plan_panel_discard(
         &mut self,
         ws_root: Option<&Path>,
@@ -1644,8 +1652,7 @@ impl GitFlow {
         };
         if section != ChangeSection::Unstaged
             || ws_rel.is_empty()
-            || st.branch.initial
-            || !st.can_discard_ws_rel(ws_rel)
+            || !st.can_discard_worktree_ws_rel(ws_rel)
         {
             return DiscardPlan::Notice(NOTICE_I410, I410_TEXT);
         }
@@ -1666,6 +1673,7 @@ impl GitFlow {
             repo_rel,
             file_name,
             dirty,
+            worktree_only: true,
         };
         self.pending_discard = Some(target.clone());
         DiscardPlan::Confirm(target)
@@ -3392,6 +3400,7 @@ mod tests {
                 repo_rel: "src/main.rs".into(),
                 file_name: "main.rs".into(),
                 dirty: true,
+                worktree_only: false,
             })
         );
         // キャンセルすると confirm_discard は None
@@ -3471,12 +3480,14 @@ mod tests {
             repo_root,
             repo_rel,
             path,
+            worktree_only,
             cancel: discard_cancel,
         }) = flow.confirm_discard()
         else {
             panic!("expected Job::GitDiscard");
         };
         assert_eq!(tab_id, 10);
+        assert!(!worktree_only);
         assert_eq!(repo_root, PathBuf::from(r"C:\work\repo"));
         assert_eq!(repo_rel, "src/main.rs");
         assert_eq!(path, PathBuf::from(r"C:\work\repo\src\main.rs"));
@@ -3965,11 +3976,12 @@ mod tests {
                 repo_rel: "src/main.rs".to_string(),
                 file_name: "main.rs".to_string(),
                 dirty: false,
+                worktree_only: true,
             })
         );
         flow.cancel_discard();
 
-        // 追跡済み Unstaged（開いている未保存タブあり）→ TabId・dirty 反映
+        // 追跡済み Unstaged（開いている未保存タブあり）→ TabId・dirty 反映・worktree_only = true
         assert_eq!(
             flow.plan_panel_discard(
                 Some(Path::new(r"C:\work\repo")),
@@ -3984,6 +3996,7 @@ mod tests {
                 repo_rel: "src/main.rs".to_string(),
                 file_name: "main.rs".to_string(),
                 dirty: true,
+                worktree_only: true,
             })
         );
         // 承認して破棄実行中 → WritePlan が I-421 で排他される
@@ -3991,11 +4004,13 @@ mod tests {
             req,
             repo_gen,
             path,
+            worktree_only,
             ..
         }) = flow.confirm_discard()
         else {
             panic!("expected Job::GitDiscard");
         };
+        assert!(worktree_only);
         assert!(flow.is_write_busy());
         assert!(matches!(
             flow.plan_stage_repo_rel("src/main.rs"),
@@ -4051,6 +4066,42 @@ mod tests {
             ),
             DiscardPlan::Notice(NOTICE_I410, I410_TEXT)
         );
+
+        // 初期コミット前でも AM（ステージ済み + 作業ツリー編集）は worktree_only 破棄を許可（A-001）
+        let mut init_st = sample_status(r"C:\work\init", r"C:\work\init\.git", "");
+        init_st.branch.initial = true;
+        init_st.changes = vec![
+            ChangeEntry {
+                section: ChangeSection::Staged,
+                kind: ChangeKind::Added,
+                repo_rel: "src/am.rs".to_string(),
+                ws_rel: "src/am.rs".to_string(),
+                is_dir: false,
+                tracked_in_head: false,
+            },
+            ChangeEntry {
+                section: ChangeSection::Unstaged,
+                kind: ChangeKind::Modified,
+                repo_rel: "src/am.rs".to_string(),
+                ws_rel: "src/am.rs".to_string(),
+                is_dir: false,
+                tracked_in_head: false,
+            },
+        ];
+        let mut init_flow = active_flow_with_status(&paths, init_st, r"C:\work\init");
+        assert!(matches!(
+            init_flow.plan_panel_discard(
+                Some(Path::new(r"C:\work\init")),
+                "src/am.rs",
+                ChangeSection::Unstaged,
+                None,
+                &paths,
+            ),
+            DiscardPlan::Confirm(DiscardTarget {
+                worktree_only: true,
+                ..
+            })
+        ));
     }
 
     #[test]

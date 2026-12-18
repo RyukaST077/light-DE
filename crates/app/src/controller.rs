@@ -1588,7 +1588,7 @@ impl AppHandler {
             &*self.state.paths,
         ) {
             DiscardPlan::Confirm(target) => {
-                let spec = messages::c011_task(&target.file_name, target.dirty);
+                let spec = messages::c011_worktree_task(&target.file_name, target.dirty);
                 let req = DialogRequest::Task {
                     spec,
                     tag: messages::GIT_DISCARD_CONFIRM_TAG,
@@ -1612,14 +1612,13 @@ impl AppHandler {
         else {
             return;
         };
-        let initial = self.state.git.status().is_some_and(|st| st.branch.initial);
         let can_diff = entry.section == ChangeSection::Staged
             || (entry.section == ChangeSection::Unstaged && entry.kind != ChangeKind::Untracked);
         let can_open = !entry.is_dir && entry.kind != ChangeKind::Deleted;
         let can_stage = entry.section != ChangeSection::Staged;
         let can_unstage = entry.section == ChangeSection::Staged;
         let can_discard =
-            entry.section == ChangeSection::Unstaged && entry.tracked_in_head && !initial;
+            entry.section == ChangeSection::Unstaged && entry.kind != ChangeKind::Untracked;
         let menu = ulide_ui::shell::source_control_context_menu(
             pos,
             can_diff,

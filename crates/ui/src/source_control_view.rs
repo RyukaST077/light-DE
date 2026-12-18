@@ -540,7 +540,7 @@ impl SourceControlView {
             ChangeSection::Conflict => push_btn(InlineBtnKind::Stage, 0),
             ChangeSection::Unstaged => {
                 push_btn(InlineBtnKind::Stage, 0);
-                if entry.tracked_in_head {
+                if entry.kind != ChangeKind::Untracked {
                     push_btn(InlineBtnKind::Discard, 1);
                 }
             }

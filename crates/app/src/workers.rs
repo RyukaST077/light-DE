@@ -370,7 +370,8 @@ pub enum Job {
         warn_unsaved: bool,
         cancel: Arc<AtomicBool>,
     },
-    /// 確認付き変更破棄（`checkout HEAD -- <repo_rel>`）と復元直後の再読み込み（`Lane::Git` 固定、単位 #22）。
+    /// 確認付き変更破棄（`worktree_only = false`: `checkout HEAD --` 単位 #22、
+    /// `worktree_only = true`: `checkout --` 単位 #23 A-001）と復元直後の再読み込み（`Lane::Git` 固定）。
     /// 結果は `Notify::GitDiscard`。
     GitDiscard {
         req: u64,
@@ -379,6 +380,7 @@ pub enum Job {
         repo_root: PathBuf,
         repo_rel: String,
         path: PathBuf,
+        worktree_only: bool,
         cancel: Arc<AtomicBool>,
     },
     /// 書き込み系 Git 操作（ステージ・アンステージ・コミット・ブランチ切替／作成：`Lane::Git` 固定、単位 #23）。
@@ -1223,10 +1225,19 @@ fn run_git_job(job: &Job, fs: &dyn FsOps, git: &Mutex<Arc<dyn GitRunner>>) -> Op
             repo_root,
             repo_rel,
             path,
+            worktree_only,
             cancel,
         } => {
             let runner = git.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let result = run_git_discard(fs, runner.as_ref(), repo_root, repo_rel, path, cancel);
+            let result = run_git_discard(
+                fs,
+                runner.as_ref(),
+                repo_root,
+                repo_rel,
+                path,
+                *worktree_only,
+                cancel,
+            );
             Some(Notify::GitDiscard {
                 req: *req,
                 repo_gen: *repo_gen,
@@ -1464,13 +1475,20 @@ fn run_git_discard(
     repo_root: &Path,
     repo_rel: &str,
     path: &Path,
+    worktree_only: bool,
     cancel: &AtomicBool,
 ) -> Result<Box<Loaded>, GitError> {
     if cancel.load(Ordering::Relaxed) {
         return Err(GitError::Cancelled);
     }
-    let op = GitOp::DiscardFile {
-        repo_rel: repo_rel.to_owned(),
+    let op = if worktree_only {
+        GitOp::DiscardWorktree {
+            repo_rel: repo_rel.to_owned(),
+        }
+    } else {
+        GitOp::DiscardFile {
+            repo_rel: repo_rel.to_owned(),
+        }
     };
     match runner.run(repo_root, &op, GIT_TIMEOUT, cancel) {
         Ok(out) if out.exit_code == 0 => {
@@ -3775,6 +3793,7 @@ mod tests {
                 repo_root: repo.clone(),
                 repo_rel: "src/a.rs".to_owned(),
                 path: file_path.clone(),
+                worktree_only: false,
                 cancel: Arc::new(AtomicBool::new(false)),
             },
         );
@@ -3817,6 +3836,7 @@ mod tests {
             repo_root: repo.clone(),
             repo_rel: "src/fail.rs".to_owned(),
             path: file_path.clone(),
+            worktree_only: false,
             cancel: Arc::new(AtomicBool::new(false)),
         });
         assert!(matches!(
@@ -3838,6 +3858,7 @@ mod tests {
             repo_root: repo.clone(),
             repo_rel: "src/timeout.rs".to_owned(),
             path: file_path.clone(),
+            worktree_only: false,
             cancel: Arc::new(AtomicBool::new(false)),
         });
         assert!(matches!(
@@ -3859,6 +3880,7 @@ mod tests {
             repo_root: repo.clone(),
             repo_rel: "src/missing.rs".to_owned(),
             path: missing_path,
+            worktree_only: false,
             cancel: Arc::new(AtomicBool::new(false)),
         });
         assert!(matches!(
@@ -3878,9 +3900,10 @@ mod tests {
             req: 84,
             repo_gen: 7,
             tab_id: 4,
-            repo_root: repo,
+            repo_root: repo.clone(),
             repo_rel: "src/a.rs".to_owned(),
-            path: file_path,
+            path: file_path.clone(),
+            worktree_only: false,
             cancel: Arc::new(AtomicBool::new(true)),
         });
         assert!(matches!(
@@ -3894,6 +3917,31 @@ mod tests {
         assert_eq!(runner.call_count(), 0);
         assert_eq!(read_calls.load(Ordering::SeqCst), 2);
         assert!(w.cancels.is_empty());
+
+        // worktree_only = true のときは GitOp::DiscardWorktree（`checkout --`）を呼ぶ（A-001）。
+        runner.clear_calls();
+        w.submit_git(Job::GitDiscard {
+            req: 85,
+            repo_gen: 7,
+            tab_id: 4,
+            repo_root: repo,
+            repo_rel: "src/a.rs".to_owned(),
+            path: file_path,
+            worktree_only: true,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(matches!(
+            wait_one(&mut w),
+            Notify::GitDiscard {
+                req: 85,
+                result: Ok(_),
+                ..
+            }
+        ));
+        assert!(runner.calls().iter().any(|(_, op)| *op
+            == GitOp::DiscardWorktree {
+                repo_rel: "src/a.rs".to_owned()
+            }));
     }
 
     #[test]
@@ -3934,6 +3982,7 @@ mod tests {
             repo_root: PathBuf::from(r"C:\repo"),
             repo_rel: "a.rs".to_owned(),
             path: src_path.clone(),
+            worktree_only: false,
             cancel: Arc::new(AtomicBool::new(false)),
         });
         match wait_one(&mut w) {

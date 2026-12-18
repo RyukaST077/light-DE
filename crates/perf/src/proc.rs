@@ -619,10 +619,16 @@ pub fn count_children(parent: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// GitHub Actions の低コア数ランナーで 3 本の `powershell.exe` コールド起動が同時競合して
+    /// `READY_TIMEOUT_MS`（10 秒）を超えるのを防ぐテスト専用直列化ロック。
+    static PS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     /// IDE の代わりに PowerShell で READY・計測・終了の経路を通す（ウィンドウは無いので hwnd は NULL）
     #[test]
     fn launch_ready_measure_close() {
+        let _guard = PS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cmd = "powershell -NoProfile -Command \"$e=[Threading.EventWaitHandle]::OpenExisting($env:ULIDE_PERF_READY); $e.Set(); Start-Sleep 20\"";
         let mut ide = launch_cmdline(cmd, &[]).expect("READY");
         assert!(ide.ready_ms > 0.0 && ide.ready_ms < f64::from(READY_TIMEOUT_MS));
@@ -645,6 +651,7 @@ mod tests {
 
     #[test]
     fn localappdata_injected_when_absent_and_removed_after_drop() {
+        let _guard = PS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let out = std::env::temp_dir().join(format!("ulide-perf-la-{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&out);
         let real = std::env::var("LOCALAPPDATA").unwrap_or_default();
@@ -666,6 +673,7 @@ mod tests {
 
     #[test]
     fn localappdata_not_overridden_when_given() {
+        let _guard = PS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let out = std::env::temp_dir().join(format!("ulide-perf-lb-{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&out);
         let area = crate::fixtures::DataArea::new().unwrap();

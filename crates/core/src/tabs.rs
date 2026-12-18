@@ -12,6 +12,7 @@ use ulide_platform::fs::{Baseline, Paths};
 use crate::buffer::{Buffer, Eol};
 use crate::editor::{EditorState, Selection};
 use crate::fileio::Loaded;
+use crate::git::{DiffLineKind, DiffScope};
 use crate::syntax::Highlighter;
 
 /// ウィンドウタイトルの末尾（00_Screen_Common §3.1）。
@@ -61,6 +62,17 @@ pub struct ReloadApplied {
     pub col: usize,
 }
 
+/// 仮想差分タブの付帯データ（単位 #22・#23）。通常のファイルタブでは `None`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffTabData {
+    pub source_path: PathBuf,
+    pub repo_rel: String,
+    pub scope: DiffScope,
+    pub line_kinds: Vec<DiffLineKind>,
+    pub hunk_lines: Vec<usize>,
+    pub truncated: bool,
+}
+
 /// 1 つの文書（M-010 §5 の部分集合、data-model §4）。
 #[derive(Debug)]
 pub struct Tab {
@@ -95,6 +107,8 @@ pub struct Tab {
     pub confirm_on_next_save: bool,
     /// 編集を保持した時点で確認したディスクの値（A-013）。
     pub ack: Option<Baseline>,
+    /// 仮想差分タブの付帯情報（単位 #22）。通常タブでは `None`。
+    pub diff_view: Option<DiffTabData>,
 }
 
 /// 表示用の導出値（M-010 §4.6 の部分集合）。内容・パスは含めない。
@@ -140,6 +154,7 @@ impl Tab {
             conflict: false,
             confirm_on_next_save: false,
             ack: None,
+            diff_view: None,
         }
     }
 
@@ -164,6 +179,7 @@ impl Tab {
             conflict: false,
             confirm_on_next_save: false,
             ack: None,
+            diff_view: None,
         }
     }
 
@@ -198,7 +214,56 @@ impl Tab {
             conflict: false,
             confirm_on_next_save: false,
             ack: None,
+            diff_view: None,
         }
+    }
+
+    /// 仮想差分タブ（単位 #22・#23）。読み取り専用・未保存扱いしない・構文ハイライト無し。
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_diff(
+        id: TabId,
+        source_path: PathBuf,
+        repo_rel: String,
+        scope: DiffScope,
+        text: &str,
+        line_kinds: Vec<DiffLineKind>,
+        hunk_lines: Vec<usize>,
+        truncated: bool,
+    ) -> Tab {
+        let display_override = Some(diff_display_name(&source_path, &repo_rel, scope));
+        let editor = EditorState::from_loaded(Buffer::from_text(text, Eol::Lf), true);
+        let saved_state = editor.undo.state_id();
+        let highlighter = Highlighter::for_path(None, editor.buffer.revision());
+        Tab {
+            id,
+            view: TabView::default(),
+            ever_edited: true,
+            path: None,
+            final_path: None,
+            untitled_no: None,
+            display_override,
+            editor,
+            baseline: None,
+            saved_state,
+            highlighter,
+            missing: false,
+            conflict: false,
+            confirm_on_next_save: false,
+            ack: None,
+            diff_view: Some(DiffTabData {
+                source_path,
+                repo_rel,
+                scope,
+                line_kinds,
+                hunk_lines,
+                truncated,
+            }),
+        }
+    }
+
+    /// 仮想差分タブかどうか（単位 #22）。
+    pub fn is_diff_view(&self) -> bool {
+        self.diff_view.is_some()
     }
 
     /// 保存結果の反映（M-002 §4.3 の 1）。`state_id` は保存したスナップショットの値（保存中の入力は未保存のまま：FR-023）。
@@ -224,6 +289,7 @@ impl Tab {
             self.path = Some(path);
             self.untitled_no = None;
             self.display_override = None;
+            self.diff_view = None;
             self.editor.read_only = false;
         }
         self.baseline = Some(baseline);
@@ -257,8 +323,15 @@ impl Tab {
             && self.editor.buffer.is_empty()
     }
 
-    /// ツールチップ：フルパス、新規は「無題-n（未保存）」（FR-020）。
+    /// ツールチップ：フルパス、仮想差分タブは「{元パス}{scope.tab_suffix()}」、新規は「無題-n（未保存）」（FR-020）。
     pub fn tooltip(&self) -> String {
+        if let Some(diff) = &self.diff_view {
+            return format!(
+                "{}{}",
+                diff.source_path.to_string_lossy(),
+                diff.scope.tab_suffix()
+            );
+        }
         match (&self.path, self.untitled_no) {
             (Some(p), _) => p.to_string_lossy().into_owned(),
             (None, Some(n)) => format!("無題-{n}（未保存）"),
@@ -296,7 +369,10 @@ impl Tab {
         };
         let title = format!("{name}{} — {APP_TITLE}", if is_dirty { "●" } else { "" });
         TabDisplay {
-            is_pristine: self.path.is_none() && !is_dirty && buf.is_empty(),
+            is_pristine: self.path.is_none()
+                && self.diff_view.is_none()
+                && !is_dirty
+                && buf.is_empty(),
             read_only: self.editor.read_only,
             encoding_label: if buf.bom() { "UTF-8 (BOM)" } else { "UTF-8" },
             eol_label,
@@ -397,6 +473,112 @@ impl Tabs {
                     .any(|q| paths.same_path(q, p))
             })
             .map(|t| t.id)
+    }
+
+    /// 同じ `source_path` と `scope` を持つ仮想差分タブを検索する（大文字小文字非区別比較：単位 #22・#23）。
+    pub fn find_diff_by_source_and_scope(&self, source: &Path, scope: DiffScope) -> Option<TabId> {
+        self.tabs
+            .iter()
+            .find(|t| {
+                t.diff_view
+                    .as_ref()
+                    .is_some_and(|d| d.scope == scope && same_source_path(&d.source_path, source))
+            })
+            .map(|t| t.id)
+    }
+
+    /// 同じ `source_path` を持つ最初の仮想差分タブを検索する（大文字小文字非区別比較：単位 #22）。
+    pub fn find_diff_by_source(&self, source: &Path) -> Option<TabId> {
+        self.tabs
+            .iter()
+            .find(|t| {
+                t.diff_view
+                    .as_ref()
+                    .is_some_and(|d| same_source_path(&d.source_path, source))
+            })
+            .map(|t| t.id)
+    }
+
+    /// 仮想差分タブを開く、または同一 `(source_path, scope)` の既存差分タブを更新してアクティブ化する（単位 #22・#23）。
+    /// 起動時の空「無題-1」は置き換えない。
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_or_update_diff(
+        &mut self,
+        source_path: PathBuf,
+        repo_rel: String,
+        scope: DiffScope,
+        text: &str,
+        line_kinds: Vec<DiffLineKind>,
+        hunk_lines: Vec<usize>,
+        truncated: bool,
+    ) -> TabId {
+        if let Some(id) = self.find_diff_by_source_and_scope(&source_path, scope) {
+            let display_name = diff_display_name(&source_path, &repo_rel, scope);
+            if let Some(tab) = self.get_mut(id) {
+                let mut editor = EditorState::from_loaded(Buffer::from_text(text, Eol::Lf), true);
+                editor.buffer.advance_from(tab.editor.buffer.revision());
+                tab.saved_state = editor.undo.state_id();
+                tab.highlighter = Highlighter::for_path(None, editor.buffer.revision());
+                tab.editor = editor;
+                tab.view = TabView::default();
+                tab.display_override = Some(display_name);
+                tab.diff_view = Some(DiffTabData {
+                    source_path,
+                    repo_rel,
+                    scope,
+                    line_kinds,
+                    hunk_lines,
+                    truncated,
+                });
+            }
+            self.activate(id);
+            return id;
+        }
+        let id = self.alloc_id();
+        let tab = Tab::from_diff(
+            id,
+            source_path,
+            repo_rel,
+            scope,
+            text,
+            line_kinds,
+            hunk_lines,
+            truncated,
+        );
+        self.insert_and_activate(tab);
+        id
+    }
+
+    /// `source` に対応するすべての仮想差分タブ（全 `DiffScope`）を閉じ、閉じた `TabId` 列を返す（単位 #22・#23）。
+    pub fn close_diff_for_source(&mut self, source: &Path) -> Vec<TabId> {
+        let ids: Vec<TabId> = self
+            .tabs
+            .iter()
+            .filter(|t| {
+                t.diff_view
+                    .as_ref()
+                    .is_some_and(|d| same_source_path(&d.source_path, source))
+            })
+            .map(|t| t.id)
+            .collect();
+        for &id in &ids {
+            self.close(id);
+        }
+        ids
+    }
+
+    /// 開いているすべての仮想差分タブを閉じ、閉じた `TabId` 列を返す（単位 #22）。
+    pub fn close_all_diffs(&mut self) -> Vec<TabId> {
+        let ids: Vec<TabId> = self
+            .tabs
+            .iter()
+            .filter(|t| t.is_diff_view())
+            .map(|t| t.id)
+            .collect();
+        for &id in &ids {
+            self.close(id);
+        }
+        ids
     }
 
     /// 読み込んだファイルのタブを作る。アクティブが `is_replaceable_startup` ならその位置で置き換え
@@ -694,6 +876,56 @@ fn parent_label(p: &Path) -> Option<String> {
         Component::Prefix(pre) => Some(pre.as_os_str().to_string_lossy().into_owned()),
         _ => None,
     })
+}
+
+/// 仮想差分タブの表示名（`{ファイル名}{scope.tab_suffix()}`、無ければ `repo_rel`）。
+fn diff_display_name(source_path: &Path, repo_rel: &str, scope: DiffScope) -> String {
+    let name = source_path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .filter(|n| !n.is_empty())
+        .unwrap_or(std::borrow::Cow::Borrowed(repo_rel));
+    format!("{name}{}", scope.tab_suffix())
+}
+
+fn split_extended(s: &str) -> (bool, &str) {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        (true, rest)
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        (false, rest)
+    } else if let Some(rest) = s.strip_prefix(r"\\") {
+        (true, rest)
+    } else {
+        (false, s)
+    }
+}
+
+fn norm_path_char(c: char) -> char {
+    if c == '\\' {
+        '/'
+    } else {
+        crate::search::fold(c)
+    }
+}
+
+/// 仮想差分タブの `source_path` 比較（`\\?\` 接頭辞の有無・`/` と `\`・大文字小文字を区別しない）。
+fn same_source_path(a: &Path, b: &Path) -> bool {
+    let a = a.to_string_lossy();
+    let b = b.to_string_lossy();
+    let (a_unc, a_rest) = split_extended(&a);
+    let (b_unc, b_rest) = split_extended(&b);
+    if a_unc != b_unc {
+        return false;
+    }
+    let mut ai = a_rest.chars().map(norm_path_char);
+    let mut bi = b_rest.chars().map(norm_path_char);
+    loop {
+        match (ai.next(), bi.next()) {
+            (Some(x), Some(y)) if x == y => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1825,5 +2057,321 @@ mod tests {
         assert_eq!(t.len(), 2);
         assert!(t.get(TabId(1)).unwrap().is_replaceable_startup());
         assert_eq!(t.active_id(), Some(id));
+    }
+
+    // ---- 仮想差分タブ（単位 #22） ----
+
+    #[test]
+    fn diff_tab_properties_non_collision_and_no_startup_replace() {
+        let mut t = Tabs::with_startup(LF);
+        let src = PathBuf::from(r"C:\repo\src\main.rs");
+        let diff_id = t.open_or_update_diff(
+            src.clone(),
+            "src/main.rs".into(),
+            DiffScope::Head,
+            "@@ -1 +1 @@\n-old\n+new",
+            vec![
+                DiffLineKind::Hunk,
+                DiffLineKind::Deleted,
+                DiffLineKind::Added,
+            ],
+            vec![0],
+            false,
+        );
+
+        // 起動時の空「無題-1」は置き換えない
+        assert_eq!(t.len(), 2);
+        assert!(t.get(TabId(1)).unwrap().is_replaceable_startup());
+        assert_eq!(t.active_id(), Some(diff_id));
+
+        let tab = t.get(diff_id).unwrap();
+        assert!(tab.is_diff_view());
+        assert_eq!(tab.diff_view.as_ref().unwrap().scope, DiffScope::Head);
+        assert_eq!(tab.path, None);
+        assert_eq!(tab.final_path, None);
+        assert_eq!(tab.untitled_no, None);
+        assert!(tab.editor.read_only);
+        assert!(!tab.is_dirty());
+        assert!(!tab.needs_close_confirm());
+        assert!(!tab.is_replaceable_startup());
+        assert!(!tab.highlighter.is_rust(), "差分タブは構文ハイライト無し");
+        assert_eq!(tab.tooltip(), r"C:\repo\src\main.rs（差分）");
+
+        let d = tab.display();
+        assert_eq!(d.name, "main.rs（差分）");
+        assert_eq!(d.title, "main.rs（差分） — Ultra Lightweight IDE");
+        assert!(!d.is_dirty);
+        assert!(!d.is_pristine);
+        assert!(d.read_only);
+
+        // 通常ファイルタブの find_by_path と衝突しない
+        let paths = FakePaths::new();
+        assert_eq!(t.find_by_path(&src, &paths), None);
+        let file_id = open(&mut t, r"C:\repo\src\main.rs");
+        assert_eq!(t.find_by_path(&src, &paths), Some(file_id));
+        assert_eq!(t.find_diff_by_source(&src), Some(diff_id));
+        assert_eq!(
+            t.find_diff_by_source_and_scope(&src, DiffScope::Head),
+            Some(diff_id)
+        );
+        assert_eq!(
+            t.find_diff_by_source_and_scope(&src, DiffScope::Staged),
+            None
+        );
+        // 大文字小文字・区切り文字・\\?\ 接頭辞を区別しない
+        assert_eq!(
+            t.find_diff_by_source(Path::new(r"c:\REPO\SRC\MAIN.RS")),
+            Some(diff_id)
+        );
+        assert_eq!(
+            t.find_diff_by_source(Path::new(r"\\?\c:/repo/src/main.rs")),
+            Some(diff_id)
+        );
+        assert!(!t.get(file_id).unwrap().is_diff_view());
+        assert_eq!(
+            t.display_names(),
+            vec!["無題-1", "main.rs（差分）", "main.rs"]
+        );
+
+        // source_path に file_name が無い場合は repo_rel を使う
+        let fallback_id = t.open_or_update_diff(
+            PathBuf::new(),
+            "fallback.txt".into(),
+            DiffScope::Head,
+            "+x",
+            vec![DiffLineKind::Added],
+            vec![],
+            false,
+        );
+        assert_eq!(
+            t.get(fallback_id).unwrap().display().name,
+            "fallback.txt（差分）"
+        );
+    }
+
+    #[test]
+    fn diff_tab_deduplicates_updates_and_closes() {
+        let mut t = Tabs::empty();
+        let f1 = open(&mut t, r"C:\repo\a.rs");
+        let f2 = open(&mut t, r"C:\repo\b.rs");
+
+        let d1 = t.open_or_update_diff(
+            PathBuf::from(r"C:\repo\a.rs"),
+            "a.rs".into(),
+            DiffScope::Head,
+            "@@ -1 +1 @@\n-a\n+b",
+            vec![
+                DiffLineKind::Hunk,
+                DiffLineKind::Deleted,
+                DiffLineKind::Added,
+            ],
+            vec![0],
+            false,
+        );
+        let rev1 = t.get(d1).unwrap().editor.buffer.revision();
+        t.get_mut(d1).unwrap().view = TabView {
+            top_line: 2,
+            scroll_x: 40.0,
+        };
+        t.activate(f1);
+        assert_eq!(t.active_id(), Some(f1));
+
+        // 同一ソース（大文字小文字違い）・同一スコープで再実行しても重複せず更新＋アクティブ化される
+        let d1_again = t.open_or_update_diff(
+            PathBuf::from(r"c:\REPO\A.RS"),
+            "a.rs".into(),
+            DiffScope::Head,
+            "@@ -1 +1 @@\n-a\n+c\n... (打ち切り)",
+            vec![
+                DiffLineKind::Hunk,
+                DiffLineKind::Deleted,
+                DiffLineKind::Added,
+                DiffLineKind::Header,
+            ],
+            vec![0],
+            true,
+        );
+        assert_eq!(d1_again, d1);
+        assert_eq!(t.len(), 3);
+        assert_eq!(t.active_id(), Some(d1));
+        let tab = t.get(d1).unwrap();
+        assert_eq!(
+            tab.editor.buffer.text_range(0..tab.editor.buffer.len()),
+            "@@ -1 +1 @@\n-a\n+c\n... (打ち切り)"
+        );
+        assert!(
+            tab.editor.buffer.revision() > rev1,
+            "更新時に buffer.revision を進める"
+        );
+        assert_eq!(tab.view, TabView::default());
+        assert!(tab.editor.read_only);
+        assert!(!tab.is_dirty());
+        assert!(!tab.needs_close_confirm());
+        assert!(tab.diff_view.as_ref().unwrap().truncated);
+        assert_eq!(tab.diff_view.as_ref().unwrap().line_kinds.len(), 4);
+
+        // もう 1 ファイルの差分タブを開く
+        let d2 = t.open_or_update_diff(
+            PathBuf::from(r"C:\repo\b.rs"),
+            "b.rs".into(),
+            DiffScope::Head,
+            "+line",
+            vec![DiffLineKind::Added],
+            vec![],
+            false,
+        );
+        assert_ne!(d2, d1);
+        assert_eq!(t.len(), 4);
+
+        // close_diff_for_source は該当差分タブのみ閉じる（元ファイルは残る）
+        assert!(
+            t.close_diff_for_source(Path::new(r"C:\repo\missing.rs"))
+                .is_empty()
+        );
+        assert_eq!(
+            t.close_diff_for_source(Path::new(r"C:\repo\a.rs")),
+            vec![d1]
+        );
+        assert!(t.get(d1).is_none());
+        assert!(t.get(f1).is_some());
+        assert!(t.get(d2).is_some());
+        assert_eq!(t.len(), 3);
+
+        // 再度 d1 を開いて close_all_diffs で全差分タブのみ閉じる
+        let d3 = t.open_or_update_diff(
+            PathBuf::from(r"C:\repo\a.rs"),
+            "a.rs".into(),
+            DiffScope::Head,
+            "+new",
+            vec![DiffLineKind::Added],
+            vec![],
+            false,
+        );
+        let closed = t.close_all_diffs();
+        assert_eq!(closed.len(), 2);
+        assert!(closed.contains(&d2));
+        assert!(closed.contains(&d3));
+        assert_eq!(t.len(), 2);
+        assert!(t.get(f1).is_some());
+        assert!(t.get(f2).is_some());
+        assert!(t.iter().all(|tab| !tab.is_diff_view()));
+        assert!(t.active_id().is_some());
+        assert!(t.close_all_diffs().is_empty());
+    }
+
+    #[test]
+    fn br11_br12_diff_scope_coexistence_update_and_close() {
+        let mut t = Tabs::empty();
+        let file_a = open(&mut t, r"C:\repo\a.rs");
+        let file_b = open(&mut t, r"C:\repo\b.rs");
+
+        // BR11: 同一ファイルで Staged と Unstaged を開くと別タブとして 2 つ併存
+        let a_staged = t.open_or_update_diff(
+            PathBuf::from(r"C:\repo\a.rs"),
+            "a.rs".into(),
+            DiffScope::Staged,
+            "+staged",
+            vec![DiffLineKind::Added],
+            vec![],
+            false,
+        );
+        let a_unstaged = t.open_or_update_diff(
+            PathBuf::from(r"C:\repo\a.rs"),
+            "a.rs".into(),
+            DiffScope::Unstaged,
+            "+unstaged",
+            vec![DiffLineKind::Added],
+            vec![],
+            false,
+        );
+        let a_head = t.open_or_update_diff(
+            PathBuf::from(r"C:\repo\a.rs"),
+            "a.rs".into(),
+            DiffScope::Head,
+            "+head",
+            vec![DiffLineKind::Added],
+            vec![],
+            false,
+        );
+        assert_ne!(a_staged, a_unstaged);
+        assert_ne!(a_staged, a_head);
+        assert_ne!(a_unstaged, a_head);
+        assert_eq!(
+            t.get(a_staged).unwrap().display().name,
+            "a.rs（ステージ差分）"
+        );
+        assert_eq!(
+            t.get(a_staged).unwrap().tooltip(),
+            r"C:\repo\a.rs（ステージ差分）"
+        );
+        assert_eq!(
+            t.get(a_unstaged).unwrap().display().name,
+            "a.rs（作業差分）"
+        );
+        assert_eq!(
+            t.get(a_unstaged).unwrap().tooltip(),
+            r"C:\repo\a.rs（作業差分）"
+        );
+        assert_eq!(t.get(a_head).unwrap().display().name, "a.rs（差分）");
+
+        // 同一 (source_path, scope) の再実行は既存タブを更新再利用する
+        let a_staged_again = t.open_or_update_diff(
+            PathBuf::from(r"c:\REPO\A.RS"),
+            "a.rs".into(),
+            DiffScope::Staged,
+            "+staged_v2",
+            vec![DiffLineKind::Added],
+            vec![],
+            false,
+        );
+        assert_eq!(a_staged_again, a_staged);
+        assert_eq!(t.active_id(), Some(a_staged));
+        let tab = t.get(a_staged).unwrap();
+        assert_eq!(
+            tab.editor.buffer.text_range(0..tab.editor.buffer.len()),
+            "+staged_v2"
+        );
+        assert_eq!(t.len(), 5);
+
+        // 別ファイルの差分タブ（複数スコープ）も開く
+        let b_staged = t.open_or_update_diff(
+            PathBuf::from(r"C:\repo\b.rs"),
+            "b.rs".into(),
+            DiffScope::Staged,
+            "+b_s",
+            vec![DiffLineKind::Added],
+            vec![],
+            false,
+        );
+        let b_unstaged = t.open_or_update_diff(
+            PathBuf::from(r"C:\repo\b.rs"),
+            "b.rs".into(),
+            DiffScope::Unstaged,
+            "+b_u",
+            vec![DiffLineKind::Added],
+            vec![],
+            false,
+        );
+        assert_eq!(t.len(), 7);
+
+        // BR12: close_diff_for_source は対象ファイルの全 DiffScope タブを閉じ、他ファイルの差分タブは残す
+        let closed_a = t.close_diff_for_source(Path::new(r"c:/repo/a.rs"));
+        assert_eq!(closed_a.len(), 3);
+        assert!(closed_a.contains(&a_staged));
+        assert!(closed_a.contains(&a_unstaged));
+        assert!(closed_a.contains(&a_head));
+        assert!(t.get(file_a).is_some());
+        assert!(t.get(file_b).is_some());
+        assert!(t.get(b_staged).is_some());
+        assert!(t.get(b_unstaged).is_some());
+        assert_eq!(t.len(), 4);
+
+        // BR12: close_all_diffs は残りの全 DiffScope タブをすべて閉じる
+        let closed_rest = t.close_all_diffs();
+        assert_eq!(closed_rest.len(), 2);
+        assert!(closed_rest.contains(&b_staged));
+        assert!(closed_rest.contains(&b_unstaged));
+        assert_eq!(t.len(), 2);
+        assert!(t.iter().all(|tab| !tab.is_diff_view()));
     }
 }

@@ -297,7 +297,9 @@ pub struct LayoutKey {
 /// | `0xFFFF_FF03` | ファイル名検索の入力欄（[`QUICK_OPEN_INPUT`]） | #8 |
 /// | `0xFFFF_FF04` | 単位 #9：ツリーの名前入力（[`TREE_NAME_INPUT`]） | #9 |
 /// | `0xFFFF_FF05` | ステータスバーのカーソル位置（[`STATUS_CURSOR`]） | 調査項目（PWS の増加） |
-/// | `0xFFFF_FFxx`（xx＝06〜FF） | 予約（UI の入力欄など。新しい値はここに足す） | — |
+/// | `0xFFFF_FF06` | ソース管理パネルのコミットメッセージ入力欄（[`SC_COMMIT_INPUT`]） | #23 |
+/// | `0xFFFF_FF07` | ブランチ切替・作成オーバーレイの絞り込み入力欄（[`BRANCH_PICKER_INPUT`]） | #23 |
+/// | `0xFFFF_FFxx`（xx＝08〜FF） | 予約（UI の入力欄など。新しい値はここに足す） | — |
 ///
 /// タブの番号は上位 24 ビットの `1..=0xFF_FFFE` に折り返す（0xFF_FFFF は予約域なので使わない）ため、
 /// 本文の値が他の用途と重ならない。折り返しで同じ値になっても、同じキーに別のテキストが来たら
@@ -322,6 +324,10 @@ pub mod layout_owner {
     /// ステータスバーのカーソル位置「行 N, 列 M」。打鍵ごとに変わるので文字列のキャッシュに入れず、
     /// 1 つの枠を使い回す（文字列ごとに入れると UI のキャッシュが打鍵ごとに数 KB 増えた）。
     pub const STATUS_CURSOR: u32 = 0xFFFF_FF05;
+    /// ソース管理パネルのコミットメッセージ入力欄（単位 #23）。
+    pub const SC_COMMIT_INPUT: u32 = 0xFFFF_FF06;
+    /// ブランチ切替・作成オーバーレイの絞り込み入力欄（単位 #23）。
+    pub const BRANCH_PICKER_INPUT: u32 = 0xFFFF_FF07;
     /// UI の入力欄などの予約域の先頭（`0xFFFF_FF00..=0xFFFF_FFFF`）。本文の値はこの域に入らない。
     pub const RESERVED_UI_BASE: u32 = 0xFFFF_FF00;
 
@@ -360,7 +366,9 @@ pub mod layout_owner {
                         REPLACE_INPUT,
                         QUICK_OPEN_INPUT,
                         TREE_NAME_INPUT,
-                        STATUS_CURSOR
+                        STATUS_CURSOR,
+                        SC_COMMIT_INPUT,
+                        BRANCH_PICKER_INPUT
                     ]
                     .contains(&o)
                 );
@@ -374,12 +382,16 @@ pub mod layout_owner {
                 QUICK_OPEN_INPUT,
                 TREE_NAME_INPUT,
                 STATUS_CURSOR,
+                SC_COMMIT_INPUT,
+                BRANCH_PICKER_INPUT,
             ];
             for (i, a) in ui.iter().enumerate() {
                 assert!(*a > RESERVED_UI_BASE);
                 assert!(!ui[i + 1..].contains(a));
             }
             assert_eq!(TREE_NAME_INPUT, 0xFFFF_FF04);
+            assert_eq!(SC_COMMIT_INPUT, 0xFFFF_FF06);
+            assert_eq!(BRANCH_PICKER_INPUT, 0xFFFF_FF07);
             // ターミナル（単位 #12）：下位 8 ビット 0x04、本文（0x01）・予約域と重ならない
             for n in [0u32, 1, 2, 0x00FF_FFFD, 0x00FF_FFFE, 0x00FF_FFFF, u32::MAX] {
                 let o = terminal_owner(n);
@@ -1114,8 +1126,8 @@ pub trait WindowHandler {
     }
 }
 
-/// 測定時だけ：Git 状態表示の要約（単位 #21。パス・ファイル内容は含めない：原則 V）。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// 測定時だけ：Git 状態表示の要約（単位 #21・#22・#23。パス・ファイル内容・コミット本文は含めない：原則 V）。
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct GitProbe {
     pub enabled: bool,
     pub active: bool,
@@ -1136,6 +1148,46 @@ pub struct GitProbe {
     pub refreshes: u64,
     pub diff_runs: u64,
     pub runner_calls: u64,
+    /// アクティブタブが仮想差分タブか（単位 #22）
+    pub active_is_diff: bool,
+    /// 仮想差分タブのハンク数（単位 #22）
+    pub diff_hunk_count: usize,
+    /// 仮想差分タブの出力がサイズ上限で切り詰められたか（単位 #22）
+    pub diff_truncated: bool,
+    /// アクティブタブ内のマージコンフリクト件数（単位 #22）
+    pub active_conflict_count: usize,
+    /// 変更破棄の完了累計回数（単位 #22）
+    pub discard_completed_count: u64,
+    /// サイドバーがソース管理パネル表示か（単位 #23）
+    pub sidebar_sc: bool,
+    /// ソース管理パネルにフォーカスがあるか（単位 #23）
+    pub sc_focused: bool,
+    /// コミットメッセージ入力欄にフォーカスがあるか（単位 #23）
+    pub sc_input_focused: bool,
+    /// ステージ済み変更の件数（単位 #23）
+    pub staged_count: usize,
+    /// 未ステージ変更の件数（単位 #23）
+    pub unstaged_count: usize,
+    /// マージコンフリクトの件数（単位 #23）
+    pub conflict_count: usize,
+    /// コミットメッセージ入力欄の文字数（本文は出さない：原則 V、単位 #23）
+    pub commit_chars: usize,
+    /// コミット完了累計回数（単位 #23）
+    pub commits_completed: u64,
+    /// ステージ／アンステージ操作完了累計回数（単位 #23）
+    pub stage_ops_completed: u64,
+    /// ブランチ切替／作成完了累計回数（単位 #23）
+    pub branch_switches_completed: u64,
+    /// ブランチ切替オーバーレイが開いているか（単位 #23）
+    pub branch_picker_open: bool,
+    /// ブランチ切替オーバーレイの候補数（単位 #23）
+    pub branch_picker_count: usize,
+    /// 新規ブランチ作成行が選択可能か（単位 #23）
+    pub branch_picker_can_create: bool,
+    /// ブランチ名入力が不正か（単位 #23）
+    pub branch_picker_invalid: bool,
+    /// ステータスバーの Git 表示の矩形（DIP。非表示なら `(0.0, 0.0, 0.0, 0.0)`：単位 #23）
+    pub status_git_rect: (f32, f32, f32, f32),
 }
 
 /// 測定時だけ：ターミナルの要約（単位 #12。内容・パスは出さない：FR-040）。
@@ -1476,5 +1528,25 @@ mod tests {
         assert!(!probe.active);
         assert!(probe.branch.is_empty());
         assert_eq!(probe.runner_calls, 0);
+        assert!(!probe.active_is_diff);
+        assert_eq!(probe.diff_hunk_count, 0);
+        assert!(!probe.diff_truncated);
+        assert_eq!(probe.active_conflict_count, 0);
+        assert_eq!(probe.discard_completed_count, 0);
+        assert!(!probe.sidebar_sc);
+        assert!(!probe.sc_focused);
+        assert!(!probe.sc_input_focused);
+        assert_eq!(probe.staged_count, 0);
+        assert_eq!(probe.unstaged_count, 0);
+        assert_eq!(probe.conflict_count, 0);
+        assert_eq!(probe.commit_chars, 0);
+        assert_eq!(probe.commits_completed, 0);
+        assert_eq!(probe.stage_ops_completed, 0);
+        assert_eq!(probe.branch_switches_completed, 0);
+        assert!(!probe.branch_picker_open);
+        assert_eq!(probe.branch_picker_count, 0);
+        assert!(!probe.branch_picker_can_create);
+        assert!(!probe.branch_picker_invalid);
+        assert_eq!(probe.status_git_rect, (0.0, 0.0, 0.0, 0.0));
     }
 }

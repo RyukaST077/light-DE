@@ -414,10 +414,10 @@ pub(crate) struct Unit8Probe<'a> {
     pub marks: [i64; MARK_KINDS],
 }
 
-/// 単位 #21：Git 状態表示の要約（契約 perf-cli.md §1。パス・内容は含めない：原則 V）。
+/// 単位 #21・#22・#23：Git 状態表示の要約（契約 perf-cli.md §1。パス・内容・コミット本文は含めない：原則 V）。
 fn git_json_field(g: &ulide_platform::ui::GitProbe) -> String {
     format!(
-        ",\"git\":{{\"enabled\":{},\"active\":{},\"branch\":{},\"detached\":{},\"initial\":{},\"operation\":{},\"dirty_count\":{},\"ahead\":{},\"behind\":{},\"status_text\":{},\"tree_marked\":{},\"hunks\":{},\"hunk_added\":{},\"hunk_modified\":{},\"hunk_deleted\":{},\"refreshes\":{},\"diff_runs\":{},\"runner_calls\":{}}}",
+        ",\"git\":{{\"enabled\":{},\"active\":{},\"branch\":{},\"detached\":{},\"initial\":{},\"operation\":{},\"dirty_count\":{},\"ahead\":{},\"behind\":{},\"status_text\":{},\"tree_marked\":{},\"hunks\":{},\"hunk_added\":{},\"hunk_modified\":{},\"hunk_deleted\":{},\"refreshes\":{},\"diff_runs\":{},\"runner_calls\":{},\"active_is_diff\":{},\"diff_hunk_count\":{},\"diff_truncated\":{},\"active_conflict_count\":{},\"discard_completed_count\":{},\"sidebar_sc\":{},\"sc_focused\":{},\"sc_input_focused\":{},\"staged_count\":{},\"unstaged_count\":{},\"conflict_count\":{},\"commit_chars\":{},\"commits_completed\":{},\"stage_ops_completed\":{},\"branch_switches_completed\":{},\"branch_picker_open\":{},\"branch_picker_count\":{},\"branch_picker_can_create\":{},\"branch_picker_invalid\":{},\"status_git_rect\":[{:.2},{:.2},{:.2},{:.2}]}}",
         g.enabled,
         g.active,
         json_str(&g.branch),
@@ -436,6 +436,29 @@ fn git_json_field(g: &ulide_platform::ui::GitProbe) -> String {
         g.refreshes,
         g.diff_runs,
         g.runner_calls,
+        g.active_is_diff,
+        g.diff_hunk_count,
+        g.diff_truncated,
+        g.active_conflict_count,
+        g.discard_completed_count,
+        g.sidebar_sc,
+        g.sc_focused,
+        g.sc_input_focused,
+        g.staged_count,
+        g.unstaged_count,
+        g.conflict_count,
+        g.commit_chars,
+        g.commits_completed,
+        g.stage_ops_completed,
+        g.branch_switches_completed,
+        g.branch_picker_open,
+        g.branch_picker_count,
+        g.branch_picker_can_create,
+        g.branch_picker_invalid,
+        g.status_git_rect.0,
+        g.status_git_rect.1,
+        g.status_git_rect.2,
+        g.status_git_rect.3,
     )
 }
 
@@ -2019,7 +2042,7 @@ mod tests {
     }
 
     #[test]
-    fn git_field_is_omitted_when_none_and_emits_all_18_escaped_fields_when_some() {
+    fn git_field_is_omitted_when_none_and_emits_all_38_escaped_fields_when_some() {
         let none = probe_json_full(&probe(), None, None, None, 0, &Unit8Probe::default());
         assert!(!none.contains("\"git\""), "{none}");
 
@@ -2042,6 +2065,26 @@ mod tests {
             refreshes: 10,
             diff_runs: 11,
             runner_calls: 12,
+            active_is_diff: true,
+            diff_hunk_count: 6,
+            diff_truncated: true,
+            active_conflict_count: 2,
+            discard_completed_count: 7,
+            sidebar_sc: true,
+            sc_focused: true,
+            sc_input_focused: false,
+            staged_count: 2,
+            unstaged_count: 3,
+            conflict_count: 1,
+            commit_chars: 14,
+            commits_completed: 4,
+            stage_ops_completed: 9,
+            branch_switches_completed: 2,
+            branch_picker_open: true,
+            branch_picker_count: 5,
+            branch_picker_can_create: true,
+            branch_picker_invalid: false,
+            status_git_rect: (12.5, 576.0, 120.25, 24.0),
         };
         let u = Unit8Probe {
             git: Some(&g),
@@ -2055,7 +2098,15 @@ mod tests {
             "\"dirty_count\":3,\"ahead\":1,\"behind\":2,",
             "\"status_text\":\"feat/\\\"日本語\\\" *3 ↑1 ↓2\\t\",",
             "\"tree_marked\":4,\"hunks\":5,\"hunk_added\":2,\"hunk_modified\":2,\"hunk_deleted\":1,",
-            "\"refreshes\":10,\"diff_runs\":11,\"runner_calls\":12}"
+            "\"refreshes\":10,\"diff_runs\":11,\"runner_calls\":12,",
+            "\"active_is_diff\":true,\"diff_hunk_count\":6,\"diff_truncated\":true,",
+            "\"active_conflict_count\":2,\"discard_completed_count\":7,",
+            "\"sidebar_sc\":true,\"sc_focused\":true,\"sc_input_focused\":false,",
+            "\"staged_count\":2,\"unstaged_count\":3,\"conflict_count\":1,",
+            "\"commit_chars\":14,\"commits_completed\":4,\"stage_ops_completed\":9,",
+            "\"branch_switches_completed\":2,\"branch_picker_open\":true,",
+            "\"branch_picker_count\":5,\"branch_picker_can_create\":true,",
+            "\"branch_picker_invalid\":false,\"status_git_rect\":[12.50,576.00,120.25,24.00]}"
         );
         assert_eq!(git_json_field(&g), expected);
         assert!(j.contains(expected), "{j}");

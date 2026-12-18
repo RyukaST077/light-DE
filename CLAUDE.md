@@ -39,5 +39,5 @@ Claude Code 向けのプロジェクトガイド。
 <!-- SPECKIT START -->
 ## Active Spec Kit Feature
 
-- Implementation plan: `specs/021-git-status-indicators/plan.md`
+- Implementation plan: `specs/022-git-diff-conflict/plan.md`
 <!-- SPECKIT END -->

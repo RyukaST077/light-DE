@@ -593,6 +593,34 @@ impl EditorState {
         Ok(self.outcome(old.0, old.1, old.2, span.0))
     }
 
+    /// 指定バイト範囲 `start_byte..end_byte` を `text` で置き換え、単一の Undo 操作にする（単位 #22）。
+    ///
+    /// 改行コードの正規化は行わない（呼び出し側が元の改行を維持した文字列を渡す）。
+    /// 適用後、カーソルを置換開始位置 `start_byte`（バッファ長以下へクランプ）に置き、選択を解除する。
+    pub fn apply_replace_range(
+        &mut self,
+        start_byte: usize,
+        end_byte: usize,
+        text: &str,
+        now: Instant,
+    ) -> Result<EditOutcome, EditRejected> {
+        if self.read_only {
+            return Err(EditRejected::ReadOnly);
+        }
+        let old = (self.sel, self.buffer.line_count(), self.buffer.revision());
+        let mut span = Span::default();
+        if start_byte <= end_byte {
+            let start = self.buffer.clamp(start_byte);
+            let end = self.buffer.clamp(end_byte);
+            if start < end || !text.is_empty() {
+                self.replace_ranges(std::slice::from_ref(&(start..end)), text, now, &mut span);
+                self.sel = Selection::caret(self.buffer.clamp(start));
+                self.preferred_x = None;
+            }
+        }
+        Ok(self.outcome(old.0, old.1, old.2, span.0))
+    }
+
     fn clamp_sel(&self, s: Selection) -> Selection {
         let len = self.buffer.len();
         Selection {
@@ -3015,5 +3043,135 @@ c|d
         }
         assert!(start.elapsed() < Duration::from_secs(2));
         assert_eq!(e.buffer.line_count(), 100_003);
+    }
+
+    #[test]
+    fn cf13_apply_replace_range_conflict_resolve_single_undo_redo() {
+        use crate::git::{ConflictChoice, resolve_conflict_edit, scan_conflicts};
+
+        let cases = [
+            (
+                "LF multibyte Current",
+                "先頭\n<<<<<<< HEAD\n現在1\n現在2\n=======\n取込🎉\n>>>>>>> feat\n末尾\n",
+                ConflictChoice::Current,
+                "先頭\n現在1\n現在2\n末尾\n",
+                1usize,
+                -4isize,
+            ),
+            (
+                "LF multibyte Incoming",
+                "先頭\n<<<<<<< HEAD\n現在1\n現在2\n=======\n取込🎉\n>>>>>>> feat\n末尾\n",
+                ConflictChoice::Incoming,
+                "先頭\n取込🎉\n末尾\n",
+                1usize,
+                -5isize,
+            ),
+            (
+                "LF multibyte Both",
+                "先頭\n<<<<<<< HEAD\n現在1\n現在2\n=======\n取込🎉\n>>>>>>> feat\n末尾\n",
+                ConflictChoice::Both,
+                "先頭\n現在1\n現在2\n取込🎉\n末尾\n",
+                1usize,
+                -3isize,
+            ),
+            (
+                "CRLF diff3 Both",
+                "top\r\n<<<<<<< HEAD\r\nc1\r\n||||||| base\r\norig\r\n=======\r\ni1\r\n>>>>>>> feat\r\nbot\r\n",
+                ConflictChoice::Both,
+                "top\r\nc1\r\ni1\r\nbot\r\n",
+                1usize,
+                -5isize,
+            ),
+        ];
+
+        for (label, orig, choice, expected, start_line, want_delta) in cases {
+            let mut e = EditorState::from_buffer(Buffer::from_text(orig, Eol::Lf));
+            let blocks = scan_conflicts(&e.buffer);
+            assert_eq!(blocks.len(), 1, "{label}");
+            let (start_byte, end_byte, replacement) =
+                resolve_conflict_edit(&e.buffer, &blocks[0], choice);
+
+            // 事前に選択範囲と preferred_x を持たせておく
+            let init_sel = Selection {
+                anchor: start_byte + 2,
+                head: end_byte.saturating_sub(2),
+            };
+            e.sel = init_sel;
+            e.preferred_x = Some(48.0);
+
+            let out = e
+                .apply_replace_range(start_byte, end_byte, &replacement, t0())
+                .expect("editable");
+            assert!(out.text_changed, "{label}");
+            assert!(out.cursor_moved, "{label}");
+            assert_eq!(out.lines_delta, want_delta, "{label}");
+            assert!(out.changed.is_some(), "{label}");
+            assert_eq!(e.buffer.text_range(0..e.buffer.len()), expected, "{label}");
+            assert_eq!(e.sel, Selection::caret(start_byte), "{label}");
+            assert!(e.sel.is_empty(), "{label}");
+            assert_eq!(e.cursor_line_col(), (start_line, 0), "{label}");
+            assert_eq!(e.preferred_x, None, "{label}");
+            assert_eq!(e.undo_len(), 1, "{label}");
+            assert_eq!(e.redo_len(), 0, "{label}");
+
+            // Undo 1 回で元のテキスト・選択へ完全復元
+            run(&mut e, EditCmd::Undo, t0());
+            assert_eq!(e.buffer.text_range(0..e.buffer.len()), orig, "{label}");
+            assert_eq!(e.sel, init_sel, "{label}");
+            assert_eq!(e.undo_len(), 0, "{label}");
+            assert_eq!(e.redo_len(), 1, "{label}");
+
+            // Redo 1 回で解決後テキストを再適用
+            run(&mut e, EditCmd::Redo, t0());
+            assert_eq!(e.buffer.text_range(0..e.buffer.len()), expected, "{label}");
+            assert_eq!(e.undo_len(), 1, "{label}");
+            assert_eq!(e.redo_len(), 0, "{label}");
+        }
+    }
+
+    #[test]
+    fn apply_replace_range_read_only_eof_noop_and_no_merge() {
+        use crate::git::{ConflictChoice, resolve_conflict_edit, scan_conflicts};
+
+        // 読み取り専用では拒否し状態を変えない
+        let mut ro = st("ab|cd");
+        ro.read_only = true;
+        assert_eq!(
+            ro.apply_replace_range(0, 2, "XY", t0()),
+            Err(EditRejected::ReadOnly)
+        );
+        assert_eq!(show(&ro), "ab|cd");
+        assert_eq!(ro.undo_len(), 0);
+
+        // 空範囲＋空文字・逆順範囲は何もせず Undo も積まない
+        let mut noop = st("ab|cd");
+        let out_empty = noop.apply_replace_range(2, 2, "", t0()).unwrap();
+        assert!(!out_empty.text_changed);
+        assert!(!out_empty.cursor_moved);
+        assert_eq!(out_empty.changed, None);
+        assert_eq!(noop.undo_len(), 0);
+        let out_rev = noop.apply_replace_range(3, 1, "x", t0()).unwrap();
+        assert!(!out_rev.text_changed);
+        assert_eq!(noop.undo_len(), 0);
+
+        // ファイル末尾（改行なし）の空採用でもカーソルをバッファ長へ安全クランプ
+        let orig_eof = "top\n<<<<<<< HEAD\n=======\ninc\n>>>>>>> feat";
+        let mut eof = EditorState::from_buffer(Buffer::from_text(orig_eof, Eol::Lf));
+        let blocks = scan_conflicts(&eof.buffer);
+        let (s, e, rep) = resolve_conflict_edit(&eof.buffer, &blocks[0], ConflictChoice::Current);
+        let out = eof.apply_replace_range(s, e, &rep, t0()).unwrap();
+        assert!(out.text_changed);
+        assert_eq!(eof.buffer.text_range(0..eof.buffer.len()), "top");
+        assert_eq!(eof.sel, Selection::caret(eof.buffer.len()));
+        run(&mut eof, EditCmd::Undo, t0());
+        assert_eq!(eof.buffer.text_range(0..eof.buffer.len()), orig_eof);
+
+        // 前後の文字入力とは Undo 結合しない
+        let mut m = st("|abc");
+        let base = t0();
+        run(&mut m, ins("1"), base);
+        m.apply_replace_range(1, 2, "Z", ms(base, 10)).unwrap();
+        run(&mut m, ins("2"), ms(base, 20));
+        assert_eq!(m.undo_len(), 3);
     }
 }

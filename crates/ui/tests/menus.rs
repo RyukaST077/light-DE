@@ -58,9 +58,9 @@ fn item_counts_and_separator_positions() {
         (13, &[4, 9, 11]),
         (13, &[2, 7, 10]),
         (4, &[]),
-        (8, &[2, 5]),
+        (9, &[3, 6]),
         (6, &[3]),
-        (4, &[1]),
+        (21, &[3, 9, 13, 19]),
     ];
     for (i, (n, seps)) in want.iter().enumerate() {
         assert_eq!(MENUS[i].items.len(), *n, "{}", MENUS[i].title);
@@ -101,6 +101,7 @@ fn item_labels_match_design() {
         labels(3),
         [
             Some("ファイルツリー(T)"),
+            Some("ソース管理(G)"),
             Some("ターミナル(M)"),
             None,
             Some("次のタブ(N)"),
@@ -124,10 +125,27 @@ fn item_labels_match_design() {
     assert_eq!(
         labels(5),
         [
+            Some("ソース管理を表示(S)"),
+            Some("ブランチの切替／作成(B)..."),
             Some("状態の更新(R)"),
             None,
+            Some("このファイルをステージ(A)"),
+            Some("このファイルをアンステージ(U)"),
+            Some("すべての変更をステージ(E)"),
+            Some("すべての変更をアンステージ(L)"),
+            Some("コミット(M)..."),
+            None,
+            Some("差分を表示(D)"),
             Some("次の変更箇所へ移動(N)"),
-            Some("前の変更箇所へ移動(P)")
+            Some("前の変更箇所へ移動(P)"),
+            None,
+            Some("次のコンフリクトへ移動(C)"),
+            Some("前のコンフリクトへ移動(V)"),
+            Some("現在の変更を採用(1)"),
+            Some("取り込む変更を採用(2)"),
+            Some("両方の変更を採用(3)"),
+            None,
+            Some("このファイルの変更を破棄(X)..."),
         ]
     );
     // 編集
@@ -144,6 +162,11 @@ fn access_key_is_in_label_and_unique_per_menu() {
         let mut seen = Vec::new();
         for it in m.items {
             if let MenuItem::Item { label, access, .. } = it {
+                assert!(
+                    access.is_ascii_alphanumeric(),
+                    "{}: {access} は英数字ではない",
+                    m.title
+                );
                 assert!(
                     label.contains(&format!("({access})")),
                     "{label} にアクセスキー ({access}) が無い"
@@ -216,6 +239,10 @@ fn shortcuts_match_bindings() {
     assert_eq!(shortcut_text(Command::TerminalClose), None);
     assert_eq!(shortcut_text(Command::GitRefresh), None);
     assert_eq!(
+        shortcut_text(Command::GitShowDiff).as_deref(),
+        Some("Ctrl+Shift+D")
+    );
+    assert_eq!(
         shortcut_text(Command::GitNextChange).as_deref(),
         Some("Alt+F5")
     );
@@ -223,6 +250,35 @@ fn shortcuts_match_bindings() {
         shortcut_text(Command::GitPrevChange).as_deref(),
         Some("Shift+Alt+F5")
     );
+    assert_eq!(
+        shortcut_text(Command::GitNextConflict).as_deref(),
+        Some("Alt+F7")
+    );
+    assert_eq!(
+        shortcut_text(Command::GitPrevConflict).as_deref(),
+        Some("Shift+Alt+F7")
+    );
+    assert_eq!(shortcut_text(Command::GitAcceptCurrent), None);
+    assert_eq!(shortcut_text(Command::GitAcceptIncoming), None);
+    assert_eq!(shortcut_text(Command::GitAcceptBoth), None);
+    assert_eq!(shortcut_text(Command::GitDiscardFile), None);
+    assert_eq!(
+        shortcut_text(Command::ViewSourceControl).as_deref(),
+        Some("Ctrl+Shift+G")
+    );
+    assert_eq!(
+        shortcut_text(Command::ViewExplorer).as_deref(),
+        Some("Ctrl+Shift+E")
+    );
+    assert_eq!(
+        shortcut_text(Command::GitSwitchBranch).as_deref(),
+        Some("Ctrl+Shift+B")
+    );
+    assert_eq!(shortcut_text(Command::GitStageFile), None);
+    assert_eq!(shortcut_text(Command::GitUnstageFile), None);
+    assert_eq!(shortcut_text(Command::GitStageAll), None);
+    assert_eq!(shortcut_text(Command::GitUnstageAll), None);
+    assert_eq!(shortcut_text(Command::GitCommit), None);
     assert!(!BINDINGS.is_empty());
 }
 
@@ -270,6 +326,7 @@ fn only_twenty_items_enabled_in_this_unit() {
             Command::EditGotoLine,
             Command::EditToggleComment,
             Command::ViewToggleTree,
+            Command::ViewSourceControl,
             Command::ViewToggleTerminal,
             Command::ViewFocusNext,
             Command::ViewFocusPrev,
@@ -277,9 +334,19 @@ fn only_twenty_items_enabled_in_this_unit() {
             Command::TerminalNew,
             // 020：専用ウィンドウを開くのは常に有効
             Command::TerminalNewWindow,
-            // 021：［Git］の次／前の変更箇所へ移動はタブがあるとき有効（状態の更新はワークスペースありのとき）
+            // 021・022・023：［Git］の表示切替とタブ対象コマンドはタブがあるとき有効（ワークスペース対象は未開のため無効）
+            Command::ViewSourceControl,
+            Command::GitStageFile,
+            Command::GitUnstageFile,
+            Command::GitShowDiff,
             Command::GitNextChange,
             Command::GitPrevChange,
+            Command::GitNextConflict,
+            Command::GitPrevConflict,
+            Command::GitAcceptCurrent,
+            Command::GitAcceptIncoming,
+            Command::GitAcceptBoth,
+            Command::GitDiscardFile,
         ]
     );
 }
@@ -412,13 +479,24 @@ fn popup_enabled_set_for_this_unit() {
             "行へ移動(G)…",
             "行コメントの切り替え(M)",
             "ファイルツリー(T)",
+            "ソース管理(G)",
             "ターミナル(M)",
             "次の領域へ(F)",
             "前の領域へ(B)",
             "新しいターミナル(N)",
             "新しいターミナルウィンドウ(W)",
+            "ソース管理を表示(S)",
+            "このファイルをステージ(A)",
+            "このファイルをアンステージ(U)",
+            "差分を表示(D)",
             "次の変更箇所へ移動(N)",
-            "前の変更箇所へ移動(P)"
+            "前の変更箇所へ移動(P)",
+            "次のコンフリクトへ移動(C)",
+            "前のコンフリクトへ移動(V)",
+            "現在の変更を採用(1)",
+            "取り込む変更を採用(2)",
+            "両方の変更を採用(3)",
+            "このファイルの変更を破棄(X)...",
         ]
     );
 }

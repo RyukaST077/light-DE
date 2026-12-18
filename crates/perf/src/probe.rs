@@ -182,7 +182,7 @@ pub struct Full {
     pub git: Option<GitInfo>,
 }
 
-/// 単位 #21：`git`（specs/021-git-status-indicators/contracts/perf-cli.md §1）。パス・内容は持たない（原則 V）
+/// 単位 #21・#22・#23：`git`（contracts/perf-cli.md §1）。パス・内容・コミット本文は持たない（原則 V）
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct GitInfo {
     pub enabled: bool,
@@ -204,12 +204,52 @@ pub struct GitInfo {
     pub refreshes: u64,
     pub diff_runs: u64,
     pub runner_calls: u64,
+    /// 単位 #22：アクティブタブが仮想差分タブか
+    pub active_is_diff: bool,
+    /// 単位 #22：アクティブな仮想差分タブのハンク数
+    pub diff_hunk_count: u64,
+    /// 単位 #22：アクティブな仮想差分タブが 4 MiB 上限で打ち切られたか
+    pub diff_truncated: bool,
+    /// 単位 #22：アクティブタブのマージコンフリクト検出件数
+    pub active_conflict_count: u64,
+    /// 単位 #22：変更破棄が完了した累計回数
+    pub discard_completed_count: u64,
+    /// 単位 #23：サイドバーがソース管理パネルを表示しているか
+    pub sidebar_sc: bool,
+    /// 単位 #23：ソース管理パネルにフォーカスがあるか
+    pub sc_focused: bool,
+    /// 単位 #23：ソース管理パネルのコミットメッセージ入力欄にフォーカスがあるか
+    pub sc_input_focused: bool,
+    /// 単位 #23：ソース管理パネル「ステージ済みの変更」件数
+    pub staged_count: usize,
+    /// 単位 #23：ソース管理パネル「変更」件数
+    pub unstaged_count: usize,
+    /// 単位 #23：ソース管理パネル「マージの変更」件数
+    pub conflict_count: usize,
+    /// 単位 #23：コミットメッセージ入力欄の文字数（本文は持たない：原則 V）
+    pub commit_chars: usize,
+    /// 単位 #23：コミットが完了した累計回数
+    pub commits_completed: u64,
+    /// 単位 #23：ステージ／アンステージ操作が完了した累計回数
+    pub stage_ops_completed: u64,
+    /// 単位 #23：ブランチ切替／作成が完了した累計回数
+    pub branch_switches_completed: u64,
+    /// 単位 #23：ブランチ切替オーバーレイが開いているか
+    pub branch_picker_open: bool,
+    /// 単位 #23：ブランチ切替オーバーレイの候補件数
+    pub branch_picker_count: usize,
+    /// 単位 #23：ブランチ切替オーバーレイで新規作成が可能か
+    pub branch_picker_can_create: bool,
+    /// 単位 #23：ブランチ切替オーバーレイの入力が不正ブランチ名か
+    pub branch_picker_invalid: bool,
+    /// 単位 #23：ステータスバーの Git ブランチ表示矩形 `[x, y, w, h]`（クライアント DIP）
+    pub status_git_rect: RectF,
 }
 
 impl GitInfo {
     pub fn brief(&self) -> String {
         format!(
-            "git enabled {} active {} branch {:?} detached {} initial {} op {} dirty {} ahead {} behind {} text {:?} marked {} hunks {} (+{} ~{} -{}) refreshes {} diffs {} runner_calls {}",
+            "git enabled {} active {} branch {:?} detached {} initial {} op {} dirty {} ahead {} behind {} text {:?} marked {} hunks {} (+{} ~{} -{}) refreshes {} diffs {} runner_calls {} diff_tab {}({}) trunc {} conflicts {} discards {} sc {}/{}/{} s/u/c {}/{}/{} msg {} commits {} stage_ops {} switches {} picker {}({} create={} invalid={}) rect {:?}",
             self.enabled,
             self.active,
             self.branch,
@@ -227,7 +267,27 @@ impl GitInfo {
             self.hunk_deleted,
             self.refreshes,
             self.diff_runs,
-            self.runner_calls
+            self.runner_calls,
+            self.active_is_diff,
+            self.diff_hunk_count,
+            self.diff_truncated,
+            self.active_conflict_count,
+            self.discard_completed_count,
+            self.sidebar_sc,
+            self.sc_focused,
+            self.sc_input_focused,
+            self.staged_count,
+            self.unstaged_count,
+            self.conflict_count,
+            self.commit_chars,
+            self.commits_completed,
+            self.stage_ops_completed,
+            self.branch_switches_completed,
+            self.branch_picker_open,
+            self.branch_picker_count,
+            self.branch_picker_can_create,
+            self.branch_picker_invalid,
+            self.status_git_rect,
         )
     }
 }
@@ -1397,7 +1457,7 @@ fn parse_settings(json: &str) -> Option<SettingsProbe> {
     })
 }
 
-/// `"git":{…}`（無い・null・欠けたキーは None）
+/// `"git":{…}`（無い・null・欠けたキーは None。単位 #22 の 5 項目・単位 #23 の 15 項目は古い IDE 互換のため既定値）
 fn parse_git(json: &str) -> Option<GitInfo> {
     let b = object_body(json, "git")?;
     Some(GitInfo {
@@ -1419,6 +1479,26 @@ fn parse_git(json: &str) -> Option<GitInfo> {
         refreshes: json_u64(b, "refreshes")?,
         diff_runs: json_u64(b, "diff_runs")?,
         runner_calls: json_u64(b, "runner_calls")?,
+        active_is_diff: json_bool(b, "active_is_diff").unwrap_or(false),
+        diff_hunk_count: json_u64(b, "diff_hunk_count").unwrap_or(0),
+        diff_truncated: json_bool(b, "diff_truncated").unwrap_or(false),
+        active_conflict_count: json_u64(b, "active_conflict_count").unwrap_or(0),
+        discard_completed_count: json_u64(b, "discard_completed_count").unwrap_or(0),
+        sidebar_sc: json_bool(b, "sidebar_sc").unwrap_or(false),
+        sc_focused: json_bool(b, "sc_focused").unwrap_or(false),
+        sc_input_focused: json_bool(b, "sc_input_focused").unwrap_or(false),
+        staged_count: json_u64(b, "staged_count").unwrap_or(0) as usize,
+        unstaged_count: json_u64(b, "unstaged_count").unwrap_or(0) as usize,
+        conflict_count: json_u64(b, "conflict_count").unwrap_or(0) as usize,
+        commit_chars: json_u64(b, "commit_chars").unwrap_or(0) as usize,
+        commits_completed: json_u64(b, "commits_completed").unwrap_or(0),
+        stage_ops_completed: json_u64(b, "stage_ops_completed").unwrap_or(0),
+        branch_switches_completed: json_u64(b, "branch_switches_completed").unwrap_or(0),
+        branch_picker_open: json_bool(b, "branch_picker_open").unwrap_or(false),
+        branch_picker_count: json_u64(b, "branch_picker_count").unwrap_or(0) as usize,
+        branch_picker_can_create: json_bool(b, "branch_picker_can_create").unwrap_or(false),
+        branch_picker_invalid: json_bool(b, "branch_picker_invalid").unwrap_or(false),
+        status_git_rect: json_rectf(b, "status_git_rect").unwrap_or_default(),
     })
 }
 
@@ -2449,6 +2529,122 @@ mod tests {
             (2, 1, 1, 0)
         );
         assert_eq!((g.refreshes, g.diff_runs, g.runner_calls), (4, 5, 6));
+        assert!(!g.active_is_diff && !g.diff_truncated);
+        assert_eq!(
+            (
+                g.diff_hunk_count,
+                g.active_conflict_count,
+                g.discard_completed_count
+            ),
+            (0, 0, 0)
+        );
+        // 単位 #22 の 5 フィールド付き（23 フィールド）。単位 #23 の 15 フィールドは既定値
+        let body22 = body.replace(
+            "\"runner_calls\":6}",
+            "\"runner_calls\":6,\"active_is_diff\":true,\"diff_hunk_count\":3,\"diff_truncated\":true,\"active_conflict_count\":2,\"discard_completed_count\":4}",
+        );
+        let g22 = parse_full(&format!("{base},\"git\":{body22}}}"))
+            .expect("parse")
+            .git
+            .expect("git");
+        assert!(g22.active_is_diff && g22.diff_truncated);
+        assert_eq!(
+            (
+                g22.diff_hunk_count,
+                g22.active_conflict_count,
+                g22.discard_completed_count
+            ),
+            (3, 2, 4)
+        );
+        assert!(
+            !g22.sidebar_sc
+                && !g22.sc_focused
+                && !g22.sc_input_focused
+                && !g22.branch_picker_open
+                && !g22.branch_picker_can_create
+                && !g22.branch_picker_invalid
+        );
+        assert_eq!(
+            (
+                g22.staged_count,
+                g22.unstaged_count,
+                g22.conflict_count,
+                g22.commit_chars,
+                g22.branch_picker_count,
+            ),
+            (0, 0, 0, 0, 0)
+        );
+        assert_eq!(
+            (
+                g22.commits_completed,
+                g22.stage_ops_completed,
+                g22.branch_switches_completed,
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(g22.status_git_rect, [0.0; 4]);
+        // 単位 #23 の 15 フィールド付き（全 38 フィールド）
+        let body23 = body22.replace(
+            "\"discard_completed_count\":4}",
+            concat!(
+                "\"discard_completed_count\":4,",
+                "\"sidebar_sc\":true,\"sc_focused\":true,\"sc_input_focused\":true,",
+                "\"staged_count\":2,\"unstaged_count\":3,\"conflict_count\":1,\"commit_chars\":14,",
+                "\"commits_completed\":7,\"stage_ops_completed\":9,\"branch_switches_completed\":2,",
+                "\"branch_picker_open\":true,\"branch_picker_count\":5,",
+                "\"branch_picker_can_create\":true,\"branch_picker_invalid\":true,",
+                "\"status_git_rect\":[12.50,698.00,118.25,22.00]}"
+            ),
+        );
+        let g23 = parse_full(&format!("{base},\"git\":{body23}}}"))
+            .expect("parse")
+            .git
+            .expect("git");
+        assert_eq!(
+            g23,
+            GitInfo {
+                enabled: true,
+                active: true,
+                branch: "ma\"in".into(),
+                detached: false,
+                initial: false,
+                operation: "merge".into(),
+                dirty_count: 3,
+                ahead: 1,
+                behind: 2,
+                status_text: "main *3 ↑1".into(),
+                tree_marked: 3,
+                hunks: 2,
+                hunk_added: 1,
+                hunk_modified: 1,
+                hunk_deleted: 0,
+                refreshes: 4,
+                diff_runs: 5,
+                runner_calls: 6,
+                active_is_diff: true,
+                diff_hunk_count: 3,
+                diff_truncated: true,
+                active_conflict_count: 2,
+                discard_completed_count: 4,
+                sidebar_sc: true,
+                sc_focused: true,
+                sc_input_focused: true,
+                staged_count: 2,
+                unstaged_count: 3,
+                conflict_count: 1,
+                commit_chars: 14,
+                commits_completed: 7,
+                stage_ops_completed: 9,
+                branch_switches_completed: 2,
+                branch_picker_open: true,
+                branch_picker_count: 5,
+                branch_picker_can_create: true,
+                branch_picker_invalid: true,
+                status_git_rect: [12.5, 698.0, 118.25, 22.0],
+            }
+        );
+        let brief = g23.brief();
+        assert!(brief.contains("sc true/true/true") && brief.contains("s/u/c 2/3/1"));
         let old = parse_full(&format!("{base}}}")).expect("parse");
         assert!(old.git.is_none());
         let nul = parse_full(&format!("{base},\"git\":null}}")).expect("parse");

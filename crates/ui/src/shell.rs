@@ -24,7 +24,7 @@ use ulide_platform::ui::{
 mod menu;
 pub mod tabbar;
 pub mod termbar;
-pub use menu::{MenuBarState, popup_probe, tree_context_menu};
+pub use menu::{MenuBarState, popup_probe, source_control_context_menu, tree_context_menu};
 pub use tabbar::{PopupOwner, TabBarProbe, TabItem};
 pub use termbar::{TermBarProbe, TermTabItem};
 
@@ -49,6 +49,8 @@ const VK_APPS: u16 = 0x5D;
 const STATUS_PAD: f32 = 8.0;
 /// ステータスバーの項目の間隔（DIP）。
 const STATUS_GAP: f32 = 16.0;
+/// ステータスバーの Git 表示クリック判定の左右余白（DIP）。
+const STATUS_GIT_HIT_PAD: f32 = 4.0;
 
 /// 通知（I-006 など）を消すワンショットタイマーの番号。1＝エディタの自動スクロール
 /// （`editor_view::AUTOSCROLL_TIMER`）。表示中だけ動く（S-03、NFR-004）。
@@ -127,6 +129,14 @@ pub enum Area {
     Editor,
     Terminal,
     MenuBar,
+}
+
+/// 左サイドバーの表示モード（単位 #23）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SidebarMode {
+    #[default]
+    Explorer,
+    SourceControl,
 }
 
 /// ドラッグ中の分割線。
@@ -210,20 +220,22 @@ pub(crate) fn fit_text(r: &mut dyn Renderer, text: &str, max_w: f32) -> String {
     String::new()
 }
 
-/// `max_w` DIP に収まるように末尾を「…」で切った文字列（収まるならそのまま）。
+/// `max_w` DIP に収まるように末尾を「…」で切った文字列と幅（収まるならそのまま）。
 /// 頻繁に変わる文字列をレイアウトキャッシュに入れないよう `measure_transient_text` のみ使う（INC-20261204-001）。
-fn fit_transient_text(r: &mut dyn Renderer, text: &str, max_w: f32) -> String {
-    if r.measure_transient_text(text, FontRole::Ui).w <= max_w {
-        return text.to_string();
+fn fit_transient_text(r: &mut dyn Renderer, text: &str, max_w: f32) -> (String, f32) {
+    let w = r.measure_transient_text(text, FontRole::Ui).w;
+    if w <= max_w {
+        return (text.to_string(), w);
     }
     let mut cut: Vec<char> = text.chars().collect();
     while cut.pop().is_some() {
         let s: String = cut.iter().collect::<String>() + "…";
-        if r.measure_transient_text(&s, FontRole::Ui).w <= max_w {
-            return s;
+        let sw = r.measure_transient_text(&s, FontRole::Ui).w;
+        if sw <= max_w {
+            return (s, sw);
         }
     }
-    String::new()
+    (String::new(), 0.0)
 }
 
 fn body_height(client_h: f32) -> f32 {
@@ -273,6 +285,10 @@ pub struct Shell {
     status_doc: StatusDoc,
     /// ステータスバー左端の Git 状態（ブランチ名・変更概要）。空なら非表示。
     status_git: StatusGit,
+    /// 直近の描画でステータスバーに描かれた Git 表示のクリック当たり判定矩形（非表示・省略時は `None`）。
+    status_git_rect: Option<RectDip>,
+    /// 左サイドバーの表示モード（単位 #23：既定は `Explorer`）。
+    sidebar_mode: SidebarMode,
     /// ステータスバー左端の通知。
     notice: Option<Notice>,
     /// 表示中の通知が `NOTICE_TIMER` で消えるものか。
@@ -347,6 +363,8 @@ impl Shell {
             status_cursor_shaped: None,
             status_doc: StatusDoc::default(),
             status_git: StatusGit::default(),
+            status_git_rect: None,
+            sidebar_mode: SidebarMode::Explorer,
             notice: None,
             notice_timed: false,
             caret_rect: None,
@@ -539,6 +557,32 @@ impl Shell {
         self.layout.tree
     }
 
+    /// 現在の左サイドバー表示モード（単位 #23）。
+    pub fn sidebar_mode(&self) -> SidebarMode {
+        self.sidebar_mode
+    }
+
+    /// 左サイドバーの表示モードを切り替える（変わったら true。ターミナル専用ウィンドウでは常に `Explorer` のまま false）。
+    pub fn set_sidebar_mode(&mut self, mode: SidebarMode) -> bool {
+        if self.term_only || self.sidebar_mode == mode {
+            return false;
+        }
+        self.sidebar_mode = mode;
+        true
+    }
+
+    /// ソース管理パネルが現在表示中か（単位 #23）。
+    pub fn is_source_control_visible(&self) -> bool {
+        !self.term_only
+            && self.panels.tree_visible
+            && self.sidebar_mode == SidebarMode::SourceControl
+    }
+
+    /// ステータスバーに描かれた Git 表示のクリック当たり判定矩形（非表示・省略時は `None`）。
+    pub fn status_git_rect(&self) -> Option<RectDip> {
+        self.status_git_rect
+    }
+
     /// フォーカスを直接移す（US3 のメニューバーの出入り用）。
     pub fn set_focus(&mut self, area: Area) {
         // 専用ウィンドウにエディタ・ツリーは無い
@@ -693,6 +737,9 @@ impl Shell {
             return None;
         }
         self.status_git = git;
+        if self.status_git.text.is_empty() {
+            self.status_git_rect = None;
+        }
         if self.term_only {
             return None;
         }
@@ -865,6 +912,7 @@ impl Shell {
             self.paint_menu_bar(r);
         }
         if let Some(tree) = l.tree
+            && self.sidebar_mode == SidebarMode::Explorer
             && self.tree_hint
             && tree.intersects(&dirty)
         {
@@ -919,7 +967,8 @@ impl Shell {
 
     /// ステータスバー：右端から カーソル位置 → 文字コード → 改行コード → 未保存 → 読み取り専用
     /// （00_Screen_Common §3.3）。左端に Git 状態と通知（通知を優先し、入りきらなければ末尾を「…」で切る）。
-    fn paint_status(&self, r: &mut dyn Renderer) {
+    fn paint_status(&mut self, r: &mut dyn Renderer) {
+        self.status_git_rect = None;
         let t = self.theme;
         let st = self.layout.status;
         r.fill_rect(st, t.chrome_bg);
@@ -971,14 +1020,23 @@ impl Shell {
             t.chrome_fg
         };
         let has_git = !self.status_git.text.is_empty();
+        let mut git_rect = None;
         match &self.notice {
             None => {
                 if has_git {
                     // ブランチ・変更件数・先行/遅れは頻繁に変わるため transient 描画のみ（INC-20261204-001）
-                    let text = fit_transient_text(r, &self.status_git.text, avail);
+                    let (text, gw) = fit_transient_text(r, &self.status_git.text, avail);
                     if !text.is_empty() {
                         let o = self.centered_transient_origin(r, &text, st, left);
                         r.draw_transient_text(&text, FontRole::Ui, o, git_color);
+                        let git_x = (left - STATUS_GIT_HIT_PAD).max(st.x);
+                        let git_right = (left + gw + STATUS_GIT_HIT_PAD).min(st.right());
+                        git_rect = Some(RectDip {
+                            x: git_x,
+                            y: st.y,
+                            w: (git_right - git_x).max(0.0),
+                            h: st.h,
+                        });
                     }
                 }
             }
@@ -993,6 +1051,14 @@ impl Shell {
                     if reserve <= avail * 0.4 && avail - reserve >= 80.0 {
                         let o = self.centered_transient_origin(r, &self.status_git.text, st, left);
                         r.draw_transient_text(&self.status_git.text, FontRole::Ui, o, git_color);
+                        let git_x = (left - STATUS_GIT_HIT_PAD).max(st.x);
+                        let git_right = (left + gw + STATUS_GIT_HIT_PAD).min(st.right());
+                        git_rect = Some(RectDip {
+                            x: git_x,
+                            y: st.y,
+                            w: (git_right - git_x).max(0.0),
+                            h: st.h,
+                        });
                         notice_x = left + reserve;
                         notice_max_w = right - notice_x;
                     }
@@ -1010,6 +1076,7 @@ impl Shell {
                 }
             }
         }
+        self.status_git_rect = git_rect;
     }
 
     /// メニュー見出しの x 範囲と行の高さを測る（初回だけ）。
@@ -1364,6 +1431,11 @@ impl Shell {
                     res.capture = Some(true);
                 } else if let Some(i) = self.menu_title_at(e.pos) {
                     res.open_menu = Some(i);
+                } else if !self.term_only
+                    && e.kind == MouseKind::Down
+                    && self.status_git_rect.is_some_and(|r| r.contains(e.pos))
+                {
+                    res.command = Some(Command::GitSwitchBranch);
                 } else {
                     let mut keep_focus = false;
                     if self.layout.tabbar.contains(e.pos) {
@@ -3405,21 +3477,52 @@ mod tests {
         assert!(r.handled && r.repaint);
         assert_eq!(s.menu_bar_state(), MenuBarState::Open { index: 5 });
         let m = r.open_menu.expect("Git メニュー");
-        assert_eq!(m.items.len(), 4);
+        assert_eq!(m.items.len(), 21);
+        assert_eq!(
+            m.items
+                .iter()
+                .filter(|e| matches!(e, PopupEntry::Separator))
+                .count(),
+            4
+        );
         assert_eq!(m.anchor.x, s.menu_title_ranges()[5].0);
-        // 項目 1（状態の更新）：workspace_open なら実行、未選択なら無効で実行しない
+        // 項目 1（ソース管理を表示）を実行してメニューを閉じる
         let out = s.on_menu_result(MenuOutcome::Selected(1), &ws);
-        assert_eq!(out.commands, vec![Command::GitRefresh]);
+        assert_eq!(out.commands, vec![Command::ViewSourceControl]);
         assert_eq!(s.menu_bar_state(), MenuBarState::Inactive);
 
-        s.on_key_down(&key(0x47, "A"), &CX);
-        let out = s.on_menu_result(MenuOutcome::Selected(1), &CX);
-        assert!(out.commands.is_empty(), "ワークスペース未選択では無効");
-
-        // 項目 2・3（次／前の変更箇所へ移動）
-        for (id, cmd) in [(2, Command::GitNextChange), (3, Command::GitPrevChange)] {
+        // ワークスペース必須の項目（2, 3, 6, 7, 8）は workspace_open == false で無効
+        for id in [2, 3, 6, 7, 8] {
             s.on_key_down(&key(0x47, "A"), &CX);
             let out = s.on_menu_result(MenuOutcome::Selected(id), &CX);
+            assert!(
+                out.commands.is_empty(),
+                "id={id} はワークスペース未選択で無効"
+            );
+        }
+
+        // 項目 1〜17 すべて（workspace_open == true）
+        for (id, cmd) in [
+            (1, Command::ViewSourceControl),
+            (2, Command::GitSwitchBranch),
+            (3, Command::GitRefresh),
+            (4, Command::GitStageFile),
+            (5, Command::GitUnstageFile),
+            (6, Command::GitStageAll),
+            (7, Command::GitUnstageAll),
+            (8, Command::GitCommit),
+            (9, Command::GitShowDiff),
+            (10, Command::GitNextChange),
+            (11, Command::GitPrevChange),
+            (12, Command::GitNextConflict),
+            (13, Command::GitPrevConflict),
+            (14, Command::GitAcceptCurrent),
+            (15, Command::GitAcceptIncoming),
+            (16, Command::GitAcceptBoth),
+            (17, Command::GitDiscardFile),
+        ] {
+            s.on_key_down(&key(0x47, "A"), &ws);
+            let out = s.on_menu_result(MenuOutcome::Selected(id), &ws);
             assert_eq!(out.commands, vec![cmd], "id={id}");
         }
     }
@@ -3754,5 +3857,172 @@ mod tests {
             o,
             DrawOp::DrawText { s: t, c, .. } if t == "main (MERGING) *2" && *c == DARK.warning
         )));
+    }
+
+    // ---- 023：SidebarMode とステータスバー Git クリック（T010） ----
+
+    #[test]
+    fn sidebar_mode_defaults_to_explorer_and_toggles_cleanly() {
+        let mut s = shell();
+        assert_eq!(s.sidebar_mode(), SidebarMode::Explorer);
+        assert!(!s.is_source_control_visible());
+        assert!(!s.set_sidebar_mode(SidebarMode::Explorer));
+
+        assert!(s.set_sidebar_mode(SidebarMode::SourceControl));
+        assert_eq!(s.sidebar_mode(), SidebarMode::SourceControl);
+        assert!(s.is_source_control_visible());
+        assert!(!s.set_sidebar_mode(SidebarMode::SourceControl));
+
+        // サイドバー非表示中は is_source_control_visible が false になり、再表示で戻る
+        assert!(s.apply(&Command::ViewToggleTree));
+        assert!(!s.is_source_control_visible());
+        assert_eq!(s.sidebar_mode(), SidebarMode::SourceControl);
+        assert!(s.apply(&Command::ViewToggleTree));
+        assert!(s.is_source_control_visible());
+
+        assert!(s.set_sidebar_mode(SidebarMode::Explorer));
+        assert_eq!(s.sidebar_mode(), SidebarMode::Explorer);
+        assert!(!s.is_source_control_visible());
+
+        // ターミナル専用ウィンドウは常に Explorer のまま切替を無視する
+        let mut ts = tshell();
+        assert_eq!(ts.sidebar_mode(), SidebarMode::Explorer);
+        assert!(!ts.set_sidebar_mode(SidebarMode::SourceControl));
+        assert_eq!(ts.sidebar_mode(), SidebarMode::Explorer);
+        assert!(!ts.is_source_control_visible());
+    }
+
+    #[test]
+    fn source_control_mode_skips_tree_hint_while_keeping_border_and_splitter() {
+        use ulide_platform::fake::DrawOp;
+
+        let mut s = shell();
+        s.set_focus(Area::Tree);
+        let explorer_ops = paint_ops_full(&mut s);
+        assert!(
+            explorer_ops
+                .iter()
+                .any(|o| matches!(o, DrawOp::DrawText { s, .. } if s == messages::TREE_HINT))
+        );
+
+        assert!(s.set_sidebar_mode(SidebarMode::SourceControl));
+        let sc_ops = paint_ops_full(&mut s);
+        assert!(
+            !sc_ops
+                .iter()
+                .any(|o| matches!(o, DrawOp::DrawText { s, .. } if s == messages::TREE_HINT)),
+            "SourceControl モードでは TREE_HINT を描かない"
+        );
+        let tree_rect = s.current_layout().tree.unwrap();
+        let splitter_rect = s.current_layout().tree_splitter.unwrap();
+        assert!(sc_ops.iter().any(|o| matches!(
+            o,
+            DrawOp::FillRect { r, c } if *r == splitter_rect && *c == LIGHT.chrome_hover
+        )));
+        assert!(sc_ops.iter().any(|o| matches!(
+            o,
+            DrawOp::StrokeRect { r, c, .. } if *r == tree_rect && *c == LIGHT.focus_border
+        )));
+
+        // Explorer に戻すと元の描画と完全一致
+        assert!(s.set_sidebar_mode(SidebarMode::Explorer));
+        assert_eq!(paint_ops_full(&mut s), explorer_ops);
+    }
+
+    #[test]
+    fn status_git_rect_tracks_drawn_git_text_and_clicks_emit_switch_branch() {
+        let mut s = shell();
+        assert_eq!(s.status_git_rect(), None);
+        paint_full_rr(&mut s);
+        assert_eq!(s.status_git_rect(), None);
+
+        // Git 状態を描画すると当たり判定矩形が記録される
+        s.set_status_git(StatusGit {
+            text: "main *2".into(),
+            has_conflict: false,
+        });
+        paint_full_rr(&mut s);
+        let st = s.current_layout().status;
+        let git_rect = s.status_git_rect().expect("Git 表示の当たり判定矩形");
+        assert!(near(git_rect.y, st.y) && near(git_rect.h, st.h));
+        let gw = "main *2".chars().count() as f32 * 7.0;
+        assert!(near(git_rect.x, st.x + STATUS_PAD - STATUS_GIT_HIT_PAD));
+        assert!(near(git_rect.w, gw + STATUS_GIT_HIT_PAD * 2.0));
+
+        // 左クリックで GitSwitchBranch を発行（フォーカス・ドラッグは変えない）
+        let hit_pos = mid_of(git_rect);
+        assert_eq!(s.cursor_at(hit_pos), CursorShape::Arrow);
+        let res = s.on_mouse(&ev(MouseKind::Down, hit_pos.x, hit_pos.y));
+        assert_eq!(
+            res,
+            MouseResult {
+                command: Some(Command::GitSwitchBranch),
+                ..MouseResult::default()
+            }
+        );
+        assert_eq!(s.focus(), Area::Editor);
+        assert!(s.drag.is_none());
+
+        // 右クリックや矩形外クリックは何も発行しない
+        assert_eq!(
+            s.on_mouse(&right_down(hit_pos.x, hit_pos.y)),
+            MouseResult::default()
+        );
+        assert_eq!(
+            s.on_mouse(&ev(MouseKind::Down, git_rect.right() + 20.0, hit_pos.y)),
+            MouseResult::default()
+        );
+
+        // 通知と共存する広いバーでも当たり判定が維持され通知と重ならない
+        let notice = Notice {
+            id: messages::NOTICE_I009,
+            text: messages::i009_saving("a.txt"),
+            warning: false,
+        };
+        s.set_notice(Some(notice.clone()));
+        paint_full_rr(&mut s);
+        let coexist_rect = s.status_git_rect().expect("共存時も記録");
+        let notice_start = st.x + STATUS_PAD + gw + STATUS_GAP;
+        assert!(coexist_rect.right() < notice_start);
+        let res = s.on_mouse(&ev(
+            MouseKind::Down,
+            mid_of(coexist_rect).x,
+            mid_of(coexist_rect).y,
+        ));
+        assert_eq!(res.command, Some(Command::GitSwitchBranch));
+
+        // 狭いバーで通知優先により Git が省略されたら None にクリアされる
+        // avail = 160 - 16 = 144, avail * 0.4 = 57.6 < reserve (49 + 16 = 65)
+        s.set_client_size(SizeDip { w: 160.0, h: 300.0 });
+        paint_full_rr(&mut s);
+        assert_eq!(s.status_git_rect(), None);
+        let narrow_st = s.current_layout().status;
+        assert_eq!(
+            s.on_mouse(&ev(
+                MouseKind::Down,
+                narrow_st.x + STATUS_PAD + 5.0,
+                narrow_st.y + 10.0
+            )),
+            MouseResult::default()
+        );
+
+        // 空の StatusGit に戻すとクリアされる
+        s.set_client_size(C1200);
+        s.set_notice(None);
+        paint_full_rr(&mut s);
+        assert!(s.status_git_rect().is_some());
+        s.set_status_git(StatusGit::default());
+        assert_eq!(s.status_git_rect(), None);
+        paint_full_rr(&mut s);
+        assert_eq!(s.status_git_rect(), None);
+
+        // ターミナル専用ウィンドウでは常に None
+        let mut ts = tshell();
+        ts.set_status_git(StatusGit {
+            text: "main".into(),
+            has_conflict: false,
+        });
+        paint_full_rr(&mut ts);
+        assert_eq!(ts.status_git_rect(), None);
     }
 }

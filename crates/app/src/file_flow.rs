@@ -222,7 +222,11 @@ impl From<Notify> for FlowIn {
             | Notify::Recovery(_)
             | Notify::FsChanged(_)
             | Notify::GitStatus { .. }
-            | Notify::GitDiff { .. } => {
+            | Notify::GitDiff { .. }
+            | Notify::GitDiffUnified { .. }
+            | Notify::GitDiscard { .. }
+            | Notify::GitWriteDone { .. }
+            | Notify::GitBranches { .. } => {
                 unreachable!("検索・ワークスペース・ツリー・Git 操作の通知は on_notify で処理済み")
             }
         }
@@ -610,6 +614,9 @@ impl FileFlow {
     }
 
     fn cmd_save(&mut self, tabs: &Tabs, tab: TabId, then: AfterSave, out: &mut Vec<Effect>) {
+        if tabs.get(tab).is_some_and(Tab::is_diff_view) {
+            return Self::refuse(tab, then, out);
+        }
         let Some(doc) = summary(tabs, tab) else {
             return;
         };
@@ -631,6 +638,9 @@ impl FileFlow {
     }
 
     fn cmd_save_as(&mut self, tabs: &Tabs, tab: TabId, then: AfterSave, out: &mut Vec<Effect>) {
+        if tabs.get(tab).is_some_and(Tab::is_diff_view) {
+            return Self::refuse(tab, then, out);
+        }
         let Some(doc) = summary(tabs, tab) else {
             return;
         };

@@ -16,7 +16,7 @@
 //!   同じリポジトリを前のビルドで開いたときから +10% 以内。
 //! - GP5：（a）クリーンなファイルに 1 文字入力して Ctrl+S を送った時刻 → probe の `git.refreshes` が増えるまで、
 //!   （b）外部の `git checkout`（ブランチ切替）が返った時刻 → probe の `git.branch` が変わるまで。すべて ≤ 2,000 ms。
-//! - GP6：実行ファイルの大きさの増加 ≤ 102,400 B（100 KiB）、全体 ≤ 10 MB。
+//! - GP6：実行ファイルの大きさの増加 ≤ 122,880 B（120 KiB。単位 #23 SC-005）、全体 ≤ 10 MB。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -40,8 +40,8 @@ use crate::report::{json_bool, json_num, json_str, median, percentile};
 const MB: f64 = 1024.0 * 1024.0;
 /// 既定の前のビルド
 const BASELINE: &str = "target/ulide-perf/baseline-unit21-ulide.exe";
-/// GP6：増加の上限（100 KiB。PO 判断 2026-12-09 で 80 → 100 KiB）
-pub const SIZE_GROWTH_MAX: u64 = 100 * 1024;
+/// GP6：増加の上限（120 KiB。単位 #23 SC-005 で 100 → 120 KiB）
+pub const SIZE_GROWTH_MAX: u64 = 120 * 1024;
 /// GP6：実行ファイル全体の上限
 pub const EXE_MAX: u64 = 10_000_000;
 /// 前のビルドからの許容（%）
@@ -1020,9 +1020,9 @@ mod tests {
     }
 
     #[test]
-    fn size_budget_is_100_kib_and_10_mb() {
-        assert!(size_ok(5_000_000 + 102_400, 5_000_000));
-        assert!(!size_ok(5_000_000 + 102_401, 5_000_000));
+    fn size_budget_is_120_kib_and_10_mb() {
+        assert!(size_ok(5_000_000 + 122_880, 5_000_000));
+        assert!(!size_ok(5_000_000 + 122_881, 5_000_000));
         assert!(size_ok(4_000_000, 5_000_000));
         assert!(!size_ok(10_000_001, 9_999_000));
     }

@@ -49,6 +49,14 @@ pub struct Theme {
     pub git_gutter_modified: Color,
     pub git_deleted: Color,
     pub git_ignored: Color,
+    /// Git 差分ビュー・コンフリクト強調背景（単位 #22：contracts/ui-app.md §3）。
+    pub git_diff_add_bg: Color,
+    pub git_diff_del_bg: Color,
+    pub git_diff_hunk_bg: Color,
+    pub git_conflict_current_bg: Color,
+    pub git_conflict_incoming_bg: Color,
+    pub git_conflict_base_bg: Color,
+    pub git_conflict_marker_bg: Color,
     /// ターミナルの 16 色（0〜7 が通常、8〜15 が明るい色）。
     pub term_ansi: [Color; 16],
 }
@@ -81,6 +89,13 @@ pub static LIGHT: Theme = Theme {
     git_gutter_modified: rgb(0x0067C0),
     git_deleted: rgb(0xC42B1C),
     git_ignored: rgb(0x8A8A8A),
+    git_diff_add_bg: rgb(0xE6FFEC),
+    git_diff_del_bg: rgb(0xFFEBE9),
+    git_diff_hunk_bg: rgb(0xDDF4FF),
+    git_conflict_current_bg: rgb(0xDFF6DD),
+    git_conflict_incoming_bg: rgb(0xDEECF9),
+    git_conflict_base_bg: rgb(0xF3F2F1),
+    git_conflict_marker_bg: rgb(0xFFF4CE),
     // One Half Light
     term_ansi: [
         rgb(0x383A42),
@@ -130,6 +145,13 @@ pub static DARK: Theme = Theme {
     git_gutter_modified: rgb(0x3794FF),
     git_deleted: rgb(0xF14C4C),
     git_ignored: rgb(0x858585),
+    git_diff_add_bg: rgb(0x1E3A2A),
+    git_diff_del_bg: rgb(0x3F1F22),
+    git_diff_hunk_bg: rgb(0x1C3144),
+    git_conflict_current_bg: rgb(0x1F3B2D),
+    git_conflict_incoming_bg: rgb(0x1D324A),
+    git_conflict_base_bg: rgb(0x2D2D30),
+    git_conflict_marker_bg: rgb(0x433519),
     // Campbell
     term_ansi: [
         rgb(0x0C0C0C),
@@ -272,5 +294,66 @@ mod tests {
         assert_eq!(DARK.git_gutter_modified, Color(0x3794FF));
         assert_eq!(DARK.git_deleted, Color(0xF14C4C));
         assert_eq!(DARK.git_ignored, Color(0x858585));
+    }
+
+    fn relative_luminance(c: Color) -> f64 {
+        let lin = |ch: u32| {
+            let v = ch as f64 / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin((c.0 >> 16) & 0xFF)
+            + 0.7152 * lin((c.0 >> 8) & 0xFF)
+            + 0.0722 * lin(c.0 & 0xFF)
+    }
+
+    fn contrast_ratio(a: Color, b: Color) -> f64 {
+        let (la, lb) = (relative_luminance(a), relative_luminance(b));
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn git_diff_and_conflict_tokens_match_design_and_contrast() {
+        assert_eq!(LIGHT.git_diff_add_bg, Color(0xE6FFEC));
+        assert_eq!(LIGHT.git_diff_del_bg, Color(0xFFEBE9));
+        assert_eq!(LIGHT.git_diff_hunk_bg, Color(0xDDF4FF));
+        assert_eq!(LIGHT.git_conflict_current_bg, Color(0xDFF6DD));
+        assert_eq!(LIGHT.git_conflict_incoming_bg, Color(0xDEECF9));
+        assert_eq!(LIGHT.git_conflict_base_bg, Color(0xF3F2F1));
+        assert_eq!(LIGHT.git_conflict_marker_bg, Color(0xFFF4CE));
+
+        assert_eq!(DARK.git_diff_add_bg, Color(0x1E3A2A));
+        assert_eq!(DARK.git_diff_del_bg, Color(0x3F1F22));
+        assert_eq!(DARK.git_diff_hunk_bg, Color(0x1C3144));
+        assert_eq!(DARK.git_conflict_current_bg, Color(0x1F3B2D));
+        assert_eq!(DARK.git_conflict_incoming_bg, Color(0x1D324A));
+        assert_eq!(DARK.git_conflict_base_bg, Color(0x2D2D30));
+        assert_eq!(DARK.git_conflict_marker_bg, Color(0x433519));
+
+        for t in [&LIGHT, &DARK] {
+            let bgs = [
+                t.git_diff_add_bg,
+                t.git_diff_del_bg,
+                t.git_diff_hunk_bg,
+                t.git_conflict_current_bg,
+                t.git_conflict_incoming_bg,
+                t.git_conflict_base_bg,
+                t.git_conflict_marker_bg,
+            ];
+            for bg in bgs {
+                assert_ne!(bg, t.bg, "背景と区別できること (is_dark={})", t.is_dark);
+                let ratio = contrast_ratio(t.fg, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "fg とのコントラスト不足: {ratio:.2} (is_dark={}, bg=0x{:06X})",
+                    t.is_dark,
+                    bg.0
+                );
+            }
+        }
     }
 }

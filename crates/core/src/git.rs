@@ -1,13 +1,15 @@
-//! Git 状態表示（単位 #21、GT-01 基礎）の純ロジック層。
+//! Git 状態表示・差分ビュー・コンフリクト補助（単位 #21・#22、GT-01）の純ロジック層。
 //!
 //! OS・GUI に依存せず、`git rev-parse` / `git status --porcelain=v2 -z` /
-//! `git diff --unified=0` の出力解析、ファイル・フォルダへの状態集約、
-//! ガター差分のハンク移動・編集追従、`.git` 監視パス判定、ステータスバー整形を行う。
+//! `git diff --unified=0` / `git diff --unified=3` の出力解析、ファイル・フォルダへの状態集約、
+//! ガター差分のハンク移動・編集追従、マージコンフリクト検出・移動・簡易解決、
+//! `.git` 監視パス判定、ステータスバー整形を行う。
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
+use crate::buffer::Buffer;
 use crate::search::fold;
 use crate::workspace::escape_display;
 
@@ -103,6 +105,74 @@ impl DirStatus {
     }
 }
 
+/// 仮想差分タブの比較種別（単位 #23）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DiffScope {
+    #[default]
+    Head,
+    Staged,
+    Unstaged,
+}
+
+impl DiffScope {
+    /// 仮想差分タブの表示名・ツールチップ末尾に付ける接尾辞。
+    pub fn tab_suffix(self) -> &'static str {
+        match self {
+            DiffScope::Head => "（差分）",
+            DiffScope::Staged => "（ステージ差分）",
+            DiffScope::Unstaged => "（作業差分）",
+        }
+    }
+}
+
+/// ソース管理パネルの変更一覧セクション（単位 #23）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ChangeSection {
+    Conflict,
+    Staged,
+    Unstaged,
+}
+
+/// ソース管理パネルの各変更項目の種別（単位 #23）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    Modified,
+    Added,
+    Deleted,
+    Renamed,
+    Untracked,
+    Conflict,
+}
+
+impl ChangeKind {
+    /// ソース管理パネル行の 1 文字バッジ。
+    pub fn badge(self) -> &'static str {
+        match self {
+            ChangeKind::Modified => "M",
+            ChangeKind::Added => "A",
+            ChangeKind::Deleted => "D",
+            ChangeKind::Renamed => "R",
+            ChangeKind::Untracked => "U",
+            ChangeKind::Conflict => "C",
+        }
+    }
+}
+
+/// ソース管理パネルに表示する 1 件の変更項目（単位 #23）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangeEntry {
+    pub section: ChangeSection,
+    pub kind: ChangeKind,
+    /// リポジトリルートからの相対パス（`/` 区切り、元の大文字小文字を保持、`GitOp` へ渡す値）。
+    pub repo_rel: String,
+    /// ワークスペースルートからの相対パス（`/` 区切り、元の大小文字を保持、表示用）。
+    pub ws_rel: String,
+    /// 未追跡ディレクトリ（`? dir/`）の場合 `true`。
+    pub is_dir: bool,
+    /// HEAD に存在する追跡済みファイルで変更破棄（`checkout HEAD --`）可能か。
+    pub tracked_in_head: bool,
+}
+
 /// ワークスペース基準に正規化されたリポジトリ状態のスナップショット。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RepoStatus {
@@ -120,6 +190,8 @@ pub struct RepoStatus {
     pub untracked_dirs: Vec<String>,
     /// 正規化済み無視ディレクトリ接頭辞（ルート全体なら `""`、それ以外は末尾 `/`）。
     pub ignored_dirs: Vec<String>,
+    /// ソース管理パネル用のワークスペース範囲内変更一覧（`section` 昇順 → `ws_rel` 畳み込み昇順）。
+    pub changes: Vec<ChangeEntry>,
     pub truncated: bool,
 }
 
@@ -223,6 +295,106 @@ impl RepoStatus {
         out.extend(rel.chars().map(slashed));
         out
     }
+
+    /// ステージ済み変更エントリ数。
+    pub fn staged_count(&self) -> usize {
+        self.changes
+            .iter()
+            .filter(|c| c.section == ChangeSection::Staged)
+            .count()
+    }
+
+    /// 未ステージ変更エントリ数。
+    pub fn unstaged_count(&self) -> usize {
+        self.changes
+            .iter()
+            .filter(|c| c.section == ChangeSection::Unstaged)
+            .count()
+    }
+
+    /// 競合エントリ数。
+    pub fn conflict_count(&self) -> usize {
+        self.changes
+            .iter()
+            .filter(|c| c.section == ChangeSection::Conflict)
+            .count()
+    }
+
+    /// ステージ済み変更が 1 件以上あるか。
+    pub fn has_staged(&self) -> bool {
+        self.changes
+            .iter()
+            .any(|c| c.section == ChangeSection::Staged)
+    }
+
+    /// 競合エントリが 1 件以上あるか。
+    pub fn has_conflicts_entries(&self) -> bool {
+        self.changes
+            .iter()
+            .any(|c| c.section == ChangeSection::Conflict)
+    }
+
+    /// 指定のワークスペース相対パスにステージ済み変更があるか。
+    pub fn is_staged_ws_rel(&self, ws_rel: &str) -> bool {
+        let norm = Self::normalize_rel(ws_rel);
+        !norm.is_empty()
+            && self.changes.iter().any(|c| {
+                c.section == ChangeSection::Staged && Self::normalize_rel(&c.ws_rel) == norm
+            })
+    }
+
+    /// 指定のワークスペース相対パスに未ステージ変更があるか。
+    pub fn is_unstaged_ws_rel(&self, ws_rel: &str) -> bool {
+        let norm = Self::normalize_rel(ws_rel);
+        !norm.is_empty()
+            && self.changes.iter().any(|c| {
+                c.section == ChangeSection::Unstaged && Self::normalize_rel(&c.ws_rel) == norm
+            })
+    }
+
+    /// 指定のワークスペース相対パスが `checkout HEAD --` で変更破棄可能か（競合なし・HEAD 追跡済み）。
+    pub fn can_discard_ws_rel(&self, ws_rel: &str) -> bool {
+        let norm = Self::normalize_rel(ws_rel);
+        if norm.is_empty() {
+            return false;
+        }
+        let mut tracked = false;
+        for c in &self.changes {
+            if Self::normalize_rel(&c.ws_rel) == norm {
+                if c.section == ChangeSection::Conflict {
+                    return false;
+                }
+                if c.tracked_in_head {
+                    tracked = true;
+                }
+            }
+        }
+        tracked
+    }
+
+    /// 指定のワークスペース相対パスが `checkout --` で作業ツリー変更のみ破棄可能か
+    /// （競合なし・未ステージ変更あり・未追跡でない）。
+    ///
+    /// VS Code のソース管理パネル「変更」セクションの破棄と同じく、インデックス（ステージ済み）
+    /// を基準に作業ツリーだけ戻すため、`MM` や `AM`（初期コミット前を含む）でも破棄可能となる。
+    pub fn can_discard_worktree_ws_rel(&self, ws_rel: &str) -> bool {
+        let norm = Self::normalize_rel(ws_rel);
+        if norm.is_empty() {
+            return false;
+        }
+        let mut unstaged_tracked = false;
+        for c in &self.changes {
+            if Self::normalize_rel(&c.ws_rel) == norm {
+                if c.section == ChangeSection::Conflict {
+                    return false;
+                }
+                if c.section == ChangeSection::Unstaged && c.kind != ChangeKind::Untracked {
+                    unstaged_tracked = true;
+                }
+            }
+        }
+        unstaged_tracked
+    }
 }
 
 fn slashed(c: char) -> char {
@@ -308,6 +480,7 @@ pub fn parse_status(
     let mut dirs: HashMap<String, DirStatus> = HashMap::new();
     let mut untracked_dirs: Vec<String> = Vec::new();
     let mut ignored_dirs: Vec<String> = Vec::new();
+    let mut changes: Vec<ChangeEntry> = Vec::new();
 
     // 出力上限で途中切断された末尾の非 NUL 終端断片は不完全パスを防ぐため捨てる。
     let effective = if truncated && !bytes.ends_with(&[0]) {
@@ -389,6 +562,77 @@ pub fn parse_status(
                 merge_file(&mut files, &ws_key, status);
             }
             propagate_ancestors(&mut dirs, &ws_key, dir);
+            let repo_rel = clean_rel_keep_case(raw_path);
+            if let Some(ws_rel_str) = strip_ws_prefix_keep_case(&repo_rel, &ws_prefix_folded)
+                && !ws_rel_str.is_empty()
+            {
+                let ws_rel = ws_rel_str.to_string();
+                if tag == b'u' {
+                    changes.push(ChangeEntry {
+                        section: ChangeSection::Conflict,
+                        kind: ChangeKind::Conflict,
+                        repo_rel,
+                        ws_rel,
+                        is_dir: false,
+                        tracked_in_head: false,
+                    });
+                } else {
+                    let tracked = !branch.initial && tag == b'1' && x != Some(b'A');
+                    let staged_kind = match x {
+                        Some(b'.') | None => None,
+                        Some(b'A') => Some(ChangeKind::Added),
+                        Some(b'D') => Some(ChangeKind::Deleted),
+                        Some(b'R' | b'C') => Some(ChangeKind::Renamed),
+                        Some(_) => Some(ChangeKind::Modified),
+                    };
+                    let unstaged_kind = match y {
+                        Some(b'.') | None => None,
+                        Some(b'D') => Some(ChangeKind::Deleted),
+                        Some(_) => Some(ChangeKind::Modified),
+                    };
+                    match (staged_kind, unstaged_kind) {
+                        (Some(sk), Some(uk)) => {
+                            changes.push(ChangeEntry {
+                                section: ChangeSection::Staged,
+                                kind: sk,
+                                repo_rel: repo_rel.clone(),
+                                ws_rel: ws_rel.clone(),
+                                is_dir: false,
+                                tracked_in_head: tracked,
+                            });
+                            changes.push(ChangeEntry {
+                                section: ChangeSection::Unstaged,
+                                kind: uk,
+                                repo_rel,
+                                ws_rel,
+                                is_dir: false,
+                                tracked_in_head: tracked,
+                            });
+                        }
+                        (Some(sk), None) => {
+                            changes.push(ChangeEntry {
+                                section: ChangeSection::Staged,
+                                kind: sk,
+                                repo_rel,
+                                ws_rel,
+                                is_dir: false,
+                                tracked_in_head: tracked,
+                            });
+                        }
+                        (None, Some(uk)) => {
+                            changes.push(ChangeEntry {
+                                section: ChangeSection::Unstaged,
+                                kind: uk,
+                                repo_rel,
+                                ws_rel,
+                                is_dir: false,
+                                tracked_in_head: tracked,
+                            });
+                        }
+                        (None, None) => {}
+                    }
+                }
+            }
         } else if let Some((raw_path, untracked)) = line
             .strip_prefix("? ")
             .map(|r| (r, true))
@@ -434,7 +678,27 @@ pub fn parse_status(
             }
             if untracked {
                 propagate_ancestors(&mut dirs, key, DirStatus::Changed);
+                let repo_rel = clean_rel_keep_case(raw_path);
+                if let Some(ws_rel_str) = strip_ws_prefix_keep_case(&repo_rel, &ws_prefix_folded)
+                    && !ws_rel_str.is_empty()
+                {
+                    let ws_rel = ws_rel_str.to_string();
+                    changes.push(ChangeEntry {
+                        section: ChangeSection::Unstaged,
+                        kind: ChangeKind::Untracked,
+                        repo_rel,
+                        ws_rel,
+                        is_dir,
+                        tracked_in_head: false,
+                    });
+                }
             }
+        }
+    }
+
+    if branch.initial {
+        for c in &mut changes {
+            c.tracked_in_head = false;
         }
     }
 
@@ -448,6 +712,7 @@ pub fn parse_status(
 
     sort_dedup(&mut untracked_dirs);
     sort_dedup(&mut ignored_dirs);
+    sort_changes(&mut changes);
 
     RepoStatus {
         repo_root,
@@ -459,6 +724,7 @@ pub fn parse_status(
         dirs,
         untracked_dirs,
         ignored_dirs,
+        changes,
         truncated,
     }
 }
@@ -494,6 +760,54 @@ fn sort_dedup(v: &mut Vec<String>) {
         }
     }
     *v = out;
+}
+
+/// 変更一覧を `(section, normalize_rel(&ws_rel))` 昇順へ安定整列する（空ならアロケーション無し）。
+fn sort_changes(changes: &mut Vec<ChangeEntry>) {
+    if changes.len() <= 1 {
+        return;
+    }
+    let mut keys: Vec<(ChangeSection, String)> = Vec::with_capacity(changes.len());
+    let mut out: Vec<ChangeEntry> = Vec::with_capacity(changes.len());
+    for entry in changes.drain(..) {
+        let key = (entry.section, RepoStatus::normalize_rel(&entry.ws_rel));
+        let idx = keys.partition_point(|k| k <= &key);
+        keys.insert(idx, key);
+        out.insert(idx, entry);
+    }
+    *changes = out;
+}
+
+/// `\` を `/` に正規化し先頭・末尾の `/` を除いた元の大小文字のパスを返す。
+fn clean_rel_keep_case(raw: &str) -> String {
+    let trimmed = raw.trim_matches(['/', '\\']);
+    let mut out = String::with_capacity(trimmed.len());
+    for c in trimmed.chars() {
+        out.push(slashed(c));
+    }
+    out
+}
+
+/// 元の大小文字を保った `repo_rel` から `ws_prefix_folded`（空または末尾 `/`・畳み込み済み）を
+/// 文字単位で大文字小文字非区別に除去し、ワークスペース相対パスを返す。
+fn strip_ws_prefix_keep_case<'a>(repo_rel: &'a str, ws_prefix_folded: &str) -> Option<&'a str> {
+    if ws_prefix_folded.is_empty() {
+        return Some(repo_rel);
+    }
+    let mut ri = repo_rel.char_indices();
+    for pc in ws_prefix_folded.chars() {
+        let (_, rc) = ri.next()?;
+        if fold(rc) != pc {
+            return None;
+        }
+    }
+    let rest_start = ri.next().map_or(repo_rel.len(), |(idx, _)| idx);
+    Some(&repo_rel[rest_start..])
+}
+
+/// 文字列全体を `search::fold` で大文字小文字畳み込みした文字列を返す。
+fn fold_str(s: &str) -> String {
+    s.chars().map(fold).collect()
 }
 
 /// 現在行（0 始まり）から次または前の変更ハンクの移動先行（0 始まり）を返す（末尾・先頭で循環）。
@@ -885,6 +1199,562 @@ fn hunk_kind_order(kind: HunkKind) -> u8 {
         HunkKind::Added => 1,
         HunkKind::Modified => 2,
     }
+}
+
+// ---- ユニファイド差分パース（単位 #22）--------------------------------------
+
+/// 4 MiB 上限到達時にユニファイド差分末尾へ付加する案内行。
+const DIFF_TRUNCATED_NOTICE: &str = "... (差分が大きいため 4 MiB で打ち切りました)";
+
+/// ユニファイド差分ファイルヘッダ行の接頭辞一覧。
+const DIFF_HEADER_PREFIXES: &[&[u8]] = &[
+    b"diff --git ",
+    b"index ",
+    b"--- ",
+    b"+++ ",
+    b"new file mode ",
+    b"deleted file mode ",
+    b"old mode ",
+    b"new mode ",
+    b"rename from ",
+    b"rename to ",
+    b"similarity index ",
+    b"copy from ",
+    b"copy to ",
+    b"\\ No newline at end of file",
+];
+
+/// ユニファイド差分タブの各行の種別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffLineKind {
+    Context,
+    Added,
+    Deleted,
+    Hunk,
+    Header,
+}
+
+/// [`parse_unified_diff`] の解析結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnifiedDiff {
+    Empty,
+    Binary,
+    Text {
+        text: String,
+        line_kinds: Vec<DiffLineKind>,
+        hunk_lines: Vec<usize>,
+        truncated: bool,
+    },
+}
+
+/// `git diff --unified=3` 等の出力をユニファイド差分表示用データへ変換する。
+///
+/// - 空または `\r`/`\n` のみの場合は [`UnifiedDiff::Empty`]。
+/// - NUL バイト混入・`Binary files ... differ`・`GIT binary patch` を含む場合は [`UnifiedDiff::Binary`]。
+/// - `\r\n` は `\n` へ正規化し、末尾の単独改行をトリムした単一の `String` と単一の `Vec<DiffLineKind>` で返す。
+/// - `truncated == true` の場合は末尾の不完全な UTF-8 バイト列を安全に切り捨て、末尾に打ち切り案内行（[`DiffLineKind::Header`]）を 1 行付加する。
+pub fn parse_unified_diff(bytes: &[u8], truncated: bool) -> UnifiedDiff {
+    if bytes.iter().all(|&b| b == b'\r' || b == b'\n') {
+        return UnifiedDiff::Empty;
+    }
+    if bytes.contains(&0) {
+        return UnifiedDiff::Binary;
+    }
+
+    let mut raw = if truncated {
+        trim_incomplete_utf8_tail(bytes)
+    } else {
+        bytes
+    };
+    if let Some(stripped) = raw.strip_suffix(b"\n") {
+        raw = stripped.strip_suffix(b"\r").unwrap_or(stripped);
+    }
+
+    let cap = raw.len()
+        + if truncated {
+            DIFF_TRUNCATED_NOTICE.len() + 1
+        } else {
+            0
+        };
+    let mut text = String::with_capacity(cap);
+    let mut line_kinds = Vec::new();
+    let mut hunk_lines = Vec::new();
+
+    if !raw.is_empty() {
+        for (idx, raw_line) in raw.split(|&b| b == b'\n').enumerate() {
+            let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+            if is_binary_diff_line(line) {
+                return UnifiedDiff::Binary;
+            }
+            let kind = classify_diff_line(line);
+            if kind == DiffLineKind::Hunk {
+                hunk_lines.push(idx);
+            }
+            line_kinds.push(kind);
+            if idx > 0 {
+                text.push('\n');
+            }
+            match std::str::from_utf8(line) {
+                Ok(s) => text.push_str(s),
+                Err(_) => text.push_str(&String::from_utf8_lossy(line)),
+            }
+        }
+    }
+
+    if truncated {
+        if !line_kinds.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(DIFF_TRUNCATED_NOTICE);
+        line_kinds.push(DiffLineKind::Header);
+    }
+
+    UnifiedDiff::Text {
+        text,
+        line_kinds,
+        hunk_lines,
+        truncated,
+    }
+}
+
+/// 昇順の行番号列から `cur_line` より後の最初（`next == true`）または前の最後（`next == false`）を返す（端では循環）。
+pub fn jump_line_list(lines: &[usize], cur_line: usize, next: bool) -> Option<usize> {
+    if lines.is_empty() {
+        return None;
+    }
+    if next {
+        let idx = lines.partition_point(|&l| l <= cur_line);
+        Some(lines[if idx < lines.len() { idx } else { 0 }])
+    } else {
+        let idx = lines.partition_point(|&l| l < cur_line);
+        Some(lines[if idx > 0 { idx - 1 } else { lines.len() - 1 }])
+    }
+}
+
+fn is_binary_diff_line(line: &[u8]) -> bool {
+    (line.starts_with(b"Binary files ") && line.ends_with(b" differ"))
+        || line == b"GIT binary patch"
+}
+
+fn classify_diff_line(line: &[u8]) -> DiffLineKind {
+    if line.starts_with(b"@@ ") && line[3..].windows(3).any(|w| w == b" @@") {
+        return DiffLineKind::Hunk;
+    }
+    if DIFF_HEADER_PREFIXES.iter().any(|&p| line.starts_with(p)) {
+        return DiffLineKind::Header;
+    }
+    match line.first() {
+        Some(b'+') => DiffLineKind::Added,
+        Some(b'-') => DiffLineKind::Deleted,
+        _ => DiffLineKind::Context,
+    }
+}
+
+fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
+    let len = bytes.len();
+    let start = len.saturating_sub(4);
+    let tail = &bytes[start..];
+    if let Some(rel) = tail.iter().rposition(|&b| (b & 0b1100_0000) != 0b1000_0000) {
+        let lead_pos = start + rel;
+        let lead = bytes[lead_pos];
+        let expected_len = if lead < 0x80 {
+            1
+        } else if lead & 0b1110_0000 == 0b1100_0000 {
+            2
+        } else if lead & 0b1111_0000 == 0b1110_0000 {
+            3
+        } else if lead & 0b1111_1000 == 0b1111_0000 {
+            4
+        } else {
+            return bytes;
+        };
+        if len - lead_pos < expected_len {
+            return &bytes[..lead_pos];
+        }
+    }
+    bytes
+}
+
+// ---- マージコンフリクト検出・移動・簡易解決（単位 #22）------------------------
+
+/// ファイル内の 1 つの有効なマージコンフリクト領域（0 始まり行番号）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConflictBlock {
+    pub start_line: usize,
+    pub base_line: Option<usize>,
+    pub sep_line: usize,
+    pub end_line: usize,
+}
+
+/// コンフリクト簡易解決の採用種別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictChoice {
+    Current,
+    Incoming,
+    Both,
+}
+
+/// エディタ描画時に 1 行の背景色を決定するためのコンフリクト行分類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictRowKind {
+    Marker,
+    Current,
+    Base,
+    Incoming,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConflictMarker {
+    Start,
+    Base,
+    Sep,
+    End,
+}
+
+/// 1 行が 4 種のコンフリクトマーカー（`<<<<<<<` / `|||||||` / `=======` / `>>>>>>>`）のいずれかに該当するか判定する。
+///
+/// 末尾の `\r`/`\n` を除いた文字列で判定するため、`Buffer` の生行スライスを渡してもそのまま判定できる。
+pub fn line_might_be_conflict_marker(line: &str) -> bool {
+    classify_conflict_marker_bytes(line.as_bytes()).is_some()
+}
+
+/// バッファ全行を線形走査し、有効に閉じたマージコンフリクト領域を昇順で収集する。
+///
+/// 先頭バイトが `<` / `|` / `=` / `>` でない行および 7 バイト未満の行は高速スキップする。
+pub fn scan_conflicts(buffer: &Buffer) -> Vec<ConflictBlock> {
+    enum State {
+        Idle,
+        InCurrent {
+            start: usize,
+        },
+        InBase {
+            start: usize,
+            base: usize,
+        },
+        InIncoming {
+            start: usize,
+            base: Option<usize>,
+            sep: usize,
+        },
+    }
+
+    let mut blocks = Vec::new();
+    let mut state = State::Idle;
+    let total = buffer.line_count();
+
+    for line in 0..total {
+        let Some(marker) = classify_buffer_line(buffer, line) else {
+            continue;
+        };
+        match (state, marker) {
+            (_, ConflictMarker::Start) => {
+                state = State::InCurrent { start: line };
+            }
+            (State::InCurrent { start }, ConflictMarker::Base) => {
+                state = State::InBase { start, base: line };
+            }
+            (State::InCurrent { start }, ConflictMarker::Sep) => {
+                state = State::InIncoming {
+                    start,
+                    base: None,
+                    sep: line,
+                };
+            }
+            (State::InBase { start, base }, ConflictMarker::Sep) => {
+                state = State::InIncoming {
+                    start,
+                    base: Some(base),
+                    sep: line,
+                };
+            }
+            (State::InIncoming { start, base, sep }, ConflictMarker::End) => {
+                blocks.push(ConflictBlock {
+                    start_line: start,
+                    base_line: base,
+                    sep_line: sep,
+                    end_line: line,
+                });
+                state = State::Idle;
+            }
+            (s, _) => {
+                state = s;
+            }
+        }
+    }
+
+    blocks
+}
+
+/// 昇順の `blocks` から `line` を含むコンフリクトブロックを二分探索（O(log K)）で返す。
+pub fn conflict_at_line(blocks: &[ConflictBlock], line: usize) -> Option<&ConflictBlock> {
+    let idx = blocks.partition_point(|b| b.end_line < line);
+    blocks
+        .get(idx)
+        .filter(|b| b.start_line <= line && line <= b.end_line)
+}
+
+/// 昇順の `blocks` から `line` の背景強調種別を二分探索（O(log K)）で返す。
+pub fn conflict_row_kind(blocks: &[ConflictBlock], line: usize) -> Option<ConflictRowKind> {
+    let b = conflict_at_line(blocks, line)?;
+    if line == b.start_line || b.base_line == Some(line) || line == b.sep_line || line == b.end_line
+    {
+        Some(ConflictRowKind::Marker)
+    } else if let Some(base) = b.base_line {
+        if line < base {
+            Some(ConflictRowKind::Current)
+        } else if line < b.sep_line {
+            Some(ConflictRowKind::Base)
+        } else {
+            Some(ConflictRowKind::Incoming)
+        }
+    } else if line < b.sep_line {
+        Some(ConflictRowKind::Current)
+    } else {
+        Some(ConflictRowKind::Incoming)
+    }
+}
+
+/// `blocks` の各開始行（`start_line`）に対し、`cur_line` から前後循環移動する。
+pub fn jump_conflict(blocks: &[ConflictBlock], cur_line: usize, next: bool) -> Option<usize> {
+    if blocks.is_empty() {
+        return None;
+    }
+    if next {
+        let idx = blocks.partition_point(|b| b.start_line <= cur_line);
+        Some(blocks[if idx < blocks.len() { idx } else { 0 }].start_line)
+    } else {
+        let idx = blocks.partition_point(|b| b.start_line < cur_line);
+        Some(blocks[if idx > 0 { idx - 1 } else { blocks.len() - 1 }].start_line)
+    }
+}
+
+/// コンフリクトブロックの簡易解決に必要な置換範囲（UTF-8 バイトオフセット `(start, end)`）と置換後文字列を計算する。
+///
+/// 元の各行の改行コード（LF / CRLF）をそのまま維持し、`end_line` が最終行かつ末尾改行なしの場合は
+/// 非空置換では末尾改行 1 つを除去、空置換かつ `start_line > 0` では直前行の末尾改行も含めて削除する。
+pub fn resolve_conflict_edit(
+    buffer: &Buffer,
+    block: &ConflictBlock,
+    choice: ConflictChoice,
+) -> (usize, usize, String) {
+    let total_lines = buffer.line_count();
+    let mut start = buffer.line_start(block.start_line);
+    let at_eof_no_eol = block.end_line + 1 >= total_lines;
+    let end = if at_eof_no_eol {
+        buffer.len()
+    } else {
+        buffer.line_start(block.end_line + 1)
+    };
+
+    let cur_from = block.start_line + 1;
+    let cur_to = block.base_line.unwrap_or(block.sep_line);
+    let inc_from = block.sep_line + 1;
+    let inc_to = block.end_line;
+
+    let mut replacement = match choice {
+        ConflictChoice::Current => extract_line_range(buffer, cur_from, cur_to),
+        ConflictChoice::Incoming => extract_line_range(buffer, inc_from, inc_to),
+        ConflictChoice::Both => {
+            let mut out = extract_line_range(buffer, cur_from, cur_to);
+            if inc_from < inc_to && inc_to < total_lines {
+                let s = buffer.line_start(inc_from);
+                let e = buffer.line_start(inc_to);
+                out.push_str(&buffer.text_range(s..e));
+            }
+            out
+        }
+    };
+
+    if at_eof_no_eol {
+        if replacement.is_empty() {
+            if block.start_line > 0 {
+                start = buffer.line_end(block.start_line - 1);
+            }
+        } else if replacement.ends_with("\r\n") {
+            replacement.truncate(replacement.len() - 2);
+        } else if replacement.ends_with('\n') {
+            replacement.truncate(replacement.len() - 1);
+        }
+    }
+
+    (start, end, replacement)
+}
+
+fn extract_line_range(buffer: &Buffer, from_line: usize, to_line: usize) -> String {
+    if from_line >= to_line || to_line >= buffer.line_count() {
+        return String::new();
+    }
+    let s = buffer.line_start(from_line);
+    let e = buffer.line_start(to_line);
+    buffer.text_range(s..e)
+}
+
+fn strip_eol_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&last) = bytes.last() {
+        if last == b'\r' || last == b'\n' {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn classify_conflict_marker_bytes(raw: &[u8]) -> Option<ConflictMarker> {
+    let bytes = strip_eol_bytes(raw);
+    if bytes.len() < 7 {
+        return None;
+    }
+    let first = bytes[0];
+    let marker = match first {
+        b'<' => ConflictMarker::Start,
+        b'|' => ConflictMarker::Base,
+        b'=' => ConflictMarker::Sep,
+        b'>' => ConflictMarker::End,
+        _ => return None,
+    };
+    if bytes[..7].iter().any(|&b| b != first) {
+        return None;
+    }
+    match marker {
+        ConflictMarker::Sep => (bytes.len() == 7).then_some(marker),
+        _ => (bytes.len() == 7 || matches!(bytes[7], b' ' | b'\t')).then_some(marker),
+    }
+}
+
+fn classify_buffer_line(buffer: &Buffer, line: usize) -> Option<ConflictMarker> {
+    let slice = buffer.line_text(line);
+    let len = slice.len_bytes();
+    if len < 7 {
+        return None;
+    }
+    let first = slice.byte(0);
+    if !matches!(first, b'<' | b'|' | b'=' | b'>') {
+        return None;
+    }
+    if let Some(s) = slice.as_str() {
+        return classify_conflict_marker_bytes(s.as_bytes());
+    }
+    // チャンク境界を跨ぐ行でもアロケーションなしで先頭 7〜8 バイトと末尾改行のみ検査する。
+    let marker = match first {
+        b'<' => ConflictMarker::Start,
+        b'|' => ConflictMarker::Base,
+        b'=' => ConflictMarker::Sep,
+        _ => ConflictMarker::End,
+    };
+    let mut iter = slice.bytes();
+    for _ in 0..7 {
+        if iter.next() != Some(first) {
+            return None;
+        }
+    }
+    match marker {
+        ConflictMarker::Sep => iter.all(|b| b == b'\r' || b == b'\n').then_some(marker),
+        _ => match iter.next() {
+            None | Some(b' ' | b'\t') => Some(marker),
+            Some(b'\r' | b'\n') => iter.all(|b| b == b'\r' || b == b'\n').then_some(marker),
+            _ => None,
+        },
+    }
+}
+
+// ---- ブランチ一覧解析・検証・絞り込み・コミット検証（単位 #23）--------------
+
+/// ローカルブランチ 1 件の情報（`git for-each-ref` 由来）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchItem {
+    pub name: String,
+    pub current: bool,
+}
+
+/// `git for-each-ref --format=%(HEAD)%09%(refname:short) refs/heads` の標準出力を解析する。
+///
+/// `current == true` を先頭に、残りを大文字小文字非区別（`search::fold`）昇順・同順は元の名前辞書順で整列する。
+pub fn parse_branches(bytes: &[u8]) -> Vec<BranchItem> {
+    let mut out: Vec<BranchItem> = Vec::new();
+    let mut keys: Vec<(bool, String)> = Vec::new();
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        let line_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line_bytes.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(line_bytes);
+        let Some((head_mark, name)) = line.split_once('\t') else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let item = BranchItem {
+            name: name.to_string(),
+            current: head_mark == "*",
+        };
+        let key = (!item.current, fold_str(&item.name));
+        let mut pos =
+            keys.partition_point(|(not_cur, f)| (*not_cur, f.as_str()) < (key.0, key.1.as_str()));
+        while pos < keys.len() && keys[pos] == key && out[pos].name <= item.name {
+            pos += 1;
+        }
+        keys.insert(pos, key);
+        out.insert(pos, item);
+    }
+    out
+}
+
+/// ローカルブランチ名として妥当か検証する（`git check-ref-format --branch` 準拠＋オプションインジェクション防止）。
+pub fn validate_branch_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > 255
+        || name == "@"
+        || name.starts_with('-')
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || name.contains("..")
+        || name.contains("@{")
+        || name.contains("//")
+    {
+        return false;
+    }
+    if name.chars().any(|c| {
+        c < '\x20'
+            || c == '\x7f'
+            || c.is_whitespace()
+            || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+    }) {
+        return false;
+    }
+    name.split('/')
+        .all(|comp| !comp.is_empty() && !comp.starts_with('.') && !comp.ends_with(".lock"))
+}
+
+/// `branches` を大文字小文字非区別（`search::fold`）部分一致で絞り込み、該当添字列を返す。
+pub fn filter_branches(branches: &[BranchItem], query: &str) -> Vec<usize> {
+    if query.is_empty() {
+        return (0..branches.len()).collect();
+    }
+    let needle = fold_str(query);
+    branches
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| fold_str(&b.name).contains(&needle))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// コミットメッセージ（1 行、最大 500 文字）を検証・正規化する。
+///
+/// `\0` / `\r` / `\n` を含む・前後空白除去後に空・500 文字超の場合は `None` を返す。
+pub fn validate_commit_message(raw: &str) -> Option<String> {
+    if raw.contains(['\0', '\r', '\n']) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 500 {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 #[cfg(test)]
@@ -1727,5 +2597,1196 @@ mod tests {
         );
         let st_init = status_of(init_raw.as_bytes());
         assert!(!st_init.needs_diff("src/add.rs"));
+    }
+
+    // ---- ユニファイド差分パース単体テスト（UD01〜UD08）------------------------
+
+    #[test]
+    fn ud01_empty_and_newlines_only() {
+        let cases: &[(&str, &[u8])] = &[
+            ("empty", b""),
+            ("single lf", b"\n"),
+            ("crlf only", b"\r\n\r\n"),
+            ("mixed cr lf", b"\r\n\n\r"),
+        ];
+        for &(label, raw) in cases {
+            assert_eq!(
+                parse_unified_diff(raw, false),
+                UnifiedDiff::Empty,
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn ud02_standard_unified_diff_headers_and_two_hunks() {
+        let raw = concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "old mode 100644\n",
+            "new mode 100755\n",
+            "index 1111111..2222222\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,3 +1,4 @@ fn first()\n",
+            " ctx1\n",
+            "-old1\n",
+            "+new1\n",
+            "+new2\n",
+            "@@ -10,2 +11,2 @@ fn second()\n",
+            "-old2\n",
+            "+new3\n",
+            "\\ No newline at end of file\n",
+        );
+        let parsed = parse_unified_diff(raw.as_bytes(), false);
+        let UnifiedDiff::Text {
+            text,
+            line_kinds,
+            hunk_lines,
+            truncated,
+        } = parsed
+        else {
+            panic!("expected UnifiedDiff::Text");
+        };
+        assert!(!truncated);
+        assert!(!text.ends_with('\n'), "trailing single LF must be trimmed");
+        assert_eq!(
+            line_kinds,
+            vec![
+                DiffLineKind::Header,  // 0: diff --git
+                DiffLineKind::Header,  // 1: old mode
+                DiffLineKind::Header,  // 2: new mode
+                DiffLineKind::Header,  // 3: index
+                DiffLineKind::Header,  // 4: --- a/src/lib.rs
+                DiffLineKind::Header,  // 5: +++ b/src/lib.rs
+                DiffLineKind::Hunk,    // 6: @@ -1,3 +1,4 @@
+                DiffLineKind::Context, // 7:  ctx1
+                DiffLineKind::Deleted, // 8: -old1
+                DiffLineKind::Added,   // 9: +new1
+                DiffLineKind::Added,   // 10: +new2
+                DiffLineKind::Hunk,    // 11: @@ -10,2 +11,2 @@
+                DiffLineKind::Deleted, // 12: -old2
+                DiffLineKind::Added,   // 13: +new3
+                DiffLineKind::Header,  // 14: \ No newline at end of file
+            ]
+        );
+        assert_eq!(hunk_lines, vec![6, 11]);
+        let buf = Buffer::from_text(&text, crate::buffer::Eol::Lf);
+        assert_eq!(buf.line_count(), line_kinds.len());
+    }
+
+    #[test]
+    fn ud03_header_vs_body_plus_minus_and_meta_headers() {
+        let raw = concat!(
+            "diff --git a/old.rs b/new.rs\n",
+            "similarity index 90%\n",
+            "rename from old.rs\n",
+            "rename to new.rs\n",
+            "new file mode 100644\n",
+            "deleted file mode 100644\n",
+            "copy from a.rs\n",
+            "copy to b.rs\n",
+            "--- a/old.rs\n",
+            "+++ b/new.rs\n",
+            "@@ -1,3 +1,3 @@\n",
+            "---body_no_space\n",
+            "+++body_no_space\n",
+            "--two_minus\n",
+            "++two_plus\n",
+            "-\n",
+            "+\n",
+            " context\n",
+        );
+        let UnifiedDiff::Text {
+            line_kinds,
+            hunk_lines,
+            ..
+        } = parse_unified_diff(raw.as_bytes(), false)
+        else {
+            panic!("expected UnifiedDiff::Text");
+        };
+        assert_eq!(
+            line_kinds,
+            vec![
+                DiffLineKind::Header,  // diff --git
+                DiffLineKind::Header,  // similarity index
+                DiffLineKind::Header,  // rename from
+                DiffLineKind::Header,  // rename to
+                DiffLineKind::Header,  // new file mode
+                DiffLineKind::Header,  // deleted file mode
+                DiffLineKind::Header,  // copy from
+                DiffLineKind::Header,  // copy to
+                DiffLineKind::Header,  // --- a/old.rs
+                DiffLineKind::Header,  // +++ b/new.rs
+                DiffLineKind::Hunk,    // @@ -1,3 +1,3 @@
+                DiffLineKind::Deleted, // ---body_no_space
+                DiffLineKind::Added,   // +++body_no_space
+                DiffLineKind::Deleted, // --two_minus
+                DiffLineKind::Added,   // ++two_plus
+                DiffLineKind::Deleted, // -
+                DiffLineKind::Added,   // +
+                DiffLineKind::Context, //  context
+            ]
+        );
+        assert_eq!(hunk_lines, vec![10]);
+    }
+
+    #[test]
+    fn ud04_and_ud05_binary_detection() {
+        let cases: &[(&str, &[u8])] = &[
+            (
+                "UD04 Binary files differ",
+                b"diff --git a/img.png b/img.png\nindex 111..222 100644\nBinary files a/img.png and b/img.png differ\n",
+            ),
+            (
+                "UD04 Binary files differ CRLF",
+                b"diff --git a/a.bin b/a.bin\r\nBinary files a/a.bin and b/a.bin differ\r\n",
+            ),
+            (
+                "UD04 GIT binary patch",
+                b"diff --git a/a.bin b/a.bin\nGIT binary patch\nliteral 4\n",
+            ),
+            ("UD05 NUL byte in diff", b"@@ -1 +1 @@\n+abc\0def\n"),
+            ("UD05 single NUL", b"\0"),
+        ];
+        for &(label, raw) in cases {
+            assert_eq!(
+                parse_unified_diff(raw, false),
+                UnifiedDiff::Binary,
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn ud06_truncated_incomplete_utf8_tail_and_notice() {
+        // 3 バイト文字「あ」(E3 81 82) の末尾 1 バイト欠損
+        let mut raw = b"@@ -1 +1 @@\n+\xE3\x81\x82".to_vec();
+        raw.extend_from_slice(&[0xE3, 0x81]);
+        let UnifiedDiff::Text {
+            text,
+            line_kinds,
+            hunk_lines,
+            truncated,
+        } = parse_unified_diff(&raw, true)
+        else {
+            panic!("expected UnifiedDiff::Text");
+        };
+        assert!(truncated);
+        assert_eq!(text, format!("@@ -1 +1 @@\n+あ\n{DIFF_TRUNCATED_NOTICE}"));
+        assert_eq!(
+            line_kinds,
+            vec![
+                DiffLineKind::Hunk,
+                DiffLineKind::Added,
+                DiffLineKind::Header,
+            ]
+        );
+        assert_eq!(hunk_lines, vec![0]);
+
+        // 4 バイト絵文字 (F0 9F 98 80) の先頭 2 バイトのみ・末尾改行なし
+        let mut raw4 = b"+ok".to_vec();
+        raw4.extend_from_slice(&[0xF0, 0x9F]);
+        let UnifiedDiff::Text {
+            text: text4,
+            line_kinds: kinds4,
+            truncated: trunc4,
+            ..
+        } = parse_unified_diff(&raw4, true)
+        else {
+            panic!("expected UnifiedDiff::Text");
+        };
+        assert!(trunc4);
+        assert_eq!(text4, format!("+ok\n{DIFF_TRUNCATED_NOTICE}"));
+        assert_eq!(kinds4, vec![DiffLineKind::Added, DiffLineKind::Header]);
+
+        // 末尾が完全な改行で打ち切られた場合も余分な空行を挟まない
+        let UnifiedDiff::Text {
+            text: text_nl,
+            line_kinds: kinds_nl,
+            ..
+        } = parse_unified_diff(b"+line\n", true)
+        else {
+            panic!("expected UnifiedDiff::Text");
+        };
+        assert_eq!(text_nl, format!("+line\n{DIFF_TRUNCATED_NOTICE}"));
+        assert_eq!(kinds_nl, vec![DiffLineKind::Added, DiffLineKind::Header]);
+
+        // 不完全 UTF-8 バイト列のみでもパニックせず案内行 1 行になる
+        let UnifiedDiff::Text {
+            text: text_only_bad,
+            line_kinds: kinds_only_bad,
+            ..
+        } = parse_unified_diff(&[0xE3, 0x81], true)
+        else {
+            panic!("expected UnifiedDiff::Text");
+        };
+        assert_eq!(text_only_bad, DIFF_TRUNCATED_NOTICE);
+        assert_eq!(kinds_only_bad, vec![DiffLineKind::Header]);
+    }
+
+    #[test]
+    fn ud07_crlf_normalization() {
+        let raw = b"diff --git a/x b/x\r\n@@ -1,2 +1,2 @@\r\n-old\r\n+new\r\n ctx\n";
+        let UnifiedDiff::Text {
+            text,
+            line_kinds,
+            hunk_lines,
+            truncated,
+        } = parse_unified_diff(raw, false)
+        else {
+            panic!("expected UnifiedDiff::Text");
+        };
+        assert!(!truncated);
+        assert!(!text.contains('\r'));
+        assert_eq!(
+            text,
+            "diff --git a/x b/x\n@@ -1,2 +1,2 @@\n-old\n+new\n ctx"
+        );
+        assert_eq!(
+            line_kinds,
+            vec![
+                DiffLineKind::Header,
+                DiffLineKind::Hunk,
+                DiffLineKind::Deleted,
+                DiffLineKind::Added,
+                DiffLineKind::Context,
+            ]
+        );
+        assert_eq!(hunk_lines, vec![1]);
+        assert_eq!(
+            Buffer::from_text(&text, crate::buffer::Eol::Lf).line_count(),
+            line_kinds.len()
+        );
+    }
+
+    #[test]
+    fn ud08_jump_line_list_forward_backward_wrap_empty_single() {
+        assert_eq!(jump_line_list(&[], 0, true), None);
+        assert_eq!(jump_line_list(&[], 0, false), None);
+
+        let single = [7usize];
+        for (cur, next, want) in [
+            (0, true, Some(7)),
+            (7, true, Some(7)),
+            (12, true, Some(7)),
+            (0, false, Some(7)),
+            (7, false, Some(7)),
+            (12, false, Some(7)),
+        ] {
+            assert_eq!(jump_line_list(&single, cur, next), want);
+        }
+
+        let lines = [2usize, 10, 25];
+        let cases: &[(usize, bool, Option<usize>)] = &[
+            (0, true, Some(2)),
+            (2, true, Some(10)),
+            (5, true, Some(10)),
+            (10, true, Some(25)),
+            (25, true, Some(2)),
+            (99, true, Some(2)),
+            (99, false, Some(25)),
+            (25, false, Some(10)),
+            (15, false, Some(10)),
+            (10, false, Some(2)),
+            (2, false, Some(25)),
+            (0, false, Some(25)),
+        ];
+        for &(cur, next, want) in cases {
+            assert_eq!(
+                jump_line_list(&lines, cur, next),
+                want,
+                "cur={cur}, next={next}"
+            );
+        }
+    }
+
+    // ---- コンフリクト検出・移動・解決単体テスト（CF01〜CF12, CF14）-----------
+
+    fn buf_lf(s: &str) -> Buffer {
+        Buffer::from_text(s, crate::buffer::Eol::Lf)
+    }
+
+    fn apply_resolve(text: &str, block_idx: usize, choice: ConflictChoice) -> String {
+        let mut buf = buf_lf(text);
+        let blocks = scan_conflicts(&buf);
+        let (start, end, rep) = resolve_conflict_edit(&buf, &blocks[block_idx], choice);
+        buf.replace(start..end, &rep);
+        buf.text_range(0..buf.len())
+    }
+
+    #[test]
+    fn cf01_no_conflicts() {
+        for text in ["", "hello\nworld\n", "line1\r\nline2\r\n"] {
+            let buf = buf_lf(text);
+            let blocks = scan_conflicts(&buf);
+            assert!(blocks.is_empty());
+            assert_eq!(conflict_at_line(&blocks, 0), None);
+            assert_eq!(conflict_row_kind(&blocks, 0), None);
+            assert_eq!(jump_conflict(&blocks, 0, true), None);
+            assert_eq!(jump_conflict(&blocks, 0, false), None);
+        }
+    }
+
+    #[test]
+    fn cf02_standard_two_way_conflict() {
+        let text = "top\n<<<<<<< HEAD\na\nb\n=======\nc\n>>>>>>> feat\nbot\n";
+        let buf = buf_lf(text);
+        let blocks = scan_conflicts(&buf);
+        assert_eq!(
+            blocks,
+            vec![ConflictBlock {
+                start_line: 1,
+                base_line: None,
+                sep_line: 4,
+                end_line: 6,
+            }]
+        );
+        let expected_kinds = [
+            None,                            // 0: top
+            Some(ConflictRowKind::Marker),   // 1: <<<<<<< HEAD
+            Some(ConflictRowKind::Current),  // 2: a
+            Some(ConflictRowKind::Current),  // 3: b
+            Some(ConflictRowKind::Marker),   // 4: =======
+            Some(ConflictRowKind::Incoming), // 5: c
+            Some(ConflictRowKind::Marker),   // 6: >>>>>>> feat
+            None,                            // 7: bot
+        ];
+        for (line, want) in expected_kinds.into_iter().enumerate() {
+            assert_eq!(conflict_row_kind(&blocks, line), want, "line {line}");
+            assert_eq!(conflict_at_line(&blocks, line).is_some(), want.is_some());
+        }
+    }
+
+    #[test]
+    fn cf03_diff3_conflict() {
+        let text = concat!(
+            "<<<<<<< HEAD\n",
+            "ours\n",
+            "||||||| merged common ancestors\n",
+            "base1\n",
+            "base2\n",
+            "=======\n",
+            "theirs\n",
+            ">>>>>>> branch\n",
+        );
+        let buf = buf_lf(text);
+        let blocks = scan_conflicts(&buf);
+        assert_eq!(
+            blocks,
+            vec![ConflictBlock {
+                start_line: 0,
+                base_line: Some(2),
+                sep_line: 5,
+                end_line: 7,
+            }]
+        );
+        let expected = [
+            Some(ConflictRowKind::Marker),   // 0
+            Some(ConflictRowKind::Current),  // 1
+            Some(ConflictRowKind::Marker),   // 2
+            Some(ConflictRowKind::Base),     // 3
+            Some(ConflictRowKind::Base),     // 4
+            Some(ConflictRowKind::Marker),   // 5
+            Some(ConflictRowKind::Incoming), // 6
+            Some(ConflictRowKind::Marker),   // 7
+            None,                            // 8
+        ];
+        for (line, want) in expected.into_iter().enumerate() {
+            assert_eq!(conflict_row_kind(&blocks, line), want, "line {line}");
+        }
+    }
+
+    #[test]
+    fn cf04_multiple_conflicts_and_jump_wrap() {
+        let text = concat!(
+            "line0\n",        // 0
+            "<<<<<<< A\n",    // 1
+            "a1\n",           // 2
+            "=======\n",      // 3
+            "b1\n",           // 4
+            ">>>>>>> B\n",    // 5
+            "mid\n",          // 6
+            "<<<<<<< C\n",    // 7
+            "c1\n",           // 8
+            "||||||| base\n", // 9
+            "o1\n",           // 10
+            "=======\n",      // 11
+            "d1\n",           // 12
+            ">>>>>>> D\n",    // 13
+        );
+        let buf = buf_lf(text);
+        let blocks = scan_conflicts(&buf);
+        assert_eq!(blocks.len(), 2);
+        assert!(blocks[0].end_line < blocks[1].start_line);
+        assert_eq!(conflict_at_line(&blocks, 3), Some(&blocks[0]));
+        assert_eq!(conflict_at_line(&blocks, 6), None);
+        assert_eq!(conflict_at_line(&blocks, 10), Some(&blocks[1]));
+
+        let jump_cases: &[(usize, bool, Option<usize>)] = &[
+            (0, true, Some(1)),
+            (1, true, Some(7)),
+            (4, true, Some(7)),
+            (7, true, Some(1)),
+            (13, true, Some(1)),
+            (13, false, Some(7)),
+            (8, false, Some(7)),
+            (7, false, Some(1)),
+            (5, false, Some(1)),
+            (1, false, Some(7)),
+            (0, false, Some(7)),
+        ];
+        for &(cur, next, want) in jump_cases {
+            assert_eq!(
+                jump_conflict(&blocks, cur, next),
+                want,
+                "cur={cur}, next={next}"
+            );
+        }
+    }
+
+    #[test]
+    fn cf05_unclosed_conflicts_ignored() {
+        let cases = [
+            "<<<<<<< HEAD\na\n=======\nb\n",
+            "<<<<<<< HEAD\na\n",
+            "<<<<<<< HEAD\na\n||||||| base\nb\n",
+            "=======\nb\n>>>>>>> feat\n",
+            ">>>>>>> feat\n",
+        ];
+        for text in cases {
+            assert!(scan_conflicts(&buf_lf(text)).is_empty(), "text={text:?}");
+        }
+    }
+
+    #[test]
+    fn cf06_unclosed_followed_by_valid_conflict() {
+        // InCurrent / InBase / InIncoming の各状態から新しい <<<<<<< で再開するケース
+        let cases: &[(&str, &str, ConflictBlock)] = &[
+            (
+                "restart from InCurrent",
+                "<<<<<<< orphan\na\n<<<<<<< real\nc\n=======\ni\n>>>>>>> end\n",
+                ConflictBlock {
+                    start_line: 2,
+                    base_line: None,
+                    sep_line: 4,
+                    end_line: 6,
+                },
+            ),
+            (
+                "restart from InBase",
+                "<<<<<<< orphan\n||||||| b\n<<<<<<< real\nc\n=======\ni\n>>>>>>> end\n",
+                ConflictBlock {
+                    start_line: 2,
+                    base_line: None,
+                    sep_line: 4,
+                    end_line: 6,
+                },
+            ),
+            (
+                "restart from InIncoming",
+                "<<<<<<< orphan\na\n=======\nb\n<<<<<<< real\nc\n||||||| base\no\n=======\ni\n>>>>>>> end\n",
+                ConflictBlock {
+                    start_line: 4,
+                    base_line: Some(6),
+                    sep_line: 8,
+                    end_line: 10,
+                },
+            ),
+        ];
+        for (label, text, expected) in cases {
+            assert_eq!(scan_conflicts(&buf_lf(text)), vec![*expected], "{label}");
+        }
+    }
+
+    #[test]
+    fn cf07_indented_inline_and_nonstandard_markers_not_detected() {
+        let cases = [
+            "  <<<<<<< HEAD\na\n  =======\nb\n  >>>>>>> feat\n",
+            "foo <<<<<<< HEAD\na\n=======\nb\n>>>>>>> feat\n",
+            "<<<<<<<< HEAD\na\n=======\nb\n>>>>>>> feat\n",
+            "<<<<<<<HEAD\na\n=======\nb\n>>>>>>> feat\n",
+            "<<<<<<< HEAD\na\n======= \nb\n>>>>>>> feat\n",
+            "<<<<<<< HEAD\na\n========\nb\n>>>>>>> feat\n",
+            "<<<<<<< HEAD\na\n=======\nb\n>>>>>>>feat\n",
+            "<<<<<<< HEAD\na\n=======\nb\n>>>>>>>> feat\n",
+        ];
+        for text in cases {
+            assert!(scan_conflicts(&buf_lf(text)).is_empty(), "text={text:?}");
+        }
+    }
+
+    #[test]
+    fn cf08_resolve_lf_and_multibyte_utf8() {
+        let text = "先頭\n<<<<<<< HEAD\n現在1\n現在2\n=======\n取込🎉\n>>>>>>> feat\n末尾\n";
+        let cases = [
+            (ConflictChoice::Current, "先頭\n現在1\n現在2\n末尾\n"),
+            (ConflictChoice::Incoming, "先頭\n取込🎉\n末尾\n"),
+            (ConflictChoice::Both, "先頭\n現在1\n現在2\n取込🎉\n末尾\n"),
+        ];
+        for (choice, want) in cases {
+            assert_eq!(apply_resolve(text, 0, choice), want, "{choice:?}");
+        }
+    }
+
+    #[test]
+    fn cf09_resolve_preserves_crlf() {
+        let text = "top\r\n<<<<<<< HEAD\r\nc1\r\nc2\r\n=======\r\ni1\r\n>>>>>>> feat\r\nbot\r\n";
+        let cases = [
+            (ConflictChoice::Current, "top\r\nc1\r\nc2\r\nbot\r\n"),
+            (ConflictChoice::Incoming, "top\r\ni1\r\nbot\r\n"),
+            (ConflictChoice::Both, "top\r\nc1\r\nc2\r\ni1\r\nbot\r\n"),
+        ];
+        for (choice, want) in cases {
+            assert_eq!(apply_resolve(text, 0, choice), want, "{choice:?}");
+        }
+    }
+
+    #[test]
+    fn cf10_resolve_diff3_strips_base_in_all_choices() {
+        let text_lf = concat!(
+            "a\n",
+            "<<<<<<< HEAD\n",
+            "ours\n",
+            "||||||| base\n",
+            "orig1\n",
+            "orig2\n",
+            "=======\n",
+            "theirs\n",
+            ">>>>>>> feat\n",
+            "z\n",
+        );
+        for (choice, want) in [
+            (ConflictChoice::Current, "a\nours\nz\n"),
+            (ConflictChoice::Incoming, "a\ntheirs\nz\n"),
+            (ConflictChoice::Both, "a\nours\ntheirs\nz\n"),
+        ] {
+            assert_eq!(apply_resolve(text_lf, 0, choice), want, "lf {choice:?}");
+        }
+
+        let text_crlf =
+            "<<<<<<< HEAD\r\nours\r\n||||||| base\r\norig\r\n=======\r\ntheirs\r\n>>>>>>> feat\r\n";
+        for (choice, want) in [
+            (ConflictChoice::Current, "ours\r\n"),
+            (ConflictChoice::Incoming, "theirs\r\n"),
+            (ConflictChoice::Both, "ours\r\ntheirs\r\n"),
+        ] {
+            assert_eq!(apply_resolve(text_crlf, 0, choice), want, "crlf {choice:?}");
+        }
+    }
+
+    #[test]
+    fn cf11_resolve_empty_sides_leave_no_extra_blank_lines() {
+        // Current が 0 行
+        let cur_empty = "top\n<<<<<<< HEAD\n=======\ninc\n>>>>>>> feat\nbot\n";
+        assert_eq!(
+            apply_resolve(cur_empty, 0, ConflictChoice::Current),
+            "top\nbot\n"
+        );
+        assert_eq!(
+            apply_resolve(cur_empty, 0, ConflictChoice::Incoming),
+            "top\ninc\nbot\n"
+        );
+        assert_eq!(
+            apply_resolve(cur_empty, 0, ConflictChoice::Both),
+            "top\ninc\nbot\n"
+        );
+
+        // Incoming が 0 行
+        let inc_empty = "top\n<<<<<<< HEAD\ncur\n=======\n>>>>>>> feat\nbot\n";
+        assert_eq!(
+            apply_resolve(inc_empty, 0, ConflictChoice::Current),
+            "top\ncur\nbot\n"
+        );
+        assert_eq!(
+            apply_resolve(inc_empty, 0, ConflictChoice::Incoming),
+            "top\nbot\n"
+        );
+        assert_eq!(
+            apply_resolve(inc_empty, 0, ConflictChoice::Both),
+            "top\ncur\nbot\n"
+        );
+
+        // 両方 0 行
+        let both_empty = "top\n<<<<<<< HEAD\n=======\n>>>>>>> feat\nbot\n";
+        assert_eq!(
+            apply_resolve(both_empty, 0, ConflictChoice::Both),
+            "top\nbot\n"
+        );
+    }
+
+    #[test]
+    fn cf12_resolve_file_start_and_eof_with_and_without_trailing_eol() {
+        let cases: &[(&str, &str, ConflictChoice, &str)] = &[
+            // 先頭〜末尾（末尾 LF あり）
+            (
+                "whole file LF current",
+                "<<<<<<< HEAD\ncur\n=======\ninc\n>>>>>>> feat\n",
+                ConflictChoice::Current,
+                "cur\n",
+            ),
+            (
+                "whole file LF empty side",
+                "<<<<<<< HEAD\n=======\ninc\n>>>>>>> feat\n",
+                ConflictChoice::Current,
+                "",
+            ),
+            // 先頭〜末尾（末尾改行なし）
+            (
+                "whole file no-eol current",
+                "<<<<<<< HEAD\ncur\n=======\ninc\n>>>>>>> feat",
+                ConflictChoice::Current,
+                "cur",
+            ),
+            (
+                "whole file no-eol incoming",
+                "<<<<<<< HEAD\ncur\n=======\ninc\n>>>>>>> feat",
+                ConflictChoice::Incoming,
+                "inc",
+            ),
+            (
+                "whole file no-eol both",
+                "<<<<<<< HEAD\ncur\n=======\ninc\n>>>>>>> feat",
+                ConflictChoice::Both,
+                "cur\ninc",
+            ),
+            (
+                "whole file no-eol CRLF both",
+                "<<<<<<< HEAD\r\ncur\r\n=======\r\ninc\r\n>>>>>>> feat",
+                ConflictChoice::Both,
+                "cur\r\ninc",
+            ),
+            (
+                "whole file no-eol empty side",
+                "<<<<<<< HEAD\n=======\ninc\n>>>>>>> feat",
+                ConflictChoice::Current,
+                "",
+            ),
+            // 前行あり＋最終行（末尾改行なし）
+            (
+                "after line eof no-eol current",
+                "top\n<<<<<<< HEAD\ncur\n=======\ninc\n>>>>>>> feat",
+                ConflictChoice::Current,
+                "top\ncur",
+            ),
+            (
+                "after line eof no-eol empty side LF",
+                "top\n<<<<<<< HEAD\n=======\ninc\n>>>>>>> feat",
+                ConflictChoice::Current,
+                "top",
+            ),
+            (
+                "after line eof no-eol empty side CRLF",
+                "top\r\n<<<<<<< HEAD\r\n=======\r\ninc\r\n>>>>>>> feat",
+                ConflictChoice::Current,
+                "top",
+            ),
+            // 前行あり＋最終行（末尾改行あり）＋空側
+            (
+                "after line eof with-eol empty side",
+                "top\n<<<<<<< HEAD\n=======\ninc\n>>>>>>> feat\n",
+                ConflictChoice::Current,
+                "top\n",
+            ),
+            // 最終行（末尾改行なし）で採用側が 1 行の空行を持つ場合
+            (
+                "after line eof no-eol single blank line in current",
+                "top\n<<<<<<< HEAD\n\n=======\ninc\n>>>>>>> feat",
+                ConflictChoice::Current,
+                "top\n",
+            ),
+        ];
+        for &(label, text, choice, want) in cases {
+            assert_eq!(apply_resolve(text, 0, choice), want, "{label}");
+        }
+    }
+
+    #[test]
+    fn cf14_line_might_be_conflict_marker() {
+        let cases: &[(&str, bool)] = &[
+            ("<<<<<<<", true),
+            ("<<<<<<< HEAD", true),
+            ("<<<<<<<\tHEAD", true),
+            ("<<<<<<< HEAD\r\n", true),
+            ("<<<<<<< HEAD\n", true),
+            ("|||||||", true),
+            ("||||||| base", true),
+            ("|||||||\tbase\r\n", true),
+            ("=======", true),
+            ("=======\n", true),
+            ("=======\r\n", true),
+            (">>>>>>>", true),
+            (">>>>>>> feat", true),
+            (">>>>>>>\tfeat\n", true),
+            // 偽陽性にならないケース
+            ("", false),
+            ("normal code", false),
+            ("<<<<<<", false),
+            ("<<<<<<<<", false),
+            ("<<<<<<<HEAD", false),
+            ("  <<<<<<< HEAD", false),
+            ("||||||", false),
+            ("|||||||base", false),
+            ("======", false),
+            ("======= ", false),
+            ("=======\t", false),
+            ("========", false),
+            (">>>>>>", false),
+            (">>>>>>>feat", false),
+            (">>>>>>>>", false),
+        ];
+        for &(line, want) in cases {
+            assert_eq!(line_might_be_conflict_marker(line), want, "line={line:?}");
+        }
+    }
+
+    // ---- ソース管理パネル・ブランチ操作（単位 #23：SC01〜SC10 / BR01〜BR10）----
+
+    #[test]
+    fn sc01_clean_repo_has_zero_capacity_changes() {
+        let st = status_of(
+            b"# branch.oid 1111111111111111111111111111111111111111\0# branch.head main\0",
+        );
+        assert!(st.changes.is_empty());
+        assert_eq!(st.changes.capacity(), 0);
+        assert_eq!(st.staged_count(), 0);
+        assert_eq!(st.unstaged_count(), 0);
+        assert_eq!(st.conflict_count(), 0);
+        assert!(!st.has_staged());
+        assert!(!st.has_conflicts_entries());
+        assert!(!st.is_staged_ws_rel("a.rs"));
+        assert!(!st.is_unstaged_ws_rel("a.rs"));
+        assert!(!st.can_discard_ws_rel("a.rs"));
+    }
+
+    #[test]
+    fn sc02_to_sc08_porcelain_change_entries_and_helpers() {
+        // SC02: 1 M.
+        let st = status_of(
+            concat!(
+                "# branch.oid 1111\0# branch.head main\0",
+                "1 M. N... 100644 100644 100644 aaa bbb src/Staged.rs\0",
+            )
+            .as_bytes(),
+        );
+        assert_eq!(st.staged_count(), 1);
+        assert_eq!(st.unstaged_count(), 0);
+        assert!(st.has_staged());
+        assert!(st.is_staged_ws_rel("SRC\\staged.rs"));
+        assert!(!st.is_unstaged_ws_rel("src/Staged.rs"));
+        assert!(st.can_discard_ws_rel("src/Staged.rs"));
+        assert_eq!(
+            st.changes,
+            vec![ChangeEntry {
+                section: ChangeSection::Staged,
+                kind: ChangeKind::Modified,
+                repo_rel: "src/Staged.rs".into(),
+                ws_rel: "src/Staged.rs".into(),
+                is_dir: false,
+                tracked_in_head: true,
+            }]
+        );
+
+        // SC03: 1 .M
+        let st = status_of(
+            concat!(
+                "# branch.oid 1111\0# branch.head main\0",
+                "1 .M N... 100644 100644 100644 aaa bbb src/Work.rs\0",
+            )
+            .as_bytes(),
+        );
+        assert_eq!(st.staged_count(), 0);
+        assert_eq!(st.unstaged_count(), 1);
+        assert!(!st.has_staged());
+        assert!(!st.is_staged_ws_rel("src/Work.rs"));
+        assert!(st.is_unstaged_ws_rel("src/work.rs"));
+        assert!(st.can_discard_ws_rel("src/Work.rs"));
+        assert_eq!(st.changes[0].section, ChangeSection::Unstaged);
+        assert_eq!(st.changes[0].kind, ChangeKind::Modified);
+        assert!(st.changes[0].tracked_in_head);
+
+        // SC04: 1 MM
+        let st = status_of(
+            concat!(
+                "# branch.oid 1111\0# branch.head main\0",
+                "1 MM N... 100644 100644 100644 aaa bbb both.rs\0",
+            )
+            .as_bytes(),
+        );
+        assert_eq!(st.staged_count(), 1);
+        assert_eq!(st.unstaged_count(), 1);
+        assert!(st.is_staged_ws_rel("both.rs"));
+        assert!(st.is_unstaged_ws_rel("both.rs"));
+        assert!(st.can_discard_ws_rel("both.rs"));
+        assert_eq!(st.changes.len(), 2);
+        assert_eq!(st.changes[0].section, ChangeSection::Staged);
+        assert_eq!(st.changes[1].section, ChangeSection::Unstaged);
+        assert!(st.changes[0].tracked_in_head && st.changes[1].tracked_in_head);
+
+        // SC05: 1 A. / 1 AM
+        let st = status_of(
+            concat!(
+                "# branch.oid 1111\0# branch.head main\0",
+                "1 A. N... 000000 100644 100644 000 bbb added.rs\0",
+                "1 AM N... 000000 100644 100644 000 bbb added_mod.rs\0",
+            )
+            .as_bytes(),
+        );
+        assert_eq!(st.staged_count(), 2);
+        assert_eq!(st.unstaged_count(), 1);
+        assert!(!st.can_discard_ws_rel("added.rs"));
+        assert!(!st.can_discard_ws_rel("added_mod.rs"));
+        assert_eq!(
+            st.changes,
+            vec![
+                ChangeEntry {
+                    section: ChangeSection::Staged,
+                    kind: ChangeKind::Added,
+                    repo_rel: "added.rs".into(),
+                    ws_rel: "added.rs".into(),
+                    is_dir: false,
+                    tracked_in_head: false,
+                },
+                ChangeEntry {
+                    section: ChangeSection::Staged,
+                    kind: ChangeKind::Added,
+                    repo_rel: "added_mod.rs".into(),
+                    ws_rel: "added_mod.rs".into(),
+                    is_dir: false,
+                    tracked_in_head: false,
+                },
+                ChangeEntry {
+                    section: ChangeSection::Unstaged,
+                    kind: ChangeKind::Modified,
+                    repo_rel: "added_mod.rs".into(),
+                    ws_rel: "added_mod.rs".into(),
+                    is_dir: false,
+                    tracked_in_head: false,
+                },
+            ]
+        );
+
+        // SC06: 1 D. / 1 .D
+        let st = status_of(
+            concat!(
+                "# branch.oid 1111\0# branch.head main\0",
+                "1 D. N... 100644 000000 000000 aaa 000 del_staged.rs\0",
+                "1 .D N... 100644 100644 000000 aaa aaa del_work.rs\0",
+            )
+            .as_bytes(),
+        );
+        assert_eq!(st.staged_count(), 1);
+        assert_eq!(st.unstaged_count(), 1);
+        assert!(st.can_discard_ws_rel("del_staged.rs"));
+        assert!(st.can_discard_ws_rel("del_work.rs"));
+        assert_eq!(st.changes[0].kind, ChangeKind::Deleted);
+        assert_eq!(st.changes[0].section, ChangeSection::Staged);
+        assert_eq!(st.changes[1].kind, ChangeKind::Deleted);
+        assert_eq!(st.changes[1].section, ChangeSection::Unstaged);
+
+        // SC07: 2 R. / 2 RM
+        let st = status_of(
+            concat!(
+                "# branch.oid 1111\0# branch.head main\0",
+                "2 R. N... 100644 100644 100644 aaa bbb R100 ren.rs\0old1.rs\0",
+                "2 RM N... 100644 100644 100644 aaa bbb R90 ren_mod.rs\0old2.rs\0",
+            )
+            .as_bytes(),
+        );
+        assert_eq!(st.staged_count(), 2);
+        assert_eq!(st.unstaged_count(), 1);
+        assert!(!st.can_discard_ws_rel("ren.rs"));
+        assert!(!st.can_discard_ws_rel("ren_mod.rs"));
+        assert_eq!(st.changes[0].kind, ChangeKind::Renamed);
+        assert_eq!(st.changes[0].ws_rel, "ren.rs");
+        assert_eq!(st.changes[1].kind, ChangeKind::Renamed);
+        assert_eq!(st.changes[1].ws_rel, "ren_mod.rs");
+        assert_eq!(st.changes[2].kind, ChangeKind::Modified);
+        assert_eq!(st.changes[2].section, ChangeSection::Unstaged);
+
+        // SC08: u UU（Conflict セクションが Staged / Unstaged より先頭に整列される）
+        let st = status_of(
+            concat!(
+                "# branch.oid 1111\0# branch.head main\0",
+                "1 .M N... 100644 100644 100644 aaa bbb z_work.rs\0",
+                "1 M. N... 100644 100644 100644 aaa bbb m_staged.rs\0",
+                "u UU N... 100644 100644 100644 100644 aaa bbb ccc c_conflict.rs\0",
+            )
+            .as_bytes(),
+        );
+        assert_eq!(st.conflict_count(), 1);
+        assert!(st.has_conflicts_entries());
+        assert!(!st.can_discard_ws_rel("c_conflict.rs"));
+        assert_eq!(st.changes[0].section, ChangeSection::Conflict);
+        assert_eq!(st.changes[0].kind, ChangeKind::Conflict);
+        assert!(!st.changes[0].tracked_in_head);
+        assert_eq!(st.changes[1].section, ChangeSection::Staged);
+        assert_eq!(st.changes[2].section, ChangeSection::Unstaged);
+
+        // ChangeKind::badge
+        assert_eq!(ChangeKind::Modified.badge(), "M");
+        assert_eq!(ChangeKind::Added.badge(), "A");
+        assert_eq!(ChangeKind::Deleted.badge(), "D");
+        assert_eq!(ChangeKind::Renamed.badge(), "R");
+        assert_eq!(ChangeKind::Untracked.badge(), "U");
+        assert_eq!(ChangeKind::Conflict.badge(), "C");
+    }
+
+    #[test]
+    fn sc09_untracked_file_dir_and_ignored_excluded() {
+        let raw = concat!(
+            "# branch.oid 1111\0# branch.head main\0",
+            "? New.rs\0",
+            "? Dir/\0",
+            "! ignored.log\0",
+            "! target/\0",
+        );
+        let st = status_of(raw.as_bytes());
+        assert_eq!(st.unstaged_count(), 2);
+        assert_eq!(st.staged_count(), 0);
+        assert_eq!(
+            st.changes,
+            vec![
+                ChangeEntry {
+                    section: ChangeSection::Unstaged,
+                    kind: ChangeKind::Untracked,
+                    repo_rel: "Dir".into(),
+                    ws_rel: "Dir".into(),
+                    is_dir: true,
+                    tracked_in_head: false,
+                },
+                ChangeEntry {
+                    section: ChangeSection::Unstaged,
+                    kind: ChangeKind::Untracked,
+                    repo_rel: "New.rs".into(),
+                    ws_rel: "New.rs".into(),
+                    is_dir: false,
+                    tracked_in_head: false,
+                },
+            ]
+        );
+        assert!(!st.can_discard_ws_rel("New.rs"));
+        assert!(!st.can_discard_ws_rel("Dir"));
+    }
+
+    #[test]
+    fn sc10_subfolder_workspace_and_initial_commit() {
+        let raw = concat!(
+            "# branch.oid 1111\0# branch.head main\0",
+            "1 .M N... 100644 100644 100644 aaa bbb other/outside.rs\0",
+            "1 .M N... 100644 100644 100644 aaa bbb Sub/Src/App.rs\0",
+            "? Sub/NewDir/\0",
+            "? other/untracked.txt\0",
+        );
+        let st = status_sub(raw.as_bytes(), "sub/");
+        assert_eq!(st.changes.len(), 2);
+        assert_eq!(
+            st.changes,
+            vec![
+                ChangeEntry {
+                    section: ChangeSection::Unstaged,
+                    kind: ChangeKind::Untracked,
+                    repo_rel: "Sub/NewDir".into(),
+                    ws_rel: "NewDir".into(),
+                    is_dir: true,
+                    tracked_in_head: false,
+                },
+                ChangeEntry {
+                    section: ChangeSection::Unstaged,
+                    kind: ChangeKind::Modified,
+                    repo_rel: "Sub/Src/App.rs".into(),
+                    ws_rel: "Src/App.rs".into(),
+                    is_dir: false,
+                    tracked_in_head: true,
+                },
+            ]
+        );
+
+        // 初期コミット前（branch.initial == true）は全項目 tracked_in_head = false
+        let raw_init = concat!(
+            "# branch.oid (initial)\0# branch.head main\0",
+            "1 A. N... 000000 100644 100644 000 bbb sub/a.rs\0",
+            "1 AM N... 000000 100644 100644 000 bbb sub/am.rs\0",
+            "1 .M N... 100644 100644 100644 aaa bbb sub/b.rs\0",
+            "? sub/u.rs\0",
+        );
+        let st_init = status_sub(raw_init.as_bytes(), "sub/");
+        assert!(st_init.branch.initial);
+        assert_eq!(st_init.changes.len(), 5);
+        assert!(st_init.changes.iter().all(|c| !c.tracked_in_head));
+        assert!(!st_init.can_discard_ws_rel("a.rs"));
+        assert!(!st_init.can_discard_ws_rel("am.rs"));
+        assert!(!st_init.can_discard_ws_rel("b.rs"));
+        // 作業ツリー破棄（checkout --）はインデックス基準のため AM/.M は可、A./? は不可
+        assert!(!st_init.can_discard_worktree_ws_rel("a.rs"));
+        assert!(st_init.can_discard_worktree_ws_rel("am.rs"));
+        assert!(st_init.can_discard_worktree_ws_rel("b.rs"));
+        assert!(!st_init.can_discard_worktree_ws_rel("u.rs"));
+
+        // 競合ファイルは作業ツリー破棄でも必ず不可
+        let raw_conf = concat!(
+            "# branch.oid 1111\0# branch.head main\0",
+            "u UU N... 100644 100644 100644 100644 aaa bbb ccc conf.rs\0",
+            "1 MM N... 100644 100644 100644 aaa bbb both.rs\0",
+            "1 M. N... 100644 100644 100644 aaa bbb staged.rs\0",
+        );
+        let st_conf = status_sub(raw_conf.as_bytes(), "");
+        assert!(!st_conf.can_discard_worktree_ws_rel("conf.rs"));
+        assert!(st_conf.can_discard_worktree_ws_rel("both.rs"));
+        assert!(!st_conf.can_discard_worktree_ws_rel("staged.rs"));
+    }
+
+    #[test]
+    fn br01_to_br03_parse_branches() {
+        // BR01: current 先頭、残りは大文字小文字非区別昇順（同順は辞書順）
+        let list = parse_branches(b" \tfeat/a\n*\tmain\n \tAlpha\n \talpha\n");
+        assert_eq!(
+            list,
+            vec![
+                BranchItem {
+                    name: "main".into(),
+                    current: true,
+                },
+                BranchItem {
+                    name: "Alpha".into(),
+                    current: false,
+                },
+                BranchItem {
+                    name: "alpha".into(),
+                    current: false,
+                },
+                BranchItem {
+                    name: "feat/a".into(),
+                    current: false,
+                },
+            ]
+        );
+
+        // BR02: 空出力および Detached HEAD（* なし）
+        let empty = parse_branches(b"");
+        assert!(empty.is_empty());
+        assert_eq!(empty.capacity(), 0);
+
+        let detached = parse_branches(b" \tzebra\n \tAlpha\n \tbeta\n");
+        assert_eq!(
+            detached,
+            vec![
+                BranchItem {
+                    name: "Alpha".into(),
+                    current: false,
+                },
+                BranchItem {
+                    name: "beta".into(),
+                    current: false,
+                },
+                BranchItem {
+                    name: "zebra".into(),
+                    current: false,
+                },
+            ]
+        );
+
+        // BR03: CRLF・タブ欠損行・空行・空ブランチ名を安全に無視
+        let messy = b"\r\nmalformed_line\r\n \t\r\n*\tmain\r\n \tdev\r\n\n";
+        assert_eq!(
+            parse_branches(messy),
+            vec![
+                BranchItem {
+                    name: "main".into(),
+                    current: true,
+                },
+                BranchItem {
+                    name: "dev".into(),
+                    current: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn br04_to_br07_validate_branch_name() {
+        // BR04: 正常系
+        for ok in [
+            "main",
+            "feature/login",
+            "fix-123",
+            "v0.1.0",
+            "日本語ブランチ",
+            "a/b.lock2",
+        ] {
+            assert!(validate_branch_name(ok), "expected valid: {ok:?}");
+        }
+        assert!(validate_branch_name(&"a".repeat(255)));
+
+        // BR05: 先頭 -・単独 @・空・256 B 超
+        for ng in ["-b", "--force", "@", ""] {
+            assert!(!validate_branch_name(ng), "expected invalid: {ng:?}");
+        }
+        assert!(!validate_branch_name(&"a".repeat(256)));
+
+        // BR06: 禁止記号・制御文字・空白
+        for ng in [
+            "a b", "a\0b", "a\nb", "a\tb", "a\x1fb", "a\x7fb", "a~1", "a^1", "a:b", "a?b", "a*b",
+            "a[b", "a\\b", "a@{0}", "a..b", "a//b",
+        ] {
+            assert!(!validate_branch_name(ng), "expected invalid: {ng:?}");
+        }
+
+        // BR07: / と . と .lock 境界
+        for ng in [
+            "/a", "a/", ".a", "a.", "a/.b", "a.lock", "a/b.lock", "a.lock/b",
+        ] {
+            assert!(!validate_branch_name(ng), "expected invalid: {ng:?}");
+        }
+    }
+
+    #[test]
+    fn br08_filter_branches() {
+        let branches = vec![
+            BranchItem {
+                name: "main".into(),
+                current: true,
+            },
+            BranchItem {
+                name: "feature/login".into(),
+                current: false,
+            },
+            BranchItem {
+                name: "hotfix/FEAT-2".into(),
+                current: false,
+            },
+        ];
+        assert_eq!(filter_branches(&branches, ""), vec![0, 1, 2]);
+        assert_eq!(filter_branches(&branches, "FEAT"), vec![1, 2]);
+        assert_eq!(
+            filter_branches(&branches, "nonexistent"),
+            Vec::<usize>::new()
+        );
+    }
+
+    #[test]
+    fn br09_validate_commit_message() {
+        assert_eq!(
+            validate_commit_message("  fix bug  "),
+            Some("fix bug".to_string())
+        );
+        assert_eq!(validate_commit_message("   "), None);
+        assert_eq!(validate_commit_message(""), None);
+        assert_eq!(validate_commit_message("a\nb"), None);
+        assert_eq!(validate_commit_message("a\r\nb"), None);
+        assert_eq!(validate_commit_message("a\0b"), None);
+        assert_eq!(validate_commit_message("\nfix"), None);
+
+        let exact_500 = "あ".repeat(500);
+        assert_eq!(validate_commit_message(&exact_500), Some(exact_500));
+        let over_500 = "あ".repeat(501);
+        assert_eq!(validate_commit_message(&over_500), None);
+    }
+
+    #[test]
+    fn br10_diff_scope_tab_suffix() {
+        assert_eq!(DiffScope::default(), DiffScope::Head);
+        assert_eq!(DiffScope::Head.tab_suffix(), "（差分）");
+        assert_eq!(DiffScope::Staged.tab_suffix(), "（ステージ差分）");
+        assert_eq!(DiffScope::Unstaged.tab_suffix(), "（作業差分）");
     }
 }

@@ -2546,3 +2546,404 @@ fn git_gutter_clamps_to_gutter_bounds_and_tracks_four_digit_gutter() {
     assert!(fills(&r, LIGHT.git_gutter_modified).is_empty());
     assert!(fills(&r, LIGHT.git_deleted).is_empty());
 }
+
+// ---- 仮想差分タブ・コンフリクト強調描画（単位 #22、T009・T012、contracts/ui-app.md §3） ----
+
+fn paint_overlay(
+    v: &mut EditorView,
+    ed: &EditorState,
+    hl: &mut Highlighter,
+    find: Option<FindHighlights<'_>>,
+    overlay: GitEditorOverlay<'_>,
+    theme: &Theme,
+    dirty: RectDip,
+) -> RecordingRenderer {
+    let mut r = RecordingRenderer::new();
+    v.paint_with_git_overlay(
+        &mut r,
+        &FakeShaper,
+        ed,
+        hl,
+        find,
+        overlay,
+        theme,
+        dirty,
+        true,
+    );
+    r
+}
+
+fn full_row_bg(row: usize) -> RectDip {
+    // rect = (100, 50, 600, 410), text.right() = 690 → w = 590
+    rect(100.0, 50.0 + row as f32 * 20.0, 590.0, 20.0)
+}
+
+#[test]
+fn t009_diff_tab_draws_row_bg_text_colors_suppresses_gutter_and_follows_themes() {
+    let text = concat!(
+        "diff --git a/a.rs b/a.rs\n",
+        "@@ -1,3 +1,3 @@\n",
+        " fn keep() {}\n",
+        "-let old = 1;\n",
+        "+let new = 2;\n",
+        " // tail",
+    );
+    let kinds = [
+        DiffLineKind::Header,
+        DiffLineKind::Hunk,
+        DiffLineKind::Context,
+        DiffLineKind::Deleted,
+        DiffLineKind::Added,
+        DiffLineKind::Context,
+    ];
+    let hunks = [
+        hunk(HunkKind::Deleted, 0, 0),
+        hunk(HunkKind::Added, 1, 2),
+        hunk(HunkKind::Modified, 3, 2),
+    ];
+    let (mut v, ed, _w) = setup(text);
+    let mut hl = rs_hl(&ed);
+
+    for theme in [&LIGHT, &DARK] {
+        let overlay = GitEditorOverlay {
+            hunks: &hunks,
+            diff_lines: Some(&kinds),
+            conflicts: &[],
+        };
+        let r = paint_overlay(&mut v, &ed, &mut hl, None, overlay, theme, full());
+
+        // 行背景色：Header（現在行＝0）→ current_line、Hunk（1）→ git_diff_hunk_bg、
+        // Deleted（3）→ git_diff_del_bg、Added（4）→ git_diff_add_bg、Context（2, 5）→ 塗りなし
+        assert_eq!(fills(&r, theme.current_line), vec![full_row_bg(0)]);
+        assert_eq!(fills(&r, theme.git_diff_hunk_bg), vec![full_row_bg(1)]);
+        assert_eq!(fills(&r, theme.git_diff_del_bg), vec![full_row_bg(3)]);
+        assert_eq!(fills(&r, theme.git_diff_add_bg), vec![full_row_bg(4)]);
+
+        // 差分行テキスト色（構文ハイライトの runs は空で、行単位の fg 色のみ適用）
+        let lines = body(&r);
+        assert_eq!(lines.len(), 6);
+        assert_eq!(lines[0].1, theme.git_ignored);
+        assert_eq!(lines[1].1, theme.git_gutter_modified);
+        assert_eq!(lines[2].1, theme.fg);
+        assert_eq!(lines[3].1, theme.git_deleted);
+        assert_eq!(lines[4].1, theme.git_added);
+        assert_eq!(lines[5].1, theme.fg);
+        assert!(
+            lines.iter().all(|l| l.2.is_empty()),
+            "差分タブでは構文 runs を付けない"
+        );
+
+        // ガター差分印は hunks が非空でも描かれない
+        assert!(fills(&r, theme.git_added).is_empty());
+        assert!(fills(&r, theme.git_gutter_modified).is_empty());
+        assert!(fills(&r, theme.git_deleted).is_empty());
+    }
+}
+
+#[test]
+fn t009_diff_tab_paints_only_visible_and_dirty_rows() {
+    let text = lines(100);
+    let mut kinds = vec![DiffLineKind::Context; 100];
+    // 表示外（0..50 と 70..100）だけに差分種別を配置する
+    for kind in &mut kinds[0..20] {
+        *kind = DiffLineKind::Added;
+    }
+    for kind in &mut kinds[70..90] {
+        *kind = DiffLineKind::Deleted;
+    }
+    kinds[95] = DiffLineKind::Hunk;
+
+    let (mut v, ed, w) = setup(&text);
+    v.scroll_to(&ed, &w, 50, 0.0);
+
+    let overlay = GitEditorOverlay {
+        hunks: &[],
+        diff_lines: Some(&kinds),
+        conflicts: &[],
+    };
+    let r = paint_overlay(
+        &mut v,
+        &ed,
+        &mut Highlighter::Plain,
+        None,
+        overlay,
+        &LIGHT,
+        full(),
+    );
+    assert!(fills(&r, LIGHT.git_diff_add_bg).is_empty());
+    assert!(fills(&r, LIGHT.git_diff_del_bg).is_empty());
+    assert!(fills(&r, LIGHT.git_diff_hunk_bg).is_empty());
+
+    // 表示範囲内（50..70）に Added を置いても dirty 外なら描かれない
+    kinds[52] = DiffLineKind::Added;
+    let overlay_dirty = GitEditorOverlay {
+        hunks: &[],
+        diff_lines: Some(&kinds),
+        conflicts: &[],
+    };
+    let r_dirty = paint_overlay(
+        &mut v,
+        &ed,
+        &mut Highlighter::Plain,
+        None,
+        overlay_dirty,
+        &LIGHT,
+        row_rect(5), // 行 55 のみ
+    );
+    assert!(fills(&r_dirty, LIGHT.git_diff_add_bg).is_empty());
+
+    // 行 52（row 2）を dirty に含めれば 1 行だけ描かれる
+    let r_hit = paint_overlay(
+        &mut v,
+        &ed,
+        &mut Highlighter::Plain,
+        None,
+        overlay_dirty,
+        &LIGHT,
+        row_rect(2),
+    );
+    assert_eq!(fills(&r_hit, LIGHT.git_diff_add_bg), vec![full_row_bg(2)]);
+}
+
+#[test]
+fn t012_conflict_highlights_two_way_and_diff3_in_light_and_dark() {
+    let text = concat!(
+        "before\n",
+        "<<<<<<< HEAD\n",
+        "cur2\n",
+        "=======\n",
+        "inc2\n",
+        ">>>>>>> branch\n",
+        "between\n",
+        "<<<<<<< HEAD\n",
+        "cur3\n",
+        "||||||| base\n",
+        "base3\n",
+        "=======\n",
+        "inc3\n",
+        ">>>>>>> branch\n",
+        "after",
+    );
+    let (mut v, mut ed, _w) = setup(text);
+    let conflicts = ulide_core::git::scan_conflicts(&ed.buffer);
+    assert_eq!(conflicts.len(), 2);
+    assert_eq!(conflicts[0].base_line, None);
+    assert_eq!(conflicts[1].base_line, Some(9));
+
+    // カーソルをコンフリクト内の行（行 2: Current）へ置く → current_line よりコンフリクト背景が優先
+    ed.sel = Selection::caret(ed.buffer.line_start(2));
+
+    for theme in [&LIGHT, &DARK] {
+        let overlay = GitEditorOverlay {
+            hunks: &[],
+            diff_lines: None,
+            conflicts: &conflicts,
+        };
+        let r = paint_overlay(
+            &mut v,
+            &ed,
+            &mut Highlighter::Plain,
+            None,
+            overlay,
+            theme,
+            full(),
+        );
+
+        assert!(
+            fills(&r, theme.current_line).is_empty(),
+            "コンフリクト行では current_line よりコンフリクト背景を優先"
+        );
+        assert_eq!(
+            fills(&r, theme.git_conflict_marker_bg),
+            vec![
+                full_row_bg(1),
+                full_row_bg(3),
+                full_row_bg(5),
+                full_row_bg(7),
+                full_row_bg(9),
+                full_row_bg(11),
+                full_row_bg(13),
+            ]
+        );
+        assert_eq!(
+            fills(&r, theme.git_conflict_current_bg),
+            vec![full_row_bg(2), full_row_bg(8)]
+        );
+        assert_eq!(fills(&r, theme.git_conflict_base_bg), vec![full_row_bg(10)]);
+        assert_eq!(
+            fills(&r, theme.git_conflict_incoming_bg),
+            vec![full_row_bg(4), full_row_bg(12)]
+        );
+        // 現在行（行 2 = 表示行番号 "3"）の行番号色は line_number_current のまま
+        assert!(
+            shaped(&r)
+                .iter()
+                .any(|(t, _, c)| t == "3" && *c == theme.line_number_current)
+        );
+    }
+
+    // カーソルを通常行（行 0）に戻すと、通常行のみ current_line が描かれる
+    ed.sel = Selection::caret(0);
+    let r = paint_overlay(
+        &mut v,
+        &ed,
+        &mut Highlighter::Plain,
+        None,
+        GitEditorOverlay {
+            conflicts: &conflicts,
+            ..Default::default()
+        },
+        &LIGHT,
+        full(),
+    );
+    assert_eq!(fills(&r, LIGHT.current_line), vec![full_row_bg(0)]);
+}
+
+#[test]
+fn t012_conflict_offscreen_and_empty_overlay_emit_zero_extra_ops() {
+    let mut rows = vec!["plain".to_owned(); 100];
+    // 表示外（行 5..9 と 行 80..84）にのみコンフリクトを配置
+    rows[5] = "<<<<<<< HEAD".to_owned();
+    rows[6] = "cur".to_owned();
+    rows[7] = "=======".to_owned();
+    rows[8] = "inc".to_owned();
+    rows[9] = ">>>>>>> b".to_owned();
+    rows[80] = "<<<<<<< HEAD".to_owned();
+    rows[81] = "cur".to_owned();
+    rows[82] = "=======".to_owned();
+    rows[83] = "inc".to_owned();
+    rows[84] = ">>>>>>> b".to_owned();
+
+    let (mut v, ed, w) = setup(&rows.join("\n"));
+    let conflicts = ulide_core::git::scan_conflicts(&ed.buffer);
+    assert_eq!(conflicts.len(), 2);
+
+    // デフォルトオーバーレイは通常 paint と完全一致
+    let plain = paint_all(&mut v, &ed, true);
+    let empty = paint_overlay(
+        &mut v,
+        &ed,
+        &mut Highlighter::Plain,
+        None,
+        GitEditorOverlay::default(),
+        &LIGHT,
+        full(),
+    );
+    assert_eq!(plain.ops, empty.ops);
+
+    // 行 30..50 へスクロールすると両方のコンフリクトが画面外 → 通常描画と完全一致
+    v.scroll_to(&ed, &w, 30, 0.0);
+    let baseline = paint_all(&mut v, &ed, true);
+    let with_offscreen = paint_overlay(
+        &mut v,
+        &ed,
+        &mut Highlighter::Plain,
+        None,
+        GitEditorOverlay {
+            conflicts: &conflicts,
+            ..Default::default()
+        },
+        &LIGHT,
+        full(),
+    );
+    assert_eq!(baseline.ops, with_offscreen.ops);
+}
+
+#[test]
+fn t012_conflict_preserves_gutter_on_horizontal_scroll_and_coexists_with_find_highlights() {
+    let long_cur = format!("hit {}", "a".repeat(200));
+    let long_base = format!("hit {}", "b".repeat(200));
+    let long_inc = format!("hit {}", "c".repeat(200));
+    let text = format!(
+        "plain\n<<<<<<< HEAD\n{long_cur}\n||||||| base\n{long_base}\n=======\n{long_inc}\n>>>>>>> branch"
+    );
+    let (mut v, ed, w) = setup(&text);
+    let conflicts = ulide_core::git::scan_conflicts(&ed.buffer);
+    assert_eq!(conflicts.len(), 1);
+
+    // 検索一致を Current（行 2）・Base（行 4）・Incoming（行 6）の先頭 "hit" に設定
+    let hit_cur = ed.buffer.line_start(2);
+    let hit_base = ed.buffer.line_start(4);
+    let hit_inc = ed.buffer.line_start(6);
+    let ranges = [
+        mr(hit_cur, hit_cur + 3),
+        mr(hit_base, hit_base + 3),
+        mr(hit_inc, hit_inc + 3),
+    ];
+
+    let overlay = GitEditorOverlay {
+        conflicts: &conflicts,
+        ..Default::default()
+    };
+    let r = paint_overlay(
+        &mut v,
+        &ed,
+        &mut Highlighter::Plain,
+        Some(FindHighlights {
+            ranges: &ranges,
+            current: Some(1),
+        }),
+        overlay,
+        &LIGHT,
+        full(),
+    );
+
+    // 検索一致の背景色が各コンフリクト行の背景色と混色されていること
+    let cur_mix = LIGHT.find_match_bg(LIGHT.git_conflict_current_bg);
+    let base_mix = LIGHT.find_match_bg(LIGHT.git_conflict_base_bg);
+    let inc_mix = LIGHT.find_match_bg(LIGHT.git_conflict_incoming_bg);
+    assert_eq!(fills(&r, cur_mix), vec![rect(140.0, 90.0, 24.0, 20.0)]);
+    assert_eq!(fills(&r, base_mix), vec![rect(140.0, 130.0, 24.0, 20.0)]);
+    assert_eq!(fills(&r, inc_mix), vec![rect(140.0, 170.0, 24.0, 20.0)]);
+    // 順序：コンフリクト行背景 → 検索一致背景 → 本文 → 現在一致の枠
+    let row_bg_idx = index_of(
+        &r,
+        |o| matches!(o, DrawOp::FillRect { r, c } if *c == LIGHT.git_conflict_base_bg && *r == full_row_bg(4)),
+    );
+    let match_bg_idx = index_of(
+        &r,
+        |o| matches!(o, DrawOp::FillRect { c, .. } if *c == base_mix),
+    );
+    let text_idx = index_of(
+        &r,
+        |o| matches!(o, DrawOp::DrawShaped { text, origin, .. } if origin.y == 130.0 && text.starts_with("hit ")),
+    );
+    let frame_idx = index_of(
+        &r,
+        |o| matches!(o, DrawOp::StrokeRect { r, c, width } if *r == rect(140.0, 130.0, 24.0, 20.0) && *c == LIGHT.focus_border && *width == 1.0),
+    );
+    assert!(row_bg_idx < match_bg_idx && match_bg_idx < text_idx && text_idx < frame_idx);
+
+    // 横スクロール時のガター塗り直し色がコンフリクト行背景色を引き継ぐこと
+    v.scroll_to(&ed, &w, 0, 120.0);
+    assert!(v.x_offset() > 0.0);
+    let r_scrolled = paint_overlay(
+        &mut v,
+        &ed,
+        &mut Highlighter::Plain,
+        None,
+        overlay,
+        &LIGHT,
+        full(),
+    );
+    for (row, bg, line_num) in [
+        (1usize, LIGHT.git_conflict_marker_bg, "2"),
+        (2, LIGHT.git_conflict_current_bg, "3"),
+        (4, LIGHT.git_conflict_base_bg, "5"),
+        (6, LIGHT.git_conflict_incoming_bg, "7"),
+    ] {
+        let y = 50.0 + row as f32 * 20.0;
+        let gutter_repaint = index_of(
+            &r_scrolled,
+            |o| matches!(o, DrawOp::FillRect { r, c } if *c == bg && *r == rect(100.0, y, 40.0, 20.0)),
+        );
+        let num_draw = index_of(
+            &r_scrolled,
+            |o| matches!(o, DrawOp::DrawShaped { text, origin, .. } if text == line_num && origin.y == y),
+        );
+        assert!(
+            gutter_repaint < num_draw,
+            "row {row}: ガター塗り直しがコンフリクト背景色で行番号より前に描かれる"
+        );
+    }
+}

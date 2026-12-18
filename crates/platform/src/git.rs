@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-/// 許可された読み取り専用の Git 操作のみ（任意コマンド実行の口を作らない：FR-003、ASM-031）。
+/// 許可された Git 操作のみ（任意コマンド実行の口を作らない：FR-003、ASM-031、単位 #22・#23）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GitOp {
     /// `rev-parse --show-toplevel --git-dir --show-prefix`
@@ -13,6 +13,35 @@ pub enum GitOp {
     Status,
     /// `diff --no-color --no-ext-diff --no-textconv --unified=0 HEAD -- <repo_rel>`
     DiffHead { repo_rel: String },
+    /// `diff --no-ext-diff --no-color --unified=3 HEAD -- <repo_rel>`（単位 #22）
+    DiffUnifiedHead { repo_rel: String },
+    /// `checkout HEAD -- <repo_rel>`（確認付き変更破棄：単位 #22）
+    DiscardFile { repo_rel: String },
+    /// `checkout -- <repo_rel>`（パネル「変更」セクションからの作業ツリー変更破棄・ステージ済み保持：単位 #23 A-001）
+    DiscardWorktree { repo_rel: String },
+    /// `diff --no-ext-diff --no-color --unified=3 --cached -- <repo_rel>`（単位 #23）
+    DiffUnifiedStaged { repo_rel: String },
+    /// `diff --no-ext-diff --no-color --unified=3 -- <repo_rel>`（単位 #23）
+    DiffUnifiedUnstaged { repo_rel: String },
+    /// `add -- <repo_rel>`（単位 #23）
+    StageFile { repo_rel: String },
+    /// `add -A [-- <scope_rel>]`（単位 #23）
+    StageAll { scope_rel: Option<String> },
+    /// `reset HEAD -- <repo_rel>` または初期コミット前 `rm --cached -- <repo_rel>`（単位 #23）
+    UnstageFile { repo_rel: String, initial: bool },
+    /// `reset HEAD [-- <scope_rel>]` または初期コミット前 `rm --cached -r -- <scope_rel or ".">`（単位 #23）
+    UnstageAll {
+        scope_rel: Option<String>,
+        initial: bool,
+    },
+    /// `commit --no-edit -m <message>`（単位 #23）
+    Commit { message: String },
+    /// `for-each-ref --format=%(HEAD)%09%(refname:short) refs/heads`（単位 #23）
+    ListBranches,
+    /// `checkout <name>`（単位 #23）
+    SwitchBranch { name: String },
+    /// `checkout -b <name>`（単位 #23）
+    CreateBranch { name: String },
 }
 
 /// Git コマンドの標準出力結果。
@@ -47,7 +76,7 @@ pub enum GitError {
     Failed(u32),
 }
 
-/// 読み取り専用の Git 操作を実行する入口。
+/// 許可された Git 操作を実行する入口。
 pub trait GitRunner: Send + Sync {
     fn run(
         &self,
